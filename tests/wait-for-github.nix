@@ -49,6 +49,13 @@ pkgs.runCommand "wait-for-github-harness"
     expect "unreachable names host:port" \
       grep -q "127.0.0.1:8798 unreachable after [0-9]*s; minting anyway" <<< "$err"
 
+    # Network comes back mid-wait (the resume case): returns soon after,
+    # well inside the budget, and says how long it waited.
+    (sleep 3; exec python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", 8797)); s.listen(16); time.sleep(600)') &
+    run http://127.0.0.1:8797 30
+    expect "recovers mid-wait" bash -c '[ "$1" = 0 ] && [ "$2" -ge 2 ] && [ "$2" -le 10 ]' _ "$rc" "$took"
+    expect "recovery says how long" grep -q "network reachable after [0-9]*s" <<< "$err"
+
     # No port: the scheme's default (https 443, http 80), both closed here.
     run https://127.0.0.1 1
     expect "https defaults to 443" grep -q "127.0.0.1:443 unreachable" <<< "$err"
