@@ -12,6 +12,54 @@ let
   # Only a host running the broker can mint; elsewhere (dellan) there is no
   # App key to reach, so no token unit.
   brokerOnHost = osConfig.services.githubAppBroker.enable or false;
+
+  # wait-for-github <api-url> [budget-seconds]: bounded wait until the host
+  # the broker calls (services.githubAppBroker.apiUrl: api.github.com on the
+  # laptop, the fake API in vm-base) accepts a TCP connection (DNS + route).
+  # The 20-min calendar timer fires
+  # in the same second the user manager thaws after suspend, before Wi-Fi
+  # reassociates — observed 2026-11-28 at 12:29:40 and 14:00:03: every mint
+  # failed, the host token aged past its 55-min limit, and the Codex sync and
+  # aggregator ingest failed behind it. Same probe as aggregator-ingest's
+  # (modules/nixos/aggregator-ingest-timer.nix). Always exits 0: when the
+  # budget runs out the mint runs anyway and reports the real failure.
+  waitForGithub = pkgs.writeShellApplication {
+    name = "wait-for-github";
+    runtimeInputs = [ pkgs.coreutils pkgs.bash ];
+    text = ''
+      url="$1"
+      budget="''${2:-90}"
+      # scheme://host[:port][/path] → host, port (scheme default).
+      rest="''${url#*://}"
+      authority="''${rest%%/*}"
+      host="''${authority%%:*}"
+      port="''${authority##*:}"
+      if [ "$port" = "$authority" ]; then
+        case "$url" in
+          http://*) port=80 ;;
+          *) port=443 ;;
+        esac
+      fi
+      if ! [[ "$host" =~ ^[A-Za-z0-9.-]+$ && "$port" =~ ^[0-9]+$ ]]; then
+        echo "wait-for-github: cannot parse host:port from '$url'; not waiting" >&2
+        exit 0
+      fi
+      start=$SECONDS
+      # Single quotes on purpose: host and port reach the inner bash as $1/$2,
+      # never spliced into its source.
+      # shellcheck disable=SC2016
+      until timeout 5 bash -c ': </dev/tcp/$1/$2' _ "$host" "$port" 2>/dev/null; do
+        if [ $((SECONDS - start)) -ge "$budget" ]; then
+          echo "wait-for-github: $host:$port unreachable after $((SECONDS - start))s; minting anyway" >&2
+          exit 0
+        fi
+        sleep 2
+      done
+      if [ $((SECONDS - start)) -gt 0 ]; then
+        echo "wait-for-github: network reachable after $((SECONDS - start))s" >&2
+      fi
+    '';
+  };
 in
 {
   # ReadWritePaths below must exist or the unit dies at NAMESPACE (226).
@@ -41,9 +89,25 @@ in
   # App key broker (modules/nixos/github-app-broker); this unit never holds
   # the App key.
   systemd.user.services.gh-token = lib.mkIf brokerOnHost {
+    # No custom StartLimit*: the restart backoff below never comes near the
+    # default 5-in-10s, and a tighter cap (tried: 4 per 15 min) is tripped by
+    # ordinary hand starts (`systemctl --user start gh-token`, vm-base) and
+    # then refuses the timer's next tick — the very gap this unit closes.
     Unit.Description = "Rotate GitHub App installation tokens (host + active Claude sandboxes)";
     Service = {
       Type = "oneshot";
+      ExecStartPre = "${waitForGithub}/bin/wait-for-github"
+        + " ${osConfig.services.githubAppBroker.apiUrl} 90";
+      # A transient GitHub or network failure after the wait is retried
+      # within minutes, not left until the next 20-min tick: the host token
+      # lives 60 min and consumers refuse it at 55, so one missed tick after
+      # a long suspend leaves every gh call failing. Backoff 30s → 5min; a
+      # lasting failure (broker down, App uninstalled) keeps retrying every
+      # 5 min — one cheap call each — until it recovers.
+      Restart = "on-failure";
+      RestartSec = "30s";
+      RestartSteps = 3;
+      RestartMaxDelaySec = "5min";
       ExecStart = "${mintGhToken}/bin/mint-gh-token %h/.config/github-app/config"
         + " %h/.cache/gh-tokens ${brokerSockets.token}";
       Nice = 5;

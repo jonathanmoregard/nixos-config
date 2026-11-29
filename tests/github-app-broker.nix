@@ -38,6 +38,17 @@ let
     tokenPermissions = { contents = "write"; metadata = "read"; };
     githubMcpServer = fakeServer;
   };
+
+  # The same programs pointed at a loopback port nothing listens on:
+  # GitHub unreachable, as right after resume before Wi-Fi is back.
+  programsOffline = import ../modules/nixos/github-app-broker/programs.nix {
+    inherit pkgs;
+    apiUrl = "http://127.0.0.1:${toString (port + 1)}";
+    appId = 1;
+    allowedOwners = [ "JonathanMoregard" ];
+    tokenPermissions = { contents = "write"; metadata = "read"; };
+    githubMcpServer = fakeServer;
+  };
 in
 pkgs.runCommand "github-app-broker-harness"
   {
@@ -105,6 +116,25 @@ pkgs.runCommand "github-app-broker-harness"
     expect "unlisted owner never minted" bash -c "! grep -q access_tokens <<< \"$asked\""
     mint '1 31337\n'
     expect "unknown installation refused" refused
+    # The refusal carries GitHub's own answer, so a real "no such
+    # installation" is told apart from GitHub being unreachable.
+    expect "unknown installation names GitHub's answer" \
+      grep -q "GitHub refused the lookup of installation 31337: .*404" <<< "$out_text"
+    expect "refusal stays one line" [ "$(wc -l <<< "$out_text")" = 1 ]
+
+    # GitHub unreachable (no network yet after resume, DNS down): the
+    # refusal says so, with curl's exit code, and does NOT claim the
+    # installation is unknown. Observed 2026-11-28: every resume-time mint
+    # was reported as "GitHub does not know installation …".
+    offline_rc=0
+    offline_text=$(printf '1 456\n' | ${programsOffline.mintToken}/bin/github-app-mint-token "$key" 2>/dev/null) || offline_rc=$?
+    expect "unreachable GitHub refused" \
+      bash -c '[ "$1" != 0 ] && [[ "$2" == refused:* ]]' _ "$offline_rc" "$offline_text"
+    expect "unreachable refusal stays one line" [ "$(wc -l <<< "$offline_text")" = 1 ]
+    expect "unreachable GitHub named as unreachable" \
+      grep -q "cannot reach GitHub to look up installation 456 (curl exit 7)" <<< "$offline_text"
+    expect "unreachable GitHub not called an unknown installation" \
+      bash -c "! grep -q 'does not know\|refused the lookup' <<< \"\$1\"" _ "$offline_text"
 
     # Only the configured App is signed for: another id is refused before
     # GitHub hears of it.

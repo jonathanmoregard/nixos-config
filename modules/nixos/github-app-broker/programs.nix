@@ -67,10 +67,23 @@ let
     # require_allowed_owner <installation_id>: refuse unless the installation
     # belongs to one of allowed_owners. Leaves GitHub's answer in
     # $installation for the permission intersection.
+    #
+    # Which failure it was is kept: curl exits 22 when GitHub answered with
+    # an HTTP error (--fail-with-body), anything else non-zero means GitHub
+    # was never reached (6 DNS, 7 connect, 28 timeout, 35/60 TLS). Folding
+    # both into "unknown installation" sent the 2026-11-28 resume-time
+    # failures (no Wi-Fi yet) down the wrong investigation.
     require_allowed_owner() {
-      local login
-      installation=$(github GET "/app/installations/$1") \
-        || refuse "GitHub does not know installation $1 of this App"
+      local login rc=0 detail
+      installation=$(github GET "/app/installations/$1") || rc=$?
+      if [ "$rc" != 0 ]; then
+        # One line, no control bytes, bounded: the refusal is one protocol line.
+        detail=$(tr '\n\r' '  ' <<< "$installation" | tr -d '[:cntrl:]' | cut -c1-300)
+        if [ "$rc" = 22 ]; then
+          refuse "GitHub refused the lookup of installation $1: $detail"
+        fi
+        refuse "cannot reach GitHub to look up installation $1 (curl exit $rc): $detail"
+      fi
       login=$(jq -r '.account.login // empty | ascii_downcase' <<< "$installation" 2>/dev/null) || login=""
       [[ "$login" =~ ^[a-z0-9][a-z0-9-]{0,38}$ ]] \
         || refuse "GitHub named no account for installation $1"
