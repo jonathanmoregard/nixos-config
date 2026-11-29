@@ -76,7 +76,13 @@ let
       [ "$gh_body" != "$out" ] || gh_body=""
       gh_status="''${meta%% *}"
       gh_err="''${meta#* }"
-      [[ "$gh_status" =~ ^[0-9]{3}$ ]] || { gh_status=000; gh_err="''${gh_err:-no status from curl}"; }
+      # No trailer (curl killed before -w printed): the last line is body,
+      # possibly a token fragment, so none of the output is kept.
+      if ! [[ "$gh_status" =~ ^[0-9]{3}$ ]]; then
+        gh_status=000
+        gh_err="curl ended without reporting a status"
+        gh_body=""
+      fi
     }
 
     # one_line <text>: fit for one protocol line and the journal — newlines
