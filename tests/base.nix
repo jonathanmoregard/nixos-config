@@ -4777,8 +4777,10 @@ in
     workstation.fail(f"su - jonathan -c 'cat {gh_app_key}'")
     workstation.fail(f"su - jonathan -c 'cp {gh_app_key} /tmp/stolen-key'")
 
-    # The timer must not mint behind the assertions' backs.
-    workstation.succeed(user_systemctl + " stop gh-token.timer'")
+    # The timer must not mint behind the assertions' backs. Nor may a retry:
+    # the boot-time tick ran before the config below exists, failed, and
+    # Restart=on-failure keeps it retrying; stopping the unit cancels that.
+    workstation.succeed(user_systemctl + " stop gh-token.timer gh-token.service'")
     workstation.wait_for_unit("fake-github-api.service")
     workstation.wait_for_open_port(${toString fakeGithubApiPort})
     workstation.succeed(

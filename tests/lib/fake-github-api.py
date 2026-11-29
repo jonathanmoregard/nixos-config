@@ -32,8 +32,24 @@ DEFAULT_PERMISSIONS = {
     "metadata": "read", "pull_requests": "write", "statuses": "read", "workflows": "write",
 }
 ACCOUNTS, PERMISSIONS = {}, {}
+# `<id>!drop=<login>`: the installation answers GET but its token POST gets
+# the connection closed with no HTTP answer (GitHub unreachable mid-mint).
+# `<id>!partial=<login>`: the token POST starts a 201 carrying the token,
+# then the connection dies mid-body (curl exit 18).
+# `<id>!garbage=<login>`: the token POST answers a complete 201 whose body
+# is not JSON but still holds a token fragment.
+DROP_POST, PARTIAL_POST, GARBAGE_POST = set(), set(), set()
 for arg in sys.argv[5:]:
     installation, rest = arg.split("=", 1)
+    if installation.endswith("!drop"):
+        installation = installation[: -len("!drop")]
+        DROP_POST.add(installation)
+    elif installation.endswith("!partial"):
+        installation = installation[: -len("!partial")]
+        PARTIAL_POST.add(installation)
+    elif installation.endswith("!garbage"):
+        installation = installation[: -len("!garbage")]
+        GARBAGE_POST.add(installation)
     login, _, perms = rest.partition(":")
     ACCOUNTS[installation] = login
     PERMISSIONS[installation] = (
@@ -104,6 +120,26 @@ class Handler(BaseHTTPRequestHandler):
             return
         if len(path) != 4 or path[3] != "access_tokens":
             self.reply(404, {"message": "Not Found"})
+            return
+        if path[2] in DROP_POST:
+            self.close_connection = True
+            return
+        if path[2] in PARTIAL_POST:
+            partial = ('{"token": "ghs_vm_' + path[2] + '", "expires_at": ').encode()
+            self.send_response(201)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(partial) + 100))
+            self.end_headers()
+            self.wfile.write(partial)
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        if path[2] in GARBAGE_POST:
+            garbage = ('<html>token ghs_vm_' + path[2] + ' oops').encode()
+            self.send_response(201)
+            self.send_header("Content-Length", str(len(garbage)))
+            self.end_headers()
+            self.wfile.write(garbage)
             return
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length) or b"{}")

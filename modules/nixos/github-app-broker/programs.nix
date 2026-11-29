@@ -54,36 +54,64 @@ let
     }
 
     # github <method> <path> [curl args...]: one App-authenticated call.
+    # Splits the result instead of handing back curl's mixed output:
+    #   gh_rc      curl's exit (non-zero: no complete HTTP answer — 6 DNS,
+    #              7 connect, 18 cut off mid-body, 28 timeout, 52 empty)
+    #   gh_status  the HTTP status (000 when there was none)
+    #   gh_err     curl's own one-line error message (%{errormsg})
+    #   gh_body    the response body — trusted only on gh_rc 0 + 2xx
+    # No --fail: an HTTP error is told apart by gh_status, not by exit 22.
     github() {
-      local method="$1" path="$2"
+      local method="$1" path="$2" out
       shift 2
-      curl -sS --fail-with-body --max-time 30 -X "$method" \
+      gh_rc=0
+      out=$(curl -s --max-time 30 -X "$method" \
         -H @<(printf 'Authorization: Bearer %s\n' "$jwt") \
         -H "Accept: application/vnd.github+json" \
         -H "X-GitHub-Api-Version: 2022-11-28" \
-        "$@" "$api_url$path" 2>&1
+        -w '\n%{http_code} %{errormsg}' \
+        "$@" "$api_url$path") || gh_rc=$?
+      local meta="''${out##*$'\n'}"
+      gh_body="''${out%$'\n'*}"
+      [ "$gh_body" != "$out" ] || gh_body=""
+      gh_status="''${meta%% *}"
+      gh_err="''${meta#* }"
+      [[ "$gh_status" =~ ^[0-9]{3}$ ]] || { gh_status=000; gh_err="''${gh_err:-no status from curl}"; }
+    }
+
+    # one_line <text>: fit for one protocol line and the journal — newlines
+    # folded, control bytes stripped, bounded.
+    one_line() { tr '\n\r' '  ' <<< "$1" | tr -d '[:cntrl:]' | cut -c1-300; }
+
+    # github_failure <what>: after `github`, rc 0 and nothing printed when
+    # GitHub answered 2xx in full; else rc 1 and one line saying which
+    # failure it was. Built from the status, curl's own message and the
+    # `message` field of GitHub's JSON error ONLY — never the raw body,
+    # which on a 201 cut off mid-transfer still carries the token. Telling
+    # "unreachable" from "refused" is the point: the 2026-11-28 resume-time
+    # failures (no Wi-Fi yet) were reported as "GitHub does not know
+    # installation N" and sent the investigation the wrong way.
+    github_failure() {
+      local message
+      if [ "$gh_rc" != 0 ]; then
+        printf 'cannot reach GitHub to %s (curl exit %s): %s\n' "$1" "$gh_rc" "$(one_line "$gh_err")"
+        return 1
+      fi
+      if ! [[ "$gh_status" =~ ^2 ]]; then
+        message=$(jq -r '.message // empty | strings' <<< "$gh_body" 2>/dev/null) || message=""
+        printf 'GitHub refused to %s: HTTP %s %s\n' "$1" "$gh_status" "$(one_line "$message")"
+        return 1
+      fi
     }
 
     # require_allowed_owner <installation_id>: refuse unless the installation
     # belongs to one of allowed_owners. Leaves GitHub's answer in
     # $installation for the permission intersection.
-    #
-    # Which failure it was is kept: curl exits 22 when GitHub answered with
-    # an HTTP error (--fail-with-body), anything else non-zero means GitHub
-    # was never reached (6 DNS, 7 connect, 28 timeout, 35/60 TLS). Folding
-    # both into "unknown installation" sent the 2026-11-28 resume-time
-    # failures (no Wi-Fi yet) down the wrong investigation.
     require_allowed_owner() {
-      local login rc=0 detail
-      installation=$(github GET "/app/installations/$1") || rc=$?
-      if [ "$rc" != 0 ]; then
-        # One line, no control bytes, bounded: the refusal is one protocol line.
-        detail=$(tr '\n\r' '  ' <<< "$installation" | tr -d '[:cntrl:]' | cut -c1-300)
-        if [ "$rc" = 22 ]; then
-          refuse "GitHub refused the lookup of installation $1: $detail"
-        fi
-        refuse "cannot reach GitHub to look up installation $1 (curl exit $rc): $detail"
-      fi
+      local login failure
+      github GET "/app/installations/$1"
+      failure=$(github_failure "look up installation $1") || refuse "$failure"
+      installation="$gh_body"
       login=$(jq -r '.account.login // empty | ascii_downcase' <<< "$installation" 2>/dev/null) || login=""
       [[ "$login" =~ ^[a-z0-9][a-z0-9-]{0,38}$ ]] \
         || refuse "GitHub named no account for installation $1"
@@ -138,11 +166,22 @@ in
       [ "$permissions" != '{}' ] || refuse "installation $installation_id holds none of the permitted permissions"
       body="{\"permissions\":$permissions}"
       [ -z "$repo_id" ] || body="{\"permissions\":$permissions,\"repository_ids\":[$repo_id]}"
-      if ! response=$(github POST "/app/installations/$installation_id/access_tokens" -d "$body"); then
-        echo "github-app-mint-token: GitHub refused installation $installation_id: $response" >&2
-        printf 'error: GitHub refused installation %s: %s\n' "$installation_id" "$response"
+      github POST "/app/installations/$installation_id/access_tokens" -d "$body"
+      if ! what=$(github_failure "mint for installation $installation_id"); then
+        echo "github-app-mint-token: $what" >&2
+        printf 'error: %s\n' "$what"
         exit 1
       fi
+      # A 2xx whose body is not a token (truncated without a length, or
+      # garbage) is an error too — and its body, which may hold a token
+      # fragment, is not repeated.
+      if ! jq -e '.token | strings | length > 0' <<< "$gh_body" >/dev/null 2>&1; then
+        what="GitHub answered HTTP $gh_status for installation $installation_id without a readable token"
+        echo "github-app-mint-token: $what" >&2
+        printf 'error: %s\n' "$what"
+        exit 1
+      fi
+      response=$(jq -c . <<< "$gh_body")
       echo "github-app-mint-token: minted for installation $installation_id''${repo_id:+ repo $repo_id}" >&2
       printf '%s\n' "$response"
     '';
