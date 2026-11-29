@@ -12,6 +12,9 @@ let
   # Only a host running the broker can mint; elsewhere (dellan) there is no
   # App key to reach, so no token unit.
   brokerOnHost = osConfig.services.githubAppBroker.enable or false;
+
+  # Bounded wait for the broker's API host after resume (./wait-for-github.nix).
+  waitForGithub = import ./wait-for-github.nix { inherit pkgs; };
 in
 {
   # ReadWritePaths below must exist or the unit dies at NAMESPACE (226).
@@ -41,9 +44,27 @@ in
   # App key broker (modules/nixos/github-app-broker); this unit never holds
   # the App key.
   systemd.user.services.gh-token = lib.mkIf brokerOnHost {
+    # No custom StartLimit*: the restart backoff below never comes near the
+    # default 5-in-10s, and a tighter cap (tried: 4 per 15 min) is tripped by
+    # ordinary hand starts (`systemctl --user start gh-token`, vm-base) and
+    # then refuses the timer's next tick — the very gap this unit closes.
     Unit.Description = "Rotate GitHub App installation tokens (host + active Claude sandboxes)";
     Service = {
       Type = "oneshot";
+      ExecStartPre = "${waitForGithub}/bin/wait-for-github"
+        + " ${osConfig.services.githubAppBroker.apiUrl} 90";
+      # A transient GitHub or network failure after the wait is retried
+      # within minutes, not left until the next 20-min tick: the host token
+      # lives 60 min and consumers refuse it at 55, so one missed tick after
+      # a long suspend leaves every gh call failing. Backoff 30s → 5min. A
+      # lasting failure (broker down, App uninstalled, one sandbox dir with a
+      # bad repo_id) keeps the whole unit retrying every 5 min until fixed:
+      # each retry reruns the network wait and re-mints EVERY token (two
+      # GitHub calls each), well inside the App's rate limit.
+      Restart = "on-failure";
+      RestartSec = "30s";
+      RestartSteps = 3;
+      RestartMaxDelaySec = "5min";
       ExecStart = "${mintGhToken}/bin/mint-gh-token %h/.config/github-app/config"
         + " %h/.cache/gh-tokens ${brokerSockets.token}";
       Nice = 5;

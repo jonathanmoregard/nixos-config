@@ -38,6 +38,17 @@ let
     tokenPermissions = { contents = "write"; metadata = "read"; };
     githubMcpServer = fakeServer;
   };
+
+  # The same programs pointed at a loopback port nothing listens on:
+  # GitHub unreachable, as right after resume before Wi-Fi is back.
+  programsOffline = import ../modules/nixos/github-app-broker/programs.nix {
+    inherit pkgs;
+    apiUrl = "http://127.0.0.1:${toString (port + 1)}";
+    appId = 1;
+    allowedOwners = [ "JonathanMoregard" ];
+    tokenPermissions = { contents = "write"; metadata = "read"; };
+    githubMcpServer = fakeServer;
+  };
 in
 pkgs.runCommand "github-app-broker-harness"
   {
@@ -54,7 +65,7 @@ pkgs.runCommand "github-app-broker-harness"
     : > "$log"
     python3 ${./lib/fake-github-api.py} ${fixture}/app.pub.pem ${toString port} \
       ${pkgs.openssl}/bin/openssl "$log" 456=jonathanmoregard 789=klaffat 999=stranger \
-      458=jonathanmoregard:contents=read,metadata=read 459=jonathanmoregard:issues=write &
+      458=jonathanmoregard:contents=read,metadata=read 459=jonathanmoregard:issues=write '460!drop=jonathanmoregard' '461!partial=jonathanmoregard' '462!garbage=jonathanmoregard' &
     for _ in $(seq 100); do
       curl -s -o /dev/null http://127.0.0.1:${toString port}/ && break
       sleep 0.1
@@ -105,6 +116,57 @@ pkgs.runCommand "github-app-broker-harness"
     expect "unlisted owner never minted" bash -c "! grep -q access_tokens <<< \"$asked\""
     mint '1 31337\n'
     expect "unknown installation refused" refused
+    # The refusal carries GitHub's own answer, so a real "no such
+    # installation" is told apart from GitHub being unreachable.
+    expect "unknown installation names GitHub's answer" \
+      grep -q "GitHub refused to look up installation 31337: HTTP 404 Not Found" <<< "$out_text"
+    expect "refusal stays one line" [ "$(wc -l <<< "$out_text")" = 1 ]
+
+    # GitHub unreachable (no network yet after resume, DNS down): the
+    # refusal says so, with curl's exit code, and does NOT claim the
+    # installation is unknown. Observed 2026-11-28: every resume-time mint
+    # was reported as "GitHub does not know installation …".
+    offline_rc=0
+    offline_text=$(printf '1 456\n' | ${programsOffline.mintToken}/bin/github-app-mint-token "$key" 2>/dev/null) || offline_rc=$?
+    expect "unreachable GitHub refused" \
+      bash -c '[ "$1" != 0 ] && [[ "$2" == refused:* ]]' _ "$offline_rc" "$offline_text"
+
+    # The token POST splits the same way: GitHub answering the lookup and
+    # then dropping the connection is "cannot reach", not "GitHub refused".
+    mint '1 460\n'
+    expect "dropped mint is an error" bash -c '[ "$1" != 0 ] && [[ "$2" == error:* ]]' _ "$rc" "$out_text"
+    expect "dropped mint named as unreachable" \
+      grep -q "cannot reach GitHub to mint for installation 460 (curl exit 52)" <<< "$out_text"
+    expect "dropped mint not called a GitHub refusal" \
+      bash -c "! grep -q 'GitHub refused' <<< \"\$1\"" _ "$out_text"
+
+    # A 201 cut off mid-body carries a token fragment; it must reach neither
+    # the reply's error detail nor the journal (stderr).
+    partial_rc=0
+    partial_err="$PWD/partial.err"
+    partial_out=$(printf '1 461\n' | ${programs.mintToken}/bin/github-app-mint-token "$key" 2>"$partial_err") || partial_rc=$?
+    expect "truncated mint is an error" bash -c '[ "$1" != 0 ] && [[ "$2" == error:* ]]' _ "$partial_rc" "$partial_out"
+    expect "truncated mint keeps the token out of the reply" bash -c "! grep -q ghs_vm <<< \"\$1\"" _ "$partial_out"
+    expect "truncated mint keeps the token out of the journal" bash -c "! grep -q ghs_vm \"\$1\"" _ "$partial_err"
+    expect "truncated mint named as cut off" \
+      grep -q "cannot reach GitHub to mint for installation 461 (curl exit 18)" <<< "$partial_out"
+
+    # A complete 2xx whose body is no token is an error, and the body is
+    # not repeated (it may hold a token fragment).
+    garbage_rc=0
+    garbage_err="$PWD/garbage.err"
+    garbage_out=$(printf '1 462\n' | ${programs.mintToken}/bin/github-app-mint-token "$key" 2>"$garbage_err") || garbage_rc=$?
+    expect "unreadable mint is an error" bash -c '[ "$1" != 0 ] && [[ "$2" == error:* ]]' _ "$garbage_rc" "$garbage_out"
+    expect "unreadable mint says so" grep -q "HTTP 201 for installation 462 without a readable token" <<< "$garbage_out"
+    expect "unreadable mint keeps the fragment out of the reply" bash -c "! grep -q ghs_vm <<< \"\$1\"" _ "$garbage_out"
+    expect "unreadable mint keeps the fragment out of the journal" bash -c "! grep -q ghs_vm \"\$1\"" _ "$garbage_err"
+    # A good mint still comes back as one line of token JSON.
+    mint '1 456\n'
+    expect "minted reply is one line" [ "$(wc -l <<< "$out_text")" = 1 ]
+    expect "unreachable GitHub named as unreachable" \
+      grep -q "cannot reach GitHub to look up installation 456 (curl exit 7)" <<< "$offline_text"
+    expect "unreachable GitHub not called an unknown installation" \
+      bash -c "! grep -q 'does not know\|GitHub refused' <<< \"\$1\"" _ "$offline_text"
 
     # Only the configured App is signed for: another id is refused before
     # GitHub hears of it.

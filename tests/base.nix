@@ -4777,8 +4777,10 @@ in
     workstation.fail(f"su - jonathan -c 'cat {gh_app_key}'")
     workstation.fail(f"su - jonathan -c 'cp {gh_app_key} /tmp/stolen-key'")
 
-    # The timer must not mint behind the assertions' backs.
-    workstation.succeed(user_systemctl + " stop gh-token.timer'")
+    # The timer must not mint behind the assertions' backs. Nor may a retry:
+    # the boot-time tick ran before the config below exists, failed, and
+    # Restart=on-failure keeps it retrying; stopping the unit cancels that.
+    workstation.succeed(user_systemctl + " stop gh-token.timer gh-token.service'")
     workstation.wait_for_unit("fake-github-api.service")
     workstation.wait_for_open_port(${toString fakeGithubApiPort})
     workstation.succeed(
@@ -4862,6 +4864,18 @@ in
         "journalctl --user -u gh-token.service -n 20 --no-pager'"
     )
     assert workstation.succeed(f"cat {host_token}").strip() == "ghs_vm_456"
+    # A failed mint is retried (Restart=on-failure), not left for the next
+    # 20-min tick: after a resume before Wi-Fi is back, the host token would
+    # otherwise age past its 55-min limit. Then cancel the pending retry so it
+    # cannot mint behind the assertions below.
+    gh_token_substate = workstation.succeed(
+        user_systemctl + " show -p SubState --value gh-token.service'"
+    ).strip()
+    assert gh_token_substate == "auto-restart", (
+        "gh-token.service failed but no retry is scheduled: SubState="
+        + gh_token_substate
+    )
+    workstation.succeed(user_systemctl + " stop gh-token.service'")
     workstation.succeed("systemctl start github-app-token.socket")
 
     # GitHub MCP: jonathan's wrapper relays stdio to a github-mcp-server
