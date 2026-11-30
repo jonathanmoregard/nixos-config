@@ -433,13 +433,9 @@
           let
             launcher = self.apps.${linuxSystem}.feature-vm.program;
           in
-          pkgsLinux.runCommand "feature-vm-research-source" { } ''
-            if grep -q 'research-agent-js-render' ${launcher}; then
-              echo "feature-vm still mounts a fixed stale research-agent worktree" >&2
-              exit 1
-            fi
-            touch $out
-          '';
+          pkgsLinux.runCommand "feature-vm-research-source" { } (import ./lib/script.nix ./feature-vm-research-source.sh {
+            launcher = launcher;
+          });
         # Not a VM lane: privacy invariant. The cache is public, so no host
         # may push every local build (a private flake's outputs would be
         # published). CI's push:main run is the only cache writer; it
@@ -465,11 +461,10 @@
         # against a stubbed GitHub/nix/cachix world. Every gate fails closed.
         cache-publisher-unit = pkgsLinux.runCommand "cache-publisher-unit" {
           nativeBuildInputs = [ pkgsLinux.python3 pkgsLinux.nix ];
-        } ''
-          CACHE_PUBLISHER_SRC=${./scripts/cache-publisher.py} \
-            python3 -W error::ResourceWarning ${./tests/cache-publisher/test_publisher.py} -v
-          touch $out
-        '';
+        } (import ./lib/script.nix ./cache-publisher-unit.sh {
+          cache_publisher_py = ./scripts/cache-publisher.py;
+          test_publisher_py = ./tests/cache-publisher/test_publisher.py;
+        });
         vm-cache-publisher = mkLane ./tests/cache-publisher.nix;
         # Not a VM lane: fail-closed contract harness for the merged-or-
         # inactive worktree sweeper (home/worktree-sweep-script.nix). Builds

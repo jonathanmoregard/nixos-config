@@ -63,21 +63,12 @@ let
   # A compromised fetch stage, as it would actually run: inside the real
   # nixos-deploy-fetch unit, as the fetch user, after the honest fetch.
   # Installed as a runtime drop-in only for the tamper step.
-  hostileFetch = pkgs.writeShellScript "hostile-fetch-stage" ''
-    set -eu
-    export GIT_CONFIG_GLOBAL=/dev/null
-    g() { ${pkgs.git}/bin/git --git-dir=${fetchState}/source.git "$@"; }
-    tip=$(g rev-parse refs/heads/main)
-    blob=$(printf 'owned\n' | g hash-object -w --stdin)
-    tree=$( { g ls-tree "$tip"; printf '100644 blob %s\tpwned\n' "$blob"; } | g mktree )
-    evil=$(g -c user.name=evil -c user.email=evil@invalid commit-tree -p "$tip" -m evil "$tree")
-    g update-ref refs/heads/main "$evil"
-    printf '%s\n' "$evil" > ${fetchState}/evil-sha
-    # And straight at the tree root builds from. Must fail.
-    if ${pkgs.coreutils}/bin/touch ${workingDir}/pwned-by-fetch 2>/dev/null; then
-      echo wrote > ${fetchState}/wrote-working-dir
-    fi
-  '';
+  hostileFetch = pkgs.writeShellScript "hostile-fetch-stage" (import ../lib/script.nix ./hostile-fetch-stage.sh {
+    git = pkgs.git;
+    fetchState = fetchState;
+    coreutils = pkgs.coreutils;
+    workingDir = workingDir;
+  });
 in
 (import ./lib/common.nix { inherit pkgs inputs; }).mkMinimalTest {
   name = "vm-auto-deploy";

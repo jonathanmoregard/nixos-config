@@ -81,17 +81,7 @@
   };
 
   # desaturate-all applet — cloned at activation time if missing
-  home.activation.installDesaturateApplet = lib.hm.dag.entryAfter ["writeBoundary"] ''
-    APPLET_DIR="$HOME/.local/share/cinnamon/applets/desaturate-all@hkoosha"
-    if [ ! -d "$APPLET_DIR" ]; then
-      mkdir -p "$(dirname "$APPLET_DIR")"
-      ${pkgs.git}/bin/git clone --depth 1 --filter=blob:none --sparse \
-        https://github.com/linuxmint/cinnamon-spices-applets.git /tmp/cinnamon-spices-tmp 2>/dev/null || true
-      if [ -d /tmp/cinnamon-spices-tmp ]; then
-        cd /tmp/cinnamon-spices-tmp && ${pkgs.git}/bin/git sparse-checkout set "desaturate-all@hkoosha"
-        cp -r /tmp/cinnamon-spices-tmp/"desaturate-all@hkoosha" "$APPLET_DIR" 2>/dev/null || true
-        rm -rf /tmp/cinnamon-spices-tmp
-      fi
-    fi
-  '';
+  home.activation.installDesaturateApplet = lib.hm.dag.entryAfter ["writeBoundary"] (import ../lib/script.nix ./activation-install-desaturate-applet.sh {
+    git = pkgs.git;
+  });
 }

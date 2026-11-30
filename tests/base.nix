@@ -32,26 +32,7 @@ let
   # what this lane owns is the half that only exists here - bootstrapping the
   # clone, refusing to execute anything jonathan could have written, and the
   # environment handed over. The stub records that environment.
-  claudePullerStub = pkgs.writeShellScript "claude-pull-stub" ''
-    printf '%s|%s|%s\n' "''${CLAUDE_PULL_REPO:-}" "''${CLAUDE_PULL_STATE_ROOT:-}" \
-      "''${CLAUDE_PULL_UNIT:-}" > "''${CLAUDE_PULL_STATE_ROOT:-/tmp}/handoff"
-    # ...and the PATH it was handed over with. The real puller needs these, and
-    # a systemd system service inherits a PATH that holds none of them unless
-    # the unit's runtimeInputs say so: measured 2026-10-27, `flock` was missing
-    # and the puller read `command not found` (127) as "another run holds the
-    # lock", exiting 0 — a tick that skips forever while the unit reports
-    # success. `getent` is the same shape found in review a day later: its
-    # absence reads as "the host is offline", which also exits 0 and also
-    # bypasses the alert counter. This file is what makes either regression
-    # fail the lane.
-    for tool in flock getent git python3 sed grep; do
-      if command -v "$tool" >/dev/null 2>&1; then
-        printf '%s ok\n' "$tool"
-      else
-        printf '%s MISSING\n' "$tool"
-      fi
-    done > "''${CLAUDE_PULL_STATE_ROOT:-/tmp}/tools"
-  '';
+  claudePullerStub = pkgs.writeShellScript "claude-pull-stub" (builtins.readFile ./claude-pull-stub.sh);
 
   # VSCodium settings fixtures. Kept as store files rather than printf'd
   # into the guest: JSONC inside a python string inside a shell string
@@ -168,12 +149,10 @@ let
   '';
 
   researchAgentMcpProbeProject = pkgs.runCommand
-    "vm-base-research-agent-mcp-probe-project" { } ''
-      mkdir -p "$out/mcp_server"
-      touch "$out/mcp_server/__init__.py"
-      cp ${researchAgentMcpProbePy} "$out/mcp_server/server.py"
-      cp ${researchAgentMcpProbePyproject} "$out/pyproject.toml"
-    '';
+    "vm-base-research-agent-mcp-probe-project" { } (import ../lib/script.nix ./vm-base-research-agent-mcp-probe-project.sh {
+      researchAgentMcpProbePy = researchAgentMcpProbePy;
+      researchAgentMcpProbePyproject = researchAgentMcpProbePyproject;
+    });
 
   githubAppKeyFixture = import ./lib/github-app-key-fixture.nix { inherit pkgs; };
   fakeGithubApiPort = 8787;
@@ -186,8 +165,6 @@ let
     # that repo's tests/enforced/test_skill_worktree_prose.py.
     jonathan = pkgs.writeText "workflow-jonathan.nix"
       (builtins.readFile ../home/jonathan.nix);
-    jonathanLinux = pkgs.writeText "workflow-jonathan-linux.nix"
-      (builtins.readFile ../home/jonathan-linux.nix);
   };
 
   # TLS trust-store probe for aggregator-ingest.service.
@@ -1323,9 +1300,25 @@ in
         or "fetch origin main:main" in c
         for c in live_active_commands
     ), f"unsafe NixOS sync remains in installed crontab:\n{live_crontab}"
-    crontab_activation_source = workstation.succeed(
-        "cat ${worktreeWorkflowSources.jonathanLinux}"
+    # Read the activation home-manager actually runs, not a source file: the
+    # installCrontab body may live in a .nix string or a .sh beside it.
+    # ExecStart is `hm-setup-env <home-manager-generation>`.
+    hm_exec_start = workstation.succeed(
+        "systemctl show -P ExecStart home-manager-jonathan.service"
     )
+    hm_generation = _re_cron.search(
+        r"/nix/store/[^ ;]+-home-manager-generation", hm_exec_start
+    )
+    assert hm_generation, (
+        f"no home-manager generation in the unit's ExecStart: {hm_exec_start}"
+    )
+    crontab_activation_source = workstation.succeed(
+        f"cat {hm_generation.group(0)}/activate"
+    )
+    assert (
+        '/run/wrappers/bin/crontab "$HOME/.config/crontab"'
+        in crontab_activation_source
+    ), "installCrontab is missing from the deployed home-manager activation"
     assert (
         '/run/wrappers/bin/crontab "$HOME/.config/crontab" || true'
         not in crontab_activation_source

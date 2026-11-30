@@ -30,44 +30,13 @@ let
     runtimeInputs = with pkgs; [
       bash coreutils findutils gnugrep gawk jq util-linux python3 systemd
     ];
-    text = ''
-      LOG_DIR="$HOME/.local/share/session-reflect"
-      SCRIPT="$HOME/.claude/skills/session-reflect/backfill.sh"
-      RUNLOG="$LOG_DIR/backfill.log"
-      mkdir -p "$LOG_DIR"
-      if [ -f "$RUNLOG" ] && [ "$(stat -c %s "$RUNLOG")" -gt 5242880 ]; then
-        mv -f -- "$RUNLOG" "$RUNLOG.1"
-      fi
-      export PATH="$HOME/.local/bin:$HOME/.claude/bin:$PATH"
-
-      if [ ! -f "$SCRIPT" ]; then
-        echo "$(date -Iseconds): drain not found at $SCRIPT, skipping" >> "$RUNLOG"
-        exit 0
-      fi
-      # `cmd || rc=$?` keeps the real status under set -e (PR #67 lesson).
-      rc=0
-      echo "$(date -Iseconds): drain start" >> "$RUNLOG"
-      bash "$SCRIPT" >> "$RUNLOG" 2>&1 || rc=$?
-      echo "$(date -Iseconds): drain exit $rc" >> "$RUNLOG"
-      exit "$rc"
-    '';
+    text = builtins.readFile ./session-reflect-backfill-run.sh;
   };
 
   failureNotify = pkgs.writeShellApplication {
     name = "session-reflect-backfill-failure-notify";
     runtimeInputs = [ pkgs.coreutils pkgs.libnotify ];
-    text = ''
-      RUNLOG="$HOME/.local/share/session-reflect/backfill.log"
-      RECORD="$HOME/.claude/reflections/backfill/last-run.json"
-      echo "session-reflect backfill drain failed — inspect: journalctl --user -u session-reflect-backfill ; tail $RUNLOG ; record: $RECORD"
-      if [ -r "$RECORD" ]; then
-        echo "last-run record: $(cat "$RECORD")"
-      fi
-      if ! notify-send -u critical "Reflection backfill FAILED" \
-        "session-reflect-backfill.service exited non-zero. journalctl --user -u session-reflect-backfill"; then
-        echo "notify-send failed (no notification daemon?) — failure recorded in journal + $RECORD only"
-      fi
-    '';
+    text = builtins.readFile ./session-reflect-backfill-failure-notify.sh;
   };
 in
 {

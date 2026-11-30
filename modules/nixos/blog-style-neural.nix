@@ -44,19 +44,10 @@
       # is optional (set in the user's env if a dedicated StyleDistance endpoint is
       # created; otherwise HF serverless). Each channel SKIPs cleanly if its key
       # file is unreadable, so partial provisioning is safe.
-      text = ''
-        export FASTDETECT_COMPLETIONS_URL="https://api.fireworks.ai/inference/v1/completions"
-        export FASTDETECT_MODEL="accounts/fireworks/models/gpt-oss-20b"
-        if [ -r "${config.age.secrets.fireworks-api-key.path}" ]; then
-          DEEPINFRA_API_KEY="$(< "${config.age.secrets.fireworks-api-key.path}")"
-          export DEEPINFRA_API_KEY
-        fi
-        if [ -r "${config.age.secrets.hf-token.path}" ]; then
-          HF_TOKEN="$(< "${config.age.secrets.hf-token.path}")"
-          export HF_TOKEN
-        fi
-        exec python3 "$HOME/.claude/skills/brand-copy/neural_channel.py" "$@"
-      '';
+      text = import ../../lib/script.nix ./blog-style-neural.sh {
+        path = config.age.secrets.fireworks-api-key.path;
+        path2 = config.age.secrets.hf-token.path;
+      };
     })
   ];
 }

@@ -463,15 +463,7 @@ in
   # past the checks that can still abort it, and before linkGeneration
   # because that is what needs the path free.
   home.activation.vscodiumExtensionsDirMigration =
-    lib.hm.dag.entryBetween [ "linkGeneration" ] [ "writeBoundary" ] ''
-      extDir="$HOME/.vscode-oss/extensions"
-      if [ -d "$extDir" ] && [ ! -L "$extDir" ]; then
-        moved="$extDir.pre-nix-$(date -u +%Y%m%dT%H%M%SZ)"
-        echo "vscodium: $extDir is an unmanaged directory and the declared" \
-             "extension set belongs at that path; moving it to $moved" >&2
-        run mv "$extDir" "$moved"
-      fi
-    '';
+    lib.hm.dag.entryBetween [ "linkGeneration" ] [ "writeBoundary" ] (builtins.readFile ./activation-vscodium-extensions-dir-migration.sh);
 
   # What the hourly probe diffs the live file against. A store symlink, so it
   # is exactly what this file declares and cannot be edited into agreement.
@@ -502,37 +494,17 @@ in
   # that a malformed settings.json leaves the activation unit active, so that
   # rename fails the gate rather than reaching the daily driver.
   home.activation.vscodiumMutableUserSettings = lib.mkForce (
-    lib.hm.dag.entryAfter [ "linkGeneration" ] ''
-      ${mutableSettingsFn}
-
-      # Pre-merge, because afterwards live == declared for every overlapping
-      # key and the evidence that one was overridden is gone. Never allowed
-      # to fail the activation: it is a reporting aid, not a gate.
-      if ${notDryRun}; then
-        ${driftTool}/bin/vscodium-drift-tool record \
-          --live ${lib.escapeShellArg settingsPath} \
-          --declared ${declaredSettings} \
-          --state-dir ${lib.escapeShellArg driftDir} || true
-      fi
-
-      if vscodeMutableSettings ${lib.escapeShellArg settingsPath} ${declaredSettings}; then
-        ${pkgs.coreutils}/bin/rm -f ${lib.escapeShellArg mergeFailedMarker} || true
-      else
-        vscodiumMergeStatus=$?
-        if ${notDryRun}; then
-          ${pkgs.coreutils}/bin/mkdir -p ${lib.escapeShellArg driftDir} || true
-          ${pkgs.coreutils}/bin/printf \
-            '{\n  "failed_at": "%s",\n  "status": %s\n}\n' \
-            "$(${pkgs.coreutils}/bin/date -Iseconds)" \
-            "$vscodiumMergeStatus" \
-            > ${lib.escapeShellArg mergeFailedMarker} || true
-        fi
-        errorEcho "VSCodium settings merge failed (status $vscodiumMergeStatus); declared settings not applied this activation, live file left as it was. Reported by nixos-drift-analyzer."
-        ${pkgs.libnotify}/bin/notify-send --urgency=normal \
-          "VSCodium settings not applied" \
-          "The declared settings could not be merged; your live file was left alone. Inspect: journalctl --user -u home-manager-${config.home.username}.service" \
-          || true
-      fi
-    ''
+    lib.hm.dag.entryAfter [ "linkGeneration" ] (import ../lib/script.nix ./activation-vscodium-mutable-user-settings.sh {
+      mutableSettingsFn = mutableSettingsFn;
+      notDryRun = notDryRun;
+      driftTool = driftTool;
+      settingsPath = lib.escapeShellArg settingsPath;
+      declaredSettings = declaredSettings;
+      driftDir = lib.escapeShellArg driftDir;
+      coreutils = pkgs.coreutils;
+      mergeFailedMarker = lib.escapeShellArg mergeFailedMarker;
+      libnotify = pkgs.libnotify;
+      username = config.home.username;
+    })
   );
 }

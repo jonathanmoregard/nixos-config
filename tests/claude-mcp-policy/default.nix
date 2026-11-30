@@ -6,11 +6,11 @@ let
   names = pkgs.writeText "claude-mcp-names.json"
     (builtins.toJSON (builtins.attrNames hostConfig.claude.mcp.servers));
 in
-pkgs.runCommand "claude-mcp-policy" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-  echo ${pkgs.lib.escapeShellArg (import ./eval.nix { inherit (pkgs) lib; })}
-  python3 ${./importer_contract.py} ${../../scripts/claude-mcp-import.py} \
-    ${etc."claude-code/mcp-servers.json".source} \
-    ${etc."claude-code/managed-settings.d/50-mcp.json".source} \
-    ${names}
-  touch $out
-''
+pkgs.runCommand "claude-mcp-policy" { nativeBuildInputs = [ pkgs.python3 ]; } (import ../../lib/script.nix ./claude-mcp-policy.sh {
+  import = pkgs.lib.escapeShellArg (import ./eval.nix { inherit (pkgs) lib; });
+  importer_contract_py = ./importer_contract.py;
+  claude_mcp_import_py = ../../scripts/claude-mcp-import.py;
+  claude_code_mcp_servers_json = etc."claude-code/mcp-servers.json".source;
+  claude_code_managed_settings_d_50_mcp_json = etc."claude-code/managed-settings.d/50-mcp.json".source;
+  names = names;
+})

@@ -101,12 +101,9 @@ let
   # way the settings.json hook does, then stays alive for $2 seconds. The
   # trailing `true` keeps bash from exec-ing sleep, which would rename the
   # process and orphan the marker's pid.
-  fakeClaude = pkgs.writeScriptBin "claude" ''
-    #!${pkgs.bash}/bin/bash
-    agent-activity mark < "$1"
-    sleep "$2"
-    true
-  '';
+  fakeClaude = pkgs.writeScriptBin "claude" (import ../lib/script.nix ./claude.sh {
+    bash = pkgs.bash;
+  });
 
   # Stands in for gdbus so cinnamon-rescue's branching can be driven without
   # wedging a real Cinnamon. $FAKE_GDBUS_MODE picks the shape:
@@ -120,69 +117,18 @@ let
   # GDBus answers both from its worker thread, so a Cinnamon whose main loop
   # has stopped dispatching still replies to them, and a probe built on them
   # can never detect the hang this exists to recover from.
-  fakeGdbus = pkgs.writeScriptBin "fake-gdbus" ''
-    #!${pkgs.bash}/bin/bash
-    mode="''${FAKE_GDBUS_MODE:-alive}"
-    args="$*"
-    # A started replacement owns the name, so "unowned" has to be able to
-    # become owned -- otherwise a started window manager could never be
-    # observed to take over and that assertion could not pass honestly.
-    took_over() {
-      [ -n "''${FAKE_TAKEOVER_MARKER:-}" ] && [ -e "$FAKE_TAKEOVER_MARKER" ]
-    }
-    case "$args" in
-      *"org.freedesktop.DBus.GetNameOwner org.Cinnamon"*)
-        if [ "$mode" = unowned ] && ! took_over; then
-          echo "Error: org.Cinnamon has no owner" >&2
-          exit 1
-        fi
-        echo "(':1.42',)" ;;
-      *"org.freedesktop.DBus.GetConnectionUnixProcessID org.Cinnamon"*)
-        if [ "$mode" = unowned ] && ! took_over; then
-          echo "Error: org.Cinnamon has no owner" >&2
-          exit 1
-        fi
-        # PID 1 always exists, so the /proc capture has a real target.
-        echo "(uint32 ''${FAKE_PID:-1},)" ;;
-      *"org.freedesktop.DBus.Properties.Get org.Cinnamon CinnamonVersion"*)
-        case "$args" in
-          *"--dest org.Cinnamon "*) : ;;
-          *) echo "FAKE: property read not aimed at org.Cinnamon: $args" >&2; exit 64 ;;
-        esac
-        case "$args" in
-          *"--object-path /org/Cinnamon "*) : ;;
-          *) echo "FAKE: property read on wrong object path: $args" >&2; exit 64 ;;
-        esac
-        # A replacement that has taken over makes the property read answer
-        # again, which is how a verified recovery is distinguished from a
-        # launch that blocked in XWindowEvent and never managed anything.
-        if [ "$mode" = alive ] || took_over; then
-          echo "(<'6.6.9'>,)"
-        else
-          echo "Error: Timeout was reached" >&2
-          exit 1
-        fi ;;
-      *Peer.Ping*|*Introspect*)
-        echo "FAKE: probed with a call GDBus answers off the main loop: $args" >&2
-        exit 64 ;;
-      *)
-        echo "FAKE: unexpected call: $args" >&2
-        exit 64 ;;
-    esac
-  '';
+  fakeGdbus = pkgs.writeScriptBin "fake-gdbus" (import ../lib/script.nix ./fake-gdbus.sh {
+    bash = pkgs.bash;
+  });
 
   # Records that a restart was attempted, instead of replacing the window
   # manager out from under the test session. FAKE_RESTART_TAKES_OVER=1 models
   # the replacement actually becoming the window manager; left unset it
   # models the launch blocking in XWindowEvent, which is what a wedged
   # Cinnamon does to it.
-  fakeRestart = pkgs.writeScriptBin "fake-cinnamon-restart" ''
-    #!${pkgs.bash}/bin/bash
-    echo restarted >> "$CINNAMON_RESCUE_RESTART_LOG"
-    if [ "''${FAKE_RESTART_TAKES_OVER:-0}" = 1 ]; then
-      : > "$FAKE_TAKEOVER_MARKER"
-    fi
-  '';
+  fakeRestart = pkgs.writeScriptBin "fake-cinnamon-restart" (import ../lib/script.nix ./fake-cinnamon-restart.sh {
+    bash = pkgs.bash;
+  });
 
   # argv[0] has to end in systemd-run for the transient-unit path (the
   # --setenv insertion and the unit name the cleanup stops) to be taken.

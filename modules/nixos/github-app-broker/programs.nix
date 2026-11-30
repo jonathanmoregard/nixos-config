@@ -95,44 +95,10 @@ in
   mintToken = pkgs.writeShellApplication {
     name = "github-app-mint-token";
     runtimeInputs = with pkgs; [ coreutils curl jq openssl ];
-    text = ''
-      refuse() {
-        printf 'refused: %s\n' "$1"
-        echo "github-app-mint-token: refused: $1" >&2
-        exit 1
-      }
-      ${common}
-
-      read_request 128
-      [[ "$line" =~ ^($id)\ ($id)(\ ($id))?$ ]] \
-        || refuse "request must be: <app_id> <installation_id> [<repo_id>]"
-      app_id="''${BASH_REMATCH[1]}"
-      installation_id="''${BASH_REMATCH[2]}"
-      repo_id="''${BASH_REMATCH[4]}"
-
-      require_app_id "$app_id"
-      sign_jwt "$app_id"
-      require_allowed_owner "$installation_id"
-      # Each capped permission the installation holds, at the lower of the
-      # two levels; one it does not hold is left out.
-      permissions=$(jq -c --argjson cap ${lib.escapeShellArg permissionsJson} '
-        (.permissions // {}) as $held
-        | $cap | with_entries(
-            select($held[.key] != null)
-            | .value = (if .value == "write" and ($held[.key] == "write" or $held[.key] == "admin")
-                        then "write" else "read" end))
-      ' <<< "$installation" 2>/dev/null) || refuse "GitHub named no permissions for installation $installation_id"
-      [ "$permissions" != '{}' ] || refuse "installation $installation_id holds none of the permitted permissions"
-      body="{\"permissions\":$permissions}"
-      [ -z "$repo_id" ] || body="{\"permissions\":$permissions,\"repository_ids\":[$repo_id]}"
-      if ! response=$(github POST "/app/installations/$installation_id/access_tokens" -d "$body"); then
-        echo "github-app-mint-token: GitHub refused installation $installation_id: $response" >&2
-        printf 'error: GitHub refused installation %s: %s\n' "$installation_id" "$response"
-        exit 1
-      fi
-      echo "github-app-mint-token: minted for installation $installation_id''${repo_id:+ repo $repo_id}" >&2
-      printf '%s\n' "$response"
-    '';
+    text = import ../../../lib/script.nix ./github-app-mint-token.sh {
+      common = common;
+      permissionsJson = lib.escapeShellArg permissionsJson;
+    };
   };
 
   # One header line in: `<app_id> <installation_id> [<flag> [<value>]]...`,
@@ -143,58 +109,9 @@ in
   mcpSession = pkgs.writeShellApplication {
     name = "github-app-mcp-session";
     runtimeInputs = with pkgs; [ coreutils curl jq openssl ];
-    text = ''
-      refuse() {
-        echo "github-app-mcp-session: refused: $1" >&2
-        exit 1
-      }
-      ${common}
-
-      read_request 4096
-      [[ "$line" =~ ^($id)\ ($id)((\ [[:graph:]]+)*)$ ]] \
-        || refuse "header must be: <app_id> <installation_id> [args...]"
-      app_id="''${BASH_REMATCH[1]}"
-      installation_id="''${BASH_REMATCH[2]}"
-      args=()
-      IFS=' ' read -r -a args <<< "''${BASH_REMATCH[3]}"
-
-      # The allowlist: which tools the session offers, and nothing else. A
-      # flag that could point the key-holding server at another host, write
-      # files or log traffic is refused by not being here.
-      i=0
-      while [ "$i" -lt "''${#args[@]}" ]; do
-        flag="''${args[$i]}"
-        case "$flag" in
-          --toolsets | --tools | --exclude-tools)
-            i=$((i + 1))
-            [[ "''${args[$i]:-}" =~ ^[a-z0-9][a-z0-9_,-]*$ ]] \
-              || refuse "value for $flag is not allowed"
-            ;;
-          --read-only | --lockdown-mode) ;;
-          *)
-            # Name a flag-shaped argument; never echo anything else.
-            [[ "$flag" =~ ^--?[a-z][a-z-]{0,40}$ ]] && refuse "argument $flag is not allowed"
-            refuse "argument is not allowed"
-            ;;
-        esac
-        i=$((i + 1))
-      done
-
-      # Lockdown is not the client's to drop: content from users without
-      # push access (the usual prompt-injection carrier) stays hidden.
-      lockdown=(--lockdown-mode)
-      for flag in "''${args[@]}"; do
-        [ "$flag" != --lockdown-mode ] || lockdown=()
-      done
-
-      require_app_id "$app_id"
-      sign_jwt "$app_id"
-      require_allowed_owner "$installation_id"
-      exec ${githubMcpServer}/bin/github-mcp-server stdio \
-        --app-id "$app_id" \
-        --app-installation-id "$installation_id" \
-        --app-private-key-path "$key" \
-        "''${args[@]}" "''${lockdown[@]}"
-    '';
+    text = import ../../../lib/script.nix ./github-app-mcp-session.sh {
+      common = common;
+      githubMcpServer = githubMcpServer;
+    };
   };
 }

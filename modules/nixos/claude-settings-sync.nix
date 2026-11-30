@@ -29,46 +29,27 @@ let
   # executes is the one that passed it, and a red suite fails the host build.
   project = pkgs.runCommand "claude-settings-project" {
     nativeBuildInputs = [ pkgs.python3 pkgs.jq ];
-  } ''
-    install -Dm755 ${../../scripts/claude-settings-project.py} $out/bin/claude-settings-project
-    substituteInPlace $out/bin/claude-settings-project \
-      --replace-fail '#!/usr/bin/env python3' '#!${pkgs.python3}/bin/python3'
-    PYTHONDONTWRITEBYTECODE=1 CLAUDE_SETTINGS_PROJECT_SRC=$out/bin/claude-settings-project \
-      python3 -W error::ResourceWarning ${../../tests/claude-settings-sync/test_project.py} -v
-  '';
+  } (import ../../lib/script.nix ./claude-settings-project.sh {
+    claude_settings_project_py = ../../scripts/claude-settings-project.py;
+    python3 = pkgs.python3;
+    test_project_py = ../../tests/claude-settings-sync/test_project.py;
+  });
 
   failureNotify = pkgs.writeShellApplication {
     name = "claude-settings-sync-failure-notify";
     runtimeInputs = [ pkgs.jq pkgs.coreutils ];
-    text = ''
-      result="''${MONITOR_SERVICE_RESULT:-unknown}"
-      status="''${MONITOR_EXIT_STATUS:-unknown}"
-      echo "claude-settings-sync FAILED (result=$result status=$status): merged claude-config settings are not reaching ${live}; inspect: journalctl -u claude-settings-sync.service -n 50"
-      mkdir -p -- ${failuresDir}
-      chmod 0755 -- ${failuresDir}
-      tmp=$(mktemp ${failuresDir}/.claude-settings-sync.XXXXXX)
-      jq -n \
-        --arg unit claude-settings-sync.service \
-        --arg result "$result" \
-        --arg status "$status" \
-        --arg invocation "''${MONITOR_INVOCATION_ID:-}" \
-        --arg failed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        --arg summary "Merged claude-config settings.json changes are not reaching ~/.claude/settings.json; the live file was left unchanged." \
-        --arg inspect "journalctl -u claude-settings-sync.service -n 50" \
-        '{unit: $unit, result: $result, exit_status: $status, invocation_id: $invocation, failed_at: $failed_at, summary: $summary, inspect: $inspect}' \
-        > "$tmp"
-      chmod 0644 -- "$tmp"
-      mv -f -- "$tmp" ${record}
-      echo "claude-settings-sync-failure-notify: recorded ${record}"
-    '';
+    text = import ../../lib/script.nix ./claude-settings-sync-failure-notify.sh {
+      live = live;
+      failuresDir = failuresDir;
+      record = record;
+    };
   };
 
   # Runs as root (the `+` below): the record directory is root's.
-  clearRecord = pkgs.writeShellScript "claude-settings-sync-clear" ''
-    if [ "''${SERVICE_RESULT:-}" = success ]; then
-      ${pkgs.coreutils}/bin/rm -f -- ${record}
-    fi
-  '';
+  clearRecord = pkgs.writeShellScript "claude-settings-sync-clear" (import ../../lib/script.nix ./claude-settings-sync-clear.sh {
+    coreutils = pkgs.coreutils;
+    record = record;
+  });
 in
 {
   systemd.services.claude-settings-sync = {

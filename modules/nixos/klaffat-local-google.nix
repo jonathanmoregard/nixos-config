@@ -39,17 +39,7 @@ let
   buildKlaffat = pkgs.writeShellApplication {
     name = "klaffat-local-google-build";
     runtimeInputs = [ pkgs.coreutils pkgs.nix ];
-    text = ''
-      set -euo pipefail
-      if [ "$#" -ne 1 ]; then
-        echo "klaffat-local-google-build: expected one worktree path" >&2
-        exit 2
-      fi
-      worktree=$1
-      cd "$worktree"
-      export CARGO_TARGET_DIR="$worktree/target/local-google"
-      exec nix develop --command cargo build -p klaffat-web --features test-endpoints
-    '';
+    text = builtins.readFile ./klaffat-local-google-build.sh;
   };
 
   # Each client id is public configuration and each client secret is not, so
@@ -163,157 +153,43 @@ let
   prepare = pkgs.writeShellApplication {
     name = "klaffat-local-google-prepare";
     runtimeInputs = [ pkgs.coreutils pkgs.findutils pkgs.python3 ];
-    text = ''
-      set -euo pipefail
-      umask 077
-
-      refuse() {
-        echo "klaffat-local-google: $1 — refusing" >&2
-        exit 2
-      }
-
-      cleanup() {
-        if [ -n "''${plaintext:-}" ]; then
-          rm -f -- "$plaintext"
-        fi
-        if [ -n "''${environment_tmp:-}" ]; then
-          rm -f -- "$environment_tmp"
-        fi
-      }
-      trap cleanup EXIT
-
-      # Never let a failed restart leave the previous credential file as an
-      # apparently current artifact.
-      rm -f -- ${lib.escapeShellArg "${runtimeDir}/google.env"}
-
-      selector=${lib.escapeShellArg cfg.selectionFile}
-      [ -f "$selector" ] && [ ! -L "$selector" ] \
-        || refuse "selection file is missing or not a regular file"
-      mapfile -t selections < "$selector"
-      [ "''${#selections[@]}" -eq 1 ] && [ -n "''${selections[0]}" ] \
-        || refuse "selection file must contain exactly one path"
-
-      worktree=$(readlink -e -- "''${selections[0]}") \
-        || refuse "selected worktree does not exist"
-      worktree_root=$(readlink -e -- ${lib.escapeShellArg cfg.worktreeRoot}) \
-        || refuse "configured worktree root does not exist"
-      relative="''${worktree#"$worktree_root"/}"
-      case "$worktree" in
-        "$worktree_root"/klaffat-*) ;;
-        *) refuse "selected path is outside the Klaffat worktree root" ;;
-      esac
-      [[ "$relative" != */* ]] \
-        || refuse "selected worktree must be an immediate child of the worktree root"
-
-      binary="$worktree/${expectedBinary}"
-      static="$worktree/${expectedStatic}"
-      kek="$worktree/${expectedKek}"
-      encrypted="$worktree/${cfg.encryptedEnvironmentRelativePath}"
-      public_config="$worktree/${cfg.publicConfigRelativePath}"
-
-      [ -f "$binary" ] && [ ! -L "$binary" ] && [ -x "$binary" ] \
-        || refuse "the expected Klaffat binary is missing, linked, or not executable"
-      [ "$(stat -c %U -- "$binary")" = ${lib.escapeShellArg cfg.operator} ] \
-        || refuse "the Klaffat binary is not owned by ${cfg.operator}"
-      [ -d "$static" ] && [ ! -L "$static" ] \
-        || refuse "the Klaffat static directory is missing or linked"
-      if find -H "$static" -mindepth 1 \
-          \( -type l -o \( ! -type f -a ! -type d \) \) -print -quit \
-          | grep -q .; then
-        refuse "the Klaffat static directory contains a link or special file"
-      fi
-      [ -f "$kek" ] && [ ! -L "$kek" ] \
-        || refuse "the Klaffat development KEK is missing or linked"
-      [ -f "$encrypted" ] && [ ! -L "$encrypted" ] \
-        || refuse "the encrypted Klaffat environment is missing or linked"
-      [ -f "$public_config" ] && [ ! -L "$public_config" ] \
-        || refuse "the Klaffat public configuration is missing or linked"
-      [ -r ${lib.escapeShellArg cfg.identityFile} ] \
-        || refuse "the host age identity is unavailable"
-
-      rm -rf -- ${lib.escapeShellArg preparedDir}
-      install -d -m 0555 -o root -g root ${lib.escapeShellArg preparedDir}
-      cp --no-dereference --preserve=mode,ownership -- "$binary" \
-        ${lib.escapeShellArg "${preparedDir}/klaffat"}
-      [ -f ${lib.escapeShellArg "${preparedDir}/klaffat"} ] \
-        && [ ! -L ${lib.escapeShellArg "${preparedDir}/klaffat"} ] \
-        && [ "$(stat -c %U -- ${lib.escapeShellArg "${preparedDir}/klaffat"})" = ${lib.escapeShellArg cfg.operator} ] \
-        || refuse "the copied Klaffat binary changed type or owner during preparation"
-      chown root:root ${lib.escapeShellArg "${preparedDir}/klaffat"}
-      chmod 0555 ${lib.escapeShellArg "${preparedDir}/klaffat"}
-      cp -a --no-preserve=ownership -- "$static" ${lib.escapeShellArg "${preparedDir}/static"}
-      if find -H ${lib.escapeShellArg "${preparedDir}/static"} -mindepth 1 \
-          \( -type l -o \( ! -type f -a ! -type d \) \) -print -quit \
-          | grep -q .; then
-        refuse "the prepared static directory contains a link or special file"
-      fi
-      chown -R root:root ${lib.escapeShellArg "${preparedDir}/static"}
-      find ${lib.escapeShellArg "${preparedDir}/static"} -type d -exec chmod 0555 {} +
-      find ${lib.escapeShellArg "${preparedDir}/static"} -type f -exec chmod 0444 {} +
-      cp --no-dereference --preserve=mode,ownership -- "$kek" \
-        ${lib.escapeShellArg "${preparedDir}/kek"}
-      [ -f ${lib.escapeShellArg "${preparedDir}/kek"} ] \
-        && [ ! -L ${lib.escapeShellArg "${preparedDir}/kek"} ] \
-        || refuse "the copied Klaffat development KEK changed type during preparation"
-      chown ${lib.escapeShellArg serviceUser}:${lib.escapeShellArg serviceUser} \
-        ${lib.escapeShellArg "${preparedDir}/kek"}
-      chmod 0400 ${lib.escapeShellArg "${preparedDir}/kek"}
-
-      encrypted_copy=${lib.escapeShellArg "${preparedDir}/klaffat-env.age"}
-      cp --no-dereference --preserve=mode,ownership -- "$encrypted" "$encrypted_copy"
-      [ -f "$encrypted_copy" ] && [ ! -L "$encrypted_copy" ] \
-        || refuse "the copied encrypted environment changed type during preparation"
-      chown root:root "$encrypted_copy"
-      chmod 0400 "$encrypted_copy"
-
-      plaintext=$(mktemp ${lib.escapeShellArg "${runtimeDir}/decrypted.XXXXXX"})
-      if ! timeout --signal=KILL ${toString cfg.decryptTimeoutSeconds} \
-          ${lib.escapeShellArg cfg.decryptProgram} --decrypt \
-          --identity ${lib.escapeShellArg cfg.identityFile} -- "$encrypted_copy" \
-          > "$plaintext" 2>/dev/null; then
-        refuse "the encrypted Klaffat environment could not be decrypted"
-      fi
-
-      environment_tmp=$(mktemp ${lib.escapeShellArg "${runtimeDir}/google.env.XXXXXX"})
-      if ! python3 ${extractGoogleEnvironment} "$plaintext" "$public_config" "$environment_tmp" 2>/dev/null; then
-        refuse "the decrypted environment does not contain valid OAuth client pairs"
-      fi
-      chown root:root "$environment_tmp"
-      chmod 0400 "$environment_tmp"
-      mv -f -- "$environment_tmp" ${lib.escapeShellArg "${runtimeDir}/google.env"}
-      environment_tmp=""
-      rm -f -- "$plaintext"
-      plaintext=""
-
-      printf '%s\n' "$worktree" > ${lib.escapeShellArg "${preparedDir}/source-worktree"}
-      chmod 0444 ${lib.escapeShellArg "${preparedDir}/source-worktree"}
-    '';
+    text = import ../../lib/script.nix ./klaffat-local-google-prepare.sh {
+      google_env = lib.escapeShellArg "${runtimeDir}/google.env";
+      selectionFile = lib.escapeShellArg cfg.selectionFile;
+      worktreeRoot = lib.escapeShellArg cfg.worktreeRoot;
+      expectedBinary = expectedBinary;
+      expectedStatic = expectedStatic;
+      expectedKek = expectedKek;
+      encryptedEnvironmentRelativePath = cfg.encryptedEnvironmentRelativePath;
+      publicConfigRelativePath = cfg.publicConfigRelativePath;
+      operator = lib.escapeShellArg cfg.operator;
+      operator2 = cfg.operator;
+      identityFile = lib.escapeShellArg cfg.identityFile;
+      preparedDir = lib.escapeShellArg preparedDir;
+      preparedDir_klaffat = lib.escapeShellArg "${preparedDir}/klaffat";
+      preparedDir_static = lib.escapeShellArg "${preparedDir}/static";
+      preparedDir_kek = lib.escapeShellArg "${preparedDir}/kek";
+      serviceUser = lib.escapeShellArg serviceUser;
+      env_age = lib.escapeShellArg "${preparedDir}/klaffat-env.age";
+      decrypted_XXXXXX = lib.escapeShellArg "${runtimeDir}/decrypted.XXXXXX";
+      decryptTimeoutSeconds = toString cfg.decryptTimeoutSeconds;
+      decryptProgram = lib.escapeShellArg cfg.decryptProgram;
+      env_XXXXXX = lib.escapeShellArg "${runtimeDir}/google.env.XXXXXX";
+      extractGoogleEnvironment = extractGoogleEnvironment;
+      preparedDir_worktree = lib.escapeShellArg "${preparedDir}/source-worktree";
+    };
   };
 
   runServer = pkgs.writeShellApplication {
     name = "klaffat-local-google-server";
     runtimeInputs = [ pkgs.coreutils ];
-    text = ''
-      set -euo pipefail
-      export BASE_URL=http://localhost:${toString cfg.port}
-      export DATABASE_URL='postgresql:///${databaseName}?host=/run/postgresql'
-      export KLAFFAT_BIND=127.0.0.1:${toString cfg.port}
-      export KLAFFAT_BUS=inprocess
-      export KLAFFAT_COOKIE_SECURE=0
-      export KLAFFAT_DEV_AUTH_TOKEN=klaffat-local-google-dev-auth-token
-      export KLAFFAT_DEV_MAILBOX=1
-      export KLAFFAT_ENV=development
-      export KLAFFAT_KEK_PATH=${preparedDir}/kek
-      export KLAFFAT_LOCAL_GOOGLE_STATE_DIR=${stateDir}
-      export KLAFFAT_MAILER=memory
-      export KLAFFAT_STATIC_DIR=${preparedDir}/static
-      export PORT=${toString cfg.port}
-      export RUST_LOG=info
-      unset ${lib.concatStringsSep " " (map lib.escapeShellArg endpointOverrideNames)}
-
-      ${preparedDir}/klaffat migrate
-      exec ${preparedDir}/klaffat
-    '';
+    text = import ../../lib/script.nix ./klaffat-local-google-server.sh {
+      port = toString cfg.port;
+      databaseName = databaseName;
+      preparedDir = preparedDir;
+      stateDir = stateDir;
+      endpointOverrideNames = lib.concatStringsSep " " (map lib.escapeShellArg endpointOverrideNames);
+    };
   };
 
   verifyListener = pkgs.writers.writePython3Bin "klaffat-local-google-verify-listener" { } ''
@@ -424,114 +300,15 @@ let
   launcher = pkgs.writeShellApplication {
     name = "klaffat-local-google";
     runtimeInputs = [ pkgs.coreutils pkgs.curl pkgs.git pkgs.systemd pkgs.util-linux ];
-    text = ''
-      set -euo pipefail
-      usage() {
-        echo "usage: klaffat-local-google start <klaffat-worktree> | status | stop" >&2
-        exit 2
-      }
-      [ "$#" -ge 1 ] || usage
-      action=$1
-      shift
-      case "$action" in
-        start)
-          [ "$#" -eq 1 ] || usage
-          requested=$1
-          worktree=$(readlink -e -- "$requested") || {
-            echo "klaffat-local-google: worktree does not exist: $requested" >&2
-            exit 2
-          }
-          root=$(readlink -e -- ${lib.escapeShellArg cfg.worktreeRoot}) || {
-            echo "klaffat-local-google: worktree root does not exist" >&2
-            exit 2
-          }
-          relative="''${worktree#"$root"/}"
-          case "$worktree" in
-            "$root"/klaffat-*) ;;
-            *)
-              echo "klaffat-local-google: expected an immediate klaffat-* child of $root" >&2
-              exit 2
-              ;;
-          esac
-          if [[ "$relative" == */* ]]; then
-            echo "klaffat-local-google: expected an immediate klaffat-* child of $root" >&2
-            exit 2
-          fi
-          origin=$(git -C "$worktree" config --get remote.origin.url 2>/dev/null || true)
-          case "$origin" in
-            ${acceptedOriginPatterns}) ;;
-            *)
-              echo "klaffat-local-google: '$worktree' is not a Klaffat worktree (unexpected origin)" >&2
-              exit 2
-              ;;
-          esac
-          selector=${lib.escapeShellArg cfg.selectionFile}
-          install -d -m 0700 "$(dirname "$selector")"
-          exec 8>"$selector.lock"
-          chmod 0600 "$selector.lock"
-          flock --exclusive 8
-          ${lib.escapeShellArg cfg.buildProgram} "$worktree"
-          [ -x "$worktree/${expectedBinary}" ] || {
-            echo "klaffat-local-google: build did not produce ${expectedBinary}" >&2
-            exit 1
-          }
-          selector_tmp=$(mktemp "$(dirname "$selector")/worktree.XXXXXX")
-          trap 'rm -f -- "$selector_tmp"' EXIT
-          printf '%s\n' "$worktree" > "$selector_tmp"
-          chmod 0600 "$selector_tmp"
-          mv -f -- "$selector_tmp" "$selector"
-          trap - EXIT
-          # Cancel every previous state, including an in-flight activation,
-          # before checking the fixed IPv4 listener. A static unit that has
-          # never been loaded can make stop return non-zero, so verify the
-          # resulting state instead of trusting that return code alone.
-          systemctl stop ${serviceName}.service 2>/dev/null || true
-          stopped_state=$(systemctl show --property=ActiveState --value ${serviceName}.service 2>/dev/null || true)
-          case "$stopped_state" in
-            ""|inactive|failed) ;;
-            *)
-              echo "klaffat-local-google: could not stop the previous service activation" >&2
-              exit 1
-              ;;
-          esac
-          if (exec 9<>/dev/tcp/127.0.0.1/${toString cfg.port}) 2>/dev/null; then
-            echo "klaffat-local-google: port ${toString cfg.port} is already in use — refusing to start" >&2
-            exit 1
-          fi
-          if (exec 9<>/dev/tcp/::1/${toString cfg.port}) 2>/dev/null; then
-            echo "klaffat-local-google: IPv6 localhost port ${toString cfg.port} is already in use — refusing to start" >&2
-            exit 1
-          fi
-
-          # A never-started static unit is discoverable but not yet loaded;
-          # reset-failed returns non-zero in that healthy first-start state.
-          # Start below remains mandatory and carries the real auth/error
-          # signal.
-          systemctl reset-failed ${serviceName}.service 2>/dev/null || true
-          if ! systemctl start ${serviceName}.service; then
-            echo "klaffat-local-google: service did not become healthy; run: systemctl status ${serviceName}.service" >&2
-            exit 1
-          fi
-          if [ "$(systemctl show --property=ActiveState --value ${serviceName}.service 2>/dev/null || true)" != active ]; then
-            echo "klaffat-local-google: service stopped after becoming healthy; run: systemctl status ${serviceName}.service" >&2
-            exit 1
-          fi
-          # systemctl start returns only after ExecStartPost proves that the
-          # main process itself owns 127.0.0.1:${toString cfg.port} and serves health.
-          echo "Klaffat with real Google Calendar is ready: http://localhost:${toString cfg.port}"
-          exit 0
-          ;;
-        status)
-          [ "$#" -eq 0 ] || usage
-          systemctl --no-pager status ${serviceName}.service
-          ;;
-        stop)
-          [ "$#" -eq 0 ] || usage
-          systemctl stop ${serviceName}.service
-          ;;
-        *) usage ;;
-      esac
-    '';
+    text = import ../../lib/script.nix ./klaffat-local-google.sh {
+      worktreeRoot = lib.escapeShellArg cfg.worktreeRoot;
+      acceptedOriginPatterns = acceptedOriginPatterns;
+      selectionFile = lib.escapeShellArg cfg.selectionFile;
+      buildProgram = lib.escapeShellArg cfg.buildProgram;
+      expectedBinary = expectedBinary;
+      serviceName = serviceName;
+      port = toString cfg.port;
+    };
   };
 in
 {

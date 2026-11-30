@@ -1,0 +1,3 @@
+# Most *.sh here are script bodies read by lib/script.nix, which have no
+# shebang: Nix supplies the interpreter (writeShellApplication & co.).
+shell=bash
