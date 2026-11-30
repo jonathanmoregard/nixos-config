@@ -165,10 +165,6 @@ let
     # that repo's tests/enforced/test_skill_worktree_prose.py.
     jonathan = pkgs.writeText "workflow-jonathan.nix"
       (builtins.readFile ../home/jonathan.nix);
-    # The crontab activation body lives in its own .sh since the shell
-    # outline; the "|| true" guard below reads that file.
-    crontabActivation = pkgs.writeText "workflow-activation-install-crontab.sh"
-      (builtins.readFile ../home/activation-install-crontab.sh);
   };
 
   # TLS trust-store probe for aggregator-ingest.service.
@@ -1304,9 +1300,25 @@ in
         or "fetch origin main:main" in c
         for c in live_active_commands
     ), f"unsafe NixOS sync remains in installed crontab:\n{live_crontab}"
-    crontab_activation_source = workstation.succeed(
-        "cat ${worktreeWorkflowSources.crontabActivation}"
+    # Read the activation home-manager actually runs, not a source file: the
+    # installCrontab body may live in a .nix string or a .sh beside it.
+    # ExecStart is `hm-setup-env <home-manager-generation>`.
+    hm_exec_start = workstation.succeed(
+        "systemctl show -P ExecStart home-manager-jonathan.service"
     )
+    hm_generation = _re_cron.search(
+        r"/nix/store/[^ ;]+-home-manager-generation", hm_exec_start
+    )
+    assert hm_generation, (
+        f"no home-manager generation in the unit's ExecStart: {hm_exec_start}"
+    )
+    crontab_activation_source = workstation.succeed(
+        f"cat {hm_generation.group(0)}/activate"
+    )
+    assert (
+        '/run/wrappers/bin/crontab "$HOME/.config/crontab"'
+        in crontab_activation_source
+    ), "installCrontab is missing from the deployed home-manager activation"
     assert (
         '/run/wrappers/bin/crontab "$HOME/.config/crontab" || true'
         not in crontab_activation_source

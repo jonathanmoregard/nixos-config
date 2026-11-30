@@ -105,6 +105,19 @@ if grep -q 'revising: a medical or electrical answer' cite-exhaust.out; then fai
 python3 @citeUnit@ "$(grep -o '/nix/store/[^ ]*-offline-ai.py' @offlineAi@/bin/offline-ai | head -1)" \
   || fail "citation rules"
 
+# --- search_config reaches the shell scripts kept in .sh files beside the
+# .nix that reads them, not only the .nix files.
+printf 'WEDGE_THRESHOLD=2\n' > config/watchdog.sh
+python3 -I - "$(grep -o '/nix/store/[^ ]*-offline-ai.py' @offlineAi@/bin/offline-ai | head -1)" <<'PY' \
+  || fail "search_config does not search .sh files"
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("offline_ai", sys.argv[1])
+oai = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(oai)
+sys.exit(0 if "watchdog.sh:1:" in oai.search_config("WEDGE_THRESHOLD") else 1)
+PY
+rm config/watchdog.sh
+
 # --- tool output is budgeted so a long conversation stays inside the
 # model's context: one result is capped, and its tail says how much was
 # left out and what to do; once the retained results exceed the budget

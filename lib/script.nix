@@ -11,15 +11,21 @@
 # copied to the store), so a script reads back as the same string the inline
 # version was. Pure evaluation: no import-from-derivation.
 #
-# Every var must appear in the script: an unused one is a stale or misspelled
-# placeholder, and evaluation stops on it.
+# Placeholders and vars must match both ways, or evaluation stops: a var with
+# no @var@ in the script, or an @word@ left in the script that no var fills
+# (a misspelled or forgotten placeholder).
 path: vars:
 let
   names = builtins.attrNames vars;
   text = builtins.readFile path;
   unused = builtins.filter (n: builtins.length (builtins.split "@${n}@" text) == 1) names;
+  # Blank out each filled placeholder, then look for any @word@ still there.
+  blanked = builtins.replaceStrings (map (n: "@${n}@") names) (map (_: "") names) text;
+  unfilled = builtins.filter builtins.isList (builtins.split "(@[A-Za-z_][A-Za-z0-9_]*@)" blanked);
 in
 if unused != [ ] then
   throw "${toString path}: no @${builtins.head unused}@ placeholder for var `${builtins.head unused}`"
+else if unfilled != [ ] then
+  throw "${toString path}: placeholder ${builtins.head (builtins.head unfilled)} has no var"
 else
   builtins.replaceStrings (map (n: "@${n}@") names) (map (n: "${vars.${n}}") names) text
