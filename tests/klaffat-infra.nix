@@ -170,130 +170,17 @@ let
   fakeGoogleDecryptor = pkgs.writeShellApplication {
     name = "fake-klaffat-google-decryptor";
     runtimeInputs = [ pkgs.coreutils ];
-    text = ''
-      set -euo pipefail
-      encrypted=""
-      for argument in "$@"; do
-        encrypted=$argument
-      done
-      mode=$(cat "$encrypted")
-      case "$mode" in
-        valid)
-          # The client id is public configuration and lives in the Klaffat
-          # repo, not in agenix — the encrypted bundle carries the secret
-          # alone. This is what the real klaffat-env.age has looked like since
-          # the repo split public config out of it.
-          printf '%s\n' \
-            'KLAFFAT_GOOGLE_CLIENT_SECRET=TEST-google-secret' \
-            'UNRELATED_SECRET=must-not-reach-server'
-          ;;
-        legacy-pair)
-          # An older bundle that still carries a matching client id: accepted,
-          # because it agrees with the public configuration.
-          printf '%s\n' \
-            'KLAFFAT_GOOGLE_CLIENT_ID=TEST-google-client.apps.googleusercontent.com' \
-            'KLAFFAT_GOOGLE_CLIENT_SECRET=TEST-google-secret' \
-            'UNRELATED_SECRET=must-not-reach-server'
-          ;;
-        mismatched-id)
-          # A bundle whose client id contradicts the repo's public config:
-          # refused, because the two sources disagree about which Google client
-          # this is and guessing would pair a secret with the wrong client.
-          printf '%s\n' \
-            'KLAFFAT_GOOGLE_CLIENT_ID=OTHER-google-client.apps.googleusercontent.com' \
-            'KLAFFAT_GOOGLE_CLIENT_SECRET=TEST-google-secret'
-          ;;
-        secretless)
-          printf '%s\n' 'UNRELATED_SECRET=must-not-reach-server'
-          ;;
-        with-microsoft)
-          # Microsoft is optional: its secret rides in the same bundle and its
-          # id comes from public configuration, exactly like Google's.
-          printf '%s\n' \
-            'KLAFFAT_GOOGLE_CLIENT_SECRET=TEST-google-secret' \
-            'KLAFFAT_MS_CLIENT_SECRET=TEST-microsoft-secret' \
-            'UNRELATED_SECRET=must-not-reach-server'
-          ;;
-        malformed)
-          printf '%s\n' \
-            'KLAFFAT_GOOGLE_CLIENT_ID=TEST-google-client.apps.googleusercontent.com' \
-            'KLAFFAT_GOOGLE_CLIENT_SECRET=bad value with spaces'
-          ;;
-        duplicate)
-          printf '%s\n' \
-            'KLAFFAT_GOOGLE_CLIENT_ID=one' \
-            'KLAFFAT_GOOGLE_CLIENT_ID=two' \
-            'KLAFFAT_GOOGLE_CLIENT_SECRET=TEST-google-secret'
-          ;;
-        fail) exit 23 ;;
-        hang) sleep 30 ;;
-        *) exit 24 ;;
-      esac
-    '';
+    text = builtins.readFile ./fake-klaffat-google-decryptor.sh;
   };
-  fakeGoogleBuilder = pkgs.writeShellScript "fake-klaffat-google-builder" ''
-    set -eu
-    test "$#" -eq 1
-    if [ "$1" = ${lib.escapeShellArg localGoogleFixture} ] \
-        && [ -e /tmp/klaffat-hold-build ]; then
-      printf 'entered\n' > /tmp/klaffat-build-entered
-      while [ -e /tmp/klaffat-hold-build ]; do
-        sleep 0.1
-      done
-    fi
-    exit 0
-  '';
+  fakeGoogleBuilder = pkgs.writeShellScript "fake-klaffat-google-builder" (import ../lib/script.nix ./fake-klaffat-google-builder.sh {
+    localGoogleFixture = lib.escapeShellArg localGoogleFixture;
+  });
   fakeKlaffat = pkgs.writeShellApplication {
     name = "fake-klaffat";
     runtimeInputs = [ pkgs.coreutils pkgs.python3 ];
-    text = ''
-      set -euo pipefail
-      state="''${KLAFFAT_LOCAL_GOOGLE_STATE_DIR:?}"
-      if [ "''${1:-}" = migrate ]; then
-        if [ -e "$state/hold-migration" ]; then
-          printf 'entered\n' > "$state/migration-entered"
-          while [ -e "$state/hold-migration" ]; do
-            sleep 0.1
-          done
-        fi
-        printf 'migrated\n' > "$state/migrated"
-        exit 0
-      fi
-
-      required=0
-      [ -n "''${KLAFFAT_GOOGLE_CLIENT_ID:-}" ] \
-        && [ -n "''${KLAFFAT_GOOGLE_CLIENT_SECRET:-}" ] \
-        && required=1
-      microsoft=0
-      [ -n "''${KLAFFAT_MS_CLIENT_ID:-}" ] \
-        && [ -n "''${KLAFFAT_MS_CLIENT_SECRET:-}" ] \
-        && microsoft=1
-      unrelated=0
-      [ -n "''${UNRELATED_SECRET:-}" ] && unrelated=1
-      mock=0
-      for name in ${lib.concatStringsSep " " endpointOverrideNames}; do
-        if printenv "$name" >/dev/null 2>&1; then
-          mock=1
-        fi
-      done
-      printf 'required=%s\nmicrosoft=%s\nunrelated=%s\nmock=%s\n' \
-        "$required" "$microsoft" "$unrelated" "$mock" > "$state/evidence"
-
-      starts=0
-      if [ -f "$state/starts" ]; then
-        starts=$(cat "$state/starts")
-      fi
-      starts=$((starts + 1))
-      printf '%s\n' "$starts" > "$state/starts"
-
-      if [ -e "$state/no-health" ]; then
-        exec sleep infinity
-      fi
-      install -d "$state/http"
-      printf 'ok\n' > "$state/http/healthz"
-      cd "$state/http"
-      exec python3 -m http.server "''${PORT:?}" --bind 127.0.0.1
-    '';
+    text = import ../lib/script.nix ./fake-klaffat.sh {
+      endpointOverrideNames = lib.concatStringsSep " " endpointOverrideNames;
+    };
   };
 in
 common.mkMinimalTest {

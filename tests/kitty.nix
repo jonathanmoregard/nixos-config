@@ -46,40 +46,7 @@ let
   # broke the generated test-script with a Python "unexpected indent"
   # lint error because the shebang at column 0 forced strip-width = 0,
   # leaving the surrounding 4-space test-script indent in place.
-  testCopyPipeline = pkgs.writeShellScript "vm-kitty-test-copy-pipeline" ''
-    set -euo pipefail
-    PAYLOAD='sudo sh -c '"'"'echo 0000:00:05.0 > /sys/bus/pci/drivers/intel-ipu6/unbind && sleep 1 && echo
-      0000:00:05.0 > /sys/bus/pci/drivers/intel-ipu6/bind && sleep 2 && systemctl reset-failed
-      v4l2-relayd-ipu6.service && systemctl restart v4l2-relayd-ipu6.service && sleep 4 &&
-      systemctl is-active v4l2-relayd-ipu6.service && journalctl -u v4l2-relayd-ipu6.service
-      --since "10 sec ago" --no-pager | tail -10'"'"
-    EXPECTED='sudo sh -c '"'"'echo 0000:00:05.0 > /sys/bus/pci/drivers/intel-ipu6/unbind && sleep 1 && echo 0000:00:05.0 > /sys/bus/pci/drivers/intel-ipu6/bind && sleep 2 && systemctl reset-failed v4l2-relayd-ipu6.service && systemctl restart v4l2-relayd-ipu6.service && sleep 4 && systemctl is-active v4l2-relayd-ipu6.service && journalctl -u v4l2-relayd-ipu6.service --since "10 sec ago" --no-pager | tail -10'"'"
-    rm -f /tmp/vm-kitty-copy-out
-    sh -c 'printf %s "$0" | kitty-copy-unwrap > /tmp/vm-kitty-copy-out' "$PAYLOAD"
-    RESULT=$(cat /tmp/vm-kitty-copy-out)
-    if [ "$RESULT" != "$EXPECTED" ]; then
-      printf 'Phase A FAIL: unwrap pipeline did not recover the original single line\n' >&2
-      printf 'payload:  %q\n' "$PAYLOAD" >&2
-      printf 'expected: %q\n' "$EXPECTED" >&2
-      printf 'got:      %q\n' "$RESULT" >&2
-      exit 1
-    fi
-    # Result must be exactly one line — no embedded newlines.
-    LINES=$(printf '%s\n' "$RESULT" | awk 'END { print NR }')
-    if [ "$LINES" -ne 1 ]; then
-      printf 'Phase A FAIL: unwrap produced %s lines, expected 1\n' "$LINES" >&2
-      exit 2
-    fi
-    # Trailing-newline regression check. The kitten only writes what
-    # split/join produced; result must not end with \n. Auto-execute-
-    # on-paste safety.
-    if [ "$(tail -c1 /tmp/vm-kitty-copy-out | wc -c)" -ne 1 ] || \
-       [ "$(tail -c1 /tmp/vm-kitty-copy-out)" = "" ]; then
-      printf 'Phase A FAIL: output has trailing newline (would auto-execute on paste)\n' >&2
-      exit 3
-    fi
-    echo "Phase A OK: TUI-wrapped 5-row payload unwrapped to original single line"
-  '';
+  testCopyPipeline = pkgs.writeShellScript "vm-kitty-test-copy-pipeline" (builtins.readFile ./vm-kitty-test-copy-pipeline.sh);
 
   # Shared by the two behavioural key phases below. Poll, never sleep for a
   # fixed span: every wait in them is for a condition a loaded CI runner can
@@ -198,55 +165,14 @@ let
         time.sleep(0.1)
   '';
 
-  interruptTest = pkgs.writeShellScript "vm-kitty-interrupt" ''
-    set -eu
-    PATH=/run/current-system/sw/bin:$PATH
-    # Raw binary, for the reason spelled out in pasteDecisionTest below.
-    KITTY=${pkgs.kitty}/bin/kitty
-    # xdotool is the instrument, not the thing under test, so pin it instead
-    # of resolving it from the session's PATH.
-    XDOTOOL=${pkgs.xdotool}/bin/xdotool
-    sock=unix:/tmp/kitty-interrupt.sock
-    res=/tmp/kitty-interrupt.txt
-    ready=/tmp/kitty-interrupt.ready
-    log=/tmp/kitty-interrupt.log
-
-    ${waitForSh}
-    ${focusKittySh}
-
-    rm -f "$res" "$ready"
-
-    $KITTY -o allow_remote_control=yes --listen-on "$sock" \
-      ${pkgs.python3}/bin/python3 ${interruptObserverPy} "$res" "$ready" \
-      >"$log" 2>&1 &
-    kpid=$!
-    # `wait` as well as `kill`: this script returning before kitty is
-    # reaped would leave its window alive for the next phase to count.
-    trap 'kill $kpid 2>/dev/null || true; wait $kpid 2>/dev/null || true' EXIT
-
-    if ! wait_for 600 "$KITTY @ --to $sock ls"; then
-      echo "FAIL: test kitty never opened its socket" >&2
-      cat "$log" >&2 || true
-      exit 1
-    fi
-    if ! wait_for 300 "grep -qx READY $ready"; then
-      echo "FAIL: the SIGINT observer never started in the pane" >&2
-      cat "$log" >&2 || true
-      exit 1
-    fi
-
-    focus_one_kitty
-    $XDOTOOL key ctrl+c
-
-    if ! wait_for 100 "grep -qx INTERRUPTED $res"; then
-      echo "FAIL: ctrl+c with nothing selected did not reach the program," \
-           "so the interrupt is gone" >&2
-      echo "  observed: $(cat "$res" 2>/dev/null || echo '<no result file>')" >&2
-      cat "$log" >&2 || true
-      exit 1
-    fi
-    echo "PASS ctrl+c with nothing selected still interrupts the program"
-  '';
+  interruptTest = pkgs.writeShellScript "vm-kitty-interrupt" (import ../lib/script.nix ./vm-kitty-interrupt.sh {
+    kitty = pkgs.kitty;
+    xdotool = pkgs.xdotool;
+    waitForSh = waitForSh;
+    focusKittySh = focusKittySh;
+    python3 = pkgs.python3;
+    interruptObserverPy = interruptObserverPy;
+  });
 
   # Phase A4 — the OTHER half of the interrupt guarantee: that
   # `clear_selection` stops a stale selection from swallowing the next ctrl+c.
@@ -308,82 +234,14 @@ let
         time.sleep(0.05)
   '';
 
-  selectionTest = pkgs.writeShellScript "vm-kitty-selection-interrupt" ''
-    set -eu
-    PATH=/run/current-system/sw/bin:$PATH
-    KITTY=${pkgs.kitty}/bin/kitty
-    XDOTOOL=${pkgs.xdotool}/bin/xdotool
-    sock=unix:/tmp/kitty-selection.sock
-    res=/tmp/kitty-selection.txt
-    ready=/tmp/kitty-selection.ready
-    log=/tmp/kitty-selection.log
-
-    ${waitForSh}
-    ${focusKittySh}
-
-    rm -f "$res" "$ready"
-
-    # No --config: this must exercise the DEPLOYED chain, xclip pipeline and
-    # all. Press 1 therefore leaves a real xclip clipboard owner behind, which
-    # is exactly what the desktop does and is harmless here -- Phase A2 has
-    # finished with the clipboard and the session phases that follow do not
-    # touch it.
-    $KITTY -o allow_remote_control=yes --listen-on "$sock" \
-      ${pkgs.python3}/bin/python3 ${selectObserverPy} "$res" "$ready" \
-      >"$log" 2>&1 &
-    kpid=$!
-    # `wait` as well as `kill`: this script returning before kitty is
-    # reaped would leave its window alive for the next phase to count.
-    trap 'kill $kpid 2>/dev/null || true; wait $kpid 2>/dev/null || true' EXIT
-
-    if ! wait_for 600 "$KITTY @ --to $sock ls"; then
-      echo "FAIL: test kitty never opened its socket" >&2
-      cat "$log" >&2 || true
-      exit 1
-    fi
-    if ! wait_for 300 "grep -qx READY $ready"; then
-      echo "FAIL: the selection observer never started in the pane" >&2
-      cat "$log" >&2 || true
-      exit 1
-    fi
-
-    focus_one_kitty
-
-    $XDOTOOL mousemove --window "$wid" 20 20 mousedown 1 \
-             mousemove --window "$wid" 60 30 \
-             mousemove --window "$wid" 480 70 mouseup 1
-
-    # Instrument check, deliberately distinct from a verdict about the keymap.
-    if ! wait_for 50 "$KITTY @ --to $sock get-text --extent selection \
-        | tr -d '[:space:]' | grep -q SELECTME"; then
-      echo "FAIL: the drag selected nothing, so this run measured the drag" \
-           "and not the binding -- the keymap verdict is UNKNOWN, not bad" >&2
-      exit 1
-    fi
-    echo "selection confirmed in the pane"
-
-    $XDOTOOL key ctrl+c
-    # A consumed key produces no observable event, so there is nothing to poll
-    # for here; this waits long enough that a SIGINT would have landed. The
-    # press-2 assertion below is the one that polls.
-    wait_for 10 false || true
-    after1=$(cat "$res")
-    if [ "$after1" != "INTERRUPTS=0" ]; then
-      echo "FAIL: ctrl+c WITH a selection interrupted ($after1); the copy" \
-           "half of the chain is not consuming the key" >&2
-      exit 1
-    fi
-
-    $XDOTOOL key ctrl+c
-    if ! wait_for 100 "grep -qx INTERRUPTS=1 $res"; then
-      echo "FAIL: the second ctrl+c did not interrupt (observed" \
-           "$(cat "$res" 2>/dev/null || echo '<none>')), so a stale selection" \
-           "is swallowing interrupts -- clear_selection is not doing its job" >&2
-      cat "$log" >&2 || true
-      exit 1
-    fi
-    echo "PASS copy consumes ctrl+c, and the next ctrl+c interrupts again"
-  '';
+  selectionTest = pkgs.writeShellScript "vm-kitty-selection-interrupt" (import ../lib/script.nix ./vm-kitty-selection-interrupt.sh {
+    kitty = pkgs.kitty;
+    xdotool = pkgs.xdotool;
+    waitForSh = waitForSh;
+    focusKittySh = focusKittySh;
+    python3 = pkgs.python3;
+    selectObserverPy = selectObserverPy;
+  });
 
   # Phase A2 — the ctrl+v DECISION, behaviourally. The config assertions in
   # configParseProbe prove the binding points at a runnable decider; they say
@@ -494,175 +352,12 @@ let
             f.write(repr(buf) if buf else "NOTHING")
   '';
 
-  pasteDecisionTest = pkgs.writeShellScript "vm-kitty-paste-decision" ''
-    set -eu
-    PATH=/run/current-system/sw/bin:$PATH
-    PNG=/tmp/paste-decision.png
-    TOKEN=PASTEDECISIONTOKEN
-    # The raw binary, never a bare `kitty`. On the deployed PATH that name is
-    # the session-restoring wrapper from home/kitty.nix (see configParseProbe
-    # below), and every path through it that opens a terminal ends in
-    # `exec kitty -1`. Under single-instance a second invocation hands its
-    # arguments to the first instance and exits, so --listen-on would never
-    # open a socket and the case would fail as "never opened its socket" --
-    # for reasons depending only on what else happened to be running. The
-    # wrapper does pass `kitty @` through untouched, so those calls were
-    # never at risk, but there is no reason to depend on that here.
-    KITTY=${pkgs.kitty}/bin/kitty
-
-    ${waitForSh}
-
-    # Only ever the clipboard owner this script started. `pkill -f 'xclip
-    # -selection clipboard'` would also reap an owner belonging to the user's
-    # own session -- harmless in a disposable VM, wrong as a habit, and the
-    # pid costs nothing to keep.
-    owner=""
-    stop_owner() {
-      [ -n "$owner" ] || return 0
-      kill "$owner" 2>/dev/null || true
-      wait_for 50 "! kill -0 $owner 2>/dev/null" || true
-      owner=""
-    }
-    trap stop_owner EXIT
-
-    decider=$(command -v kitty-paste-smart || true)
-    if [ -z "$decider" ]; then
-      echo "FAIL: kitty-paste-smart is not on the deployed PATH" >&2
-      exit 1
-    fi
-    echo "decider: $decider"
-
-    # A real 1x1 PNG, so an image clipboard is an image and not a guess.
-    printf '%s' \
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==' \
-      | base64 -d > "$PNG"
-
-    # One kitty per case, each on its own socket with a fresh observer, so a
-    # case cannot read bytes left over from the previous one and none of them
-    # disturb the session phases that follow.
-    probe_case() {
-      # $1 = case name, $2 = clipboard setup command, $3 = condition that
-      # proves the clipboard is really serving what this case needs before a
-      # decision is asked for. Per-case rather than one shared predicate: the
-      # text case checks the served CONTENT, so it cannot pass by agreeing
-      # with the same TARGETS reasoning the decider under test uses.
-      name=$1
-      setup=$2
-      ready=$3
-      sock=unix:/tmp/paste-decision-$name.sock
-      res=/tmp/paste-decision-$name.txt
-      rdy=/tmp/paste-decision-$name.ready
-      log=/tmp/paste-decision-$name.log
-
-      # So a re-run in the same VM cannot read a previous case's result.
-      rm -f "$res" "$rdy"
-
-      stop_owner
-      # Both halves of this line are load-bearing, and neither is obvious.
-      #
-      # The redirect: xclip as a clipboard owner never exits, so if it
-      # inherits a pipe it holds that pipe open forever -- the hang Phase A's
-      # comment above describes, and which this function reproduced when its
-      # result was read through a command substitution. The result therefore
-      # travels by file and the daemon gets no pipe.
-      #
-      # The `&` INSIDE the eval'd string: written `eval "$setup" &` instead,
-      # the `&` backgrounds the eval builtin, so $! is the pid of the subshell
-      # eval forks and xclip is its child. Killing that pid then leaves the
-      # real clipboard owner alive to fight the next case for the selection --
-      # measured, and strictly worse than the `pkill -f` this replaced. With
-      # the `&` inside, eval runs in this shell and $! is the pipeline's last
-      # element, which is xclip itself.
-      eval "$setup >/dev/null 2>&1 &"
-      owner=$!
-      if ! wait_for 100 "$ready"; then
-        echo "FAIL: $name: clipboard never served the case's own payload" >&2
-        return 1
-      fi
-
-      $KITTY -o allow_remote_control=yes --listen-on "$sock" \
-        ${pkgs.python3}/bin/python3 ${pasteObserverPy} "$res" "$rdy" \
-        >"$log" 2>&1 &
-      kpid=$!
-      if ! wait_for 600 "$KITTY @ --to $sock ls"; then
-        echo "FAIL: $name: test kitty never opened its socket" >&2
-        cat "$log" >&2 || true
-        kill $kpid 2>/dev/null || true
-        return 1
-      fi
-      # The socket says kitty is up, NOT that the observer has started, left
-      # canonical mode and had its keyboard-protocol push processed. Asking
-      # for a decision before that loses an image case's keypress to VLNEXT
-      # (measured; see the observer's docstring). This is the handshake
-      # Phase A3 already had and this phase did not.
-      if ! wait_for 300 "grep -qx READY $rdy"; then
-        echo "FAIL: $name: the observer never confirmed the kitty keyboard" \
-             "protocol, so a keypress could not have been observed reliably" >&2
-        cat "$log" >&2 || true
-        kill $kpid 2>/dev/null || true
-        return 1
-      fi
-
-      # >/dev/null: `launch` prints the new window id, and a background launch
-      # has none, so it otherwise prints a bare 0 into the lane's output.
-      $KITTY @ --to "$sock" launch --type=background \
-        --allow-remote-control "$decider" >/dev/null
-
-      # The observer writes NOTHING before it reads anything and overwrites
-      # that with repr(buf) on the first byte, so "no longer NOTHING" is
-      # exactly "something arrived". A timeout here is NOT failed on: the
-      # per-case assertion below can tell "nothing arrived" from "the wrong
-      # thing arrived" and says which, which is the more useful message.
-      #
-      # The `-f` test is not redundant. grep exits 2 on a missing file, and
-      # `!` turns that into success, so without it this wait returns
-      # immediately on the first attempt whenever the file is not there yet
-      # and the case kills kitty before anything could arrive. READY already
-      # implies the file exists; this keeps the predicate true on its own.
-      wait_for 100 "[ -f $res ] && ! grep -qx NOTHING $res" || true
-
-      kill $kpid 2>/dev/null || true
-      wait $kpid 2>/dev/null || true
-    }
-
-    rc=0
-
-    echo "--- image case"
-    probe_case image \
-      "xclip -selection clipboard -t image/png -i $PNG" \
-      "xclip -selection clipboard -t TARGETS -o | grep -qx image/png" || rc=1
-    got=$(cat /tmp/paste-decision-image.txt 2>/dev/null || true)
-    echo "    observed: $got"
-    case $got in
-      *'118;5u'*)
-        echo "PASS image clipboard -> real keypress handed to the application" ;;
-      *"$TOKEN"*)
-        echo "FAIL: image clipboard pasted text instead of handing over the key" >&2
-        rc=1 ;;
-      *)
-        echo "FAIL: image clipboard delivered neither the key nor a paste" >&2
-        rc=1 ;;
-    esac
-
-    echo "--- text case"
-    probe_case text \
-      "printf '%s' $TOKEN | xclip -selection clipboard -i" \
-      "xclip -selection clipboard -o | grep -qx $TOKEN" || rc=1
-    got=$(cat /tmp/paste-decision-text.txt 2>/dev/null || true)
-    echo "    observed: $got"
-    case $got in
-      *"$TOKEN"*)
-        echo "PASS text clipboard -> pasted the text" ;;
-      *'118;5u'*)
-        echo "FAIL: text clipboard handed over the key instead of pasting" >&2
-        rc=1 ;;
-      *)
-        echo "FAIL: text clipboard delivered neither a paste nor the key" >&2
-        rc=1 ;;
-    esac
-
-    exit $rc
-  '';
+  pasteDecisionTest = pkgs.writeShellScript "vm-kitty-paste-decision" (import ../lib/script.nix ./vm-kitty-paste-decision.sh {
+    kitty = pkgs.kitty;
+    waitForSh = waitForSh;
+    python3 = pkgs.python3;
+    pasteObserverPy = pasteObserverPy;
+  });
 
   # Config-parse probe, run through `kitty +runpy` so the check uses
   # kitty's OWN loader (and therefore the deployed kitty version's
@@ -673,13 +368,11 @@ let
   # wrapper from home/kitty.nix; handed `+runpy` it does not pass the argument
   # through — it proceeds to open a terminal and blocks until the 3600s test
   # timeout.
-  configParseProbe = pkgs.writeShellScript "vm-kitty-config-parse-probe" ''
-    set -euo pipefail
-    # Bounded so a future hang fails the lane in a minute with a clear
-    # rc=124 instead of burning the whole test timeout.
-    exec ${pkgs.coreutils}/bin/timeout 60 \
-      ${pkgs.kitty}/bin/kitty +runpy "$(cat ${configParseProbePy})"
-  '';
+  configParseProbe = pkgs.writeShellScript "vm-kitty-config-parse-probe" (import ../lib/script.nix ./vm-kitty-config-parse-probe.sh {
+    coreutils = pkgs.coreutils;
+    kitty = pkgs.kitty;
+    configParseProbePy = configParseProbePy;
+  });
 
   # Kept in a writeText and passed as `"$(cat …)"` rather than inlined:
   # Python is indentation-sensitive and an embedded multi-line block
@@ -1011,14 +704,10 @@ let
   # Keep this parent shell alive while its foreground Codex child runs. The
   # background Claude child is forked first, giving live `kitty @ ls` the
   # observed order: headless Claude before root Codex in one pane.
-  testMixedAgentPane = pkgs.writeShellScriptBin "mixed-agent-pane" ''
-    set -eu
-    ${testClaude}/bin/claude \
-      --model haiku --max-turns 20 --print score-proposals &
-    claude_pid=$!
-    trap 'kill "$claude_pid" 2>/dev/null || true' EXIT
-    ${testCodex}/bin/codex resume "$1"
-  '';
+  testMixedAgentPane = pkgs.writeShellScriptBin "mixed-agent-pane" (import ../lib/script.nix ./mixed-agent-pane.sh {
+    testClaude = testClaude;
+    testCodex = testCodex;
+  });
 in
 (import ./lib/common.nix { inherit pkgs inputs; }).mkFeatureTest {
   name = "vm-kitty";

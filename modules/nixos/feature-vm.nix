@@ -58,14 +58,7 @@ let
     {
       nativeBuildInputs = [ pkgs.age pkgs.openssh ];
       names = fixtureSecretNames;
-    } ''
-      mkdir -p "$out"
-      ssh-keygen -q -t ed25519 -N "" -C "feature-vm fixture identity" -f "$out/id_ed25519"
-      pub="$(cat "$out/id_ed25519.pub")"
-      for n in $names; do
-        printf 'feature-vm-fixture-%s' "$n" | age -r "$pub" -o "$out/$n.age"
-      done
-    '';
+    } (builtins.readFile ./feature-vm-secrets.sh);
 
   # A fixed sshd host key for the VM, so the launcher can pin it
   # (StrictHostKeyChecking=yes against its own known_hosts) instead of
@@ -195,16 +188,7 @@ in
       # are never copied into the VM). The anchored exclude matches the
       # directory itself, so rsync never opendir()s it — an include-dir +
       # exclude-contents pair still lists it. The mkdir recreates it.
-      script = ''
-        dest=/home/jonathan/Repos/research-agent
-        mkdir -p "$dest"
-        rsync -a --delete --chown=jonathan:users \
-          --exclude=.venv --exclude=__pycache__ \
-          --exclude=/reports/_quarantine/ \
-          /mnt/research-agent-src/ "$dest/"
-        mkdir -p "$dest/reports/_quarantine"
-        chown jonathan:users "$dest" "$dest/reports" "$dest/reports/_quarantine"
-      '';
+      script = builtins.readFile ./feature-vm-research-agent-copy.sh;
     };
 
     # agenix opens only fixtures here: the klaffat ones (a real-shaped

@@ -43,11 +43,9 @@ in
     nativeBuildInputs = [ prev.makeWrapper ];
     passthru = { inherit model; };
     meta.mainProgram = "prompt-injection-scan";
-  } ''
-    mkdir -p $out/bin $out/libexec
-    cp ${../scripts/prompt-injection-scan.py} $out/libexec/prompt-injection-scan.py
-    makeWrapper ${python}/bin/python3 $out/bin/prompt-injection-scan \
-      --add-flags $out/libexec/prompt-injection-scan.py \
-      --set PROMPT_INJECTION_MODEL_DIR ${model}
-  '';
+  } (import ../lib/script.nix ./prompt-injection-scan.sh {
+    prompt_injection_scan_py = ../scripts/prompt-injection-scan.py;
+    python = python;
+    model = model;
+  });
 }

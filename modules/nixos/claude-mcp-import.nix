@@ -18,46 +18,26 @@ let
 
   import' = pkgs.runCommand "claude-mcp-import" {
     nativeBuildInputs = [ pkgs.python3 ];
-  } ''
-    install -Dm755 ${../../scripts/claude-mcp-import.py} $out/bin/claude-mcp-import
-    substituteInPlace $out/bin/claude-mcp-import \
-      --replace-fail '#!/usr/bin/env python3' '#!${pkgs.python3}/bin/python3'
-    PYTHONDONTWRITEBYTECODE=1 CLAUDE_MCP_IMPORT_SRC=$out/bin/claude-mcp-import \
-      python3 -W error::ResourceWarning ${../../tests/claude-mcp-import/test_import.py} -v
-  '';
+  } (import ../../lib/script.nix ./claude-mcp-import.sh {
+    claude_mcp_import_py = ../../scripts/claude-mcp-import.py;
+    python3 = pkgs.python3;
+    test_import_py = ../../tests/claude-mcp-import/test_import.py;
+  });
 
   failureNotify = pkgs.writeShellApplication {
     name = "claude-mcp-import-failure-notify";
     runtimeInputs = [ pkgs.jq pkgs.coreutils ];
-    text = ''
-      result="''${MONITOR_SERVICE_RESULT:-unknown}"
-      status="''${MONITOR_EXIT_STATUS:-unknown}"
-      echo "claude-mcp-import FAILED (result=$result status=$status): the managed MCP server list is not reaching ${live}; inspect: journalctl -u claude-mcp-import.service -n 50"
-      mkdir -p -- ${failuresDir}
-      chmod 0755 -- ${failuresDir}
-      tmp=$(mktemp ${failuresDir}/.claude-mcp-import.XXXXXX)
-      trap 'rm -f -- "$tmp"' EXIT
-      jq -n \
-        --arg unit claude-mcp-import.service \
-        --arg result "$result" \
-        --arg status "$status" \
-        --arg invocation "''${MONITOR_INVOCATION_ID:-}" \
-        --arg failed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        --arg summary "Managed mcp-servers.json changes are not reaching ~/.claude.json; the live MCP server list is stale." \
-        --arg inspect "journalctl -u claude-mcp-import.service -n 50" \
-        '{unit: $unit, result: $result, exit_status: $status, invocation_id: $invocation, failed_at: $failed_at, summary: $summary, inspect: $inspect}' \
-        > "$tmp"
-      chmod 0644 -- "$tmp"
-      mv -f -- "$tmp" ${record}
-      echo "claude-mcp-import-failure-notify: recorded ${record}"
-    '';
+    text = import ../../lib/script.nix ./claude-mcp-import-failure-notify.sh {
+      live = live;
+      failuresDir = failuresDir;
+      record = record;
+    };
   };
 
-  clearRecord = pkgs.writeShellScript "claude-mcp-import-clear" ''
-    if [ "''${SERVICE_RESULT:-}" = success ]; then
-      ${pkgs.coreutils}/bin/rm -f -- ${record}
-    fi
-  '';
+  clearRecord = pkgs.writeShellScript "claude-mcp-import-clear" (import ../../lib/script.nix ./claude-mcp-import-clear.sh {
+    coreutils = pkgs.coreutils;
+    record = record;
+  });
 in
 {
   systemd.services.claude-mcp-import = {

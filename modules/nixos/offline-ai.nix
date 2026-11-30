@@ -224,24 +224,10 @@ let
   libraryServe = pkgs.writeShellApplication {
     name = "offline-ai-library-serve";
     runtimeInputs = [ pkgs.kiwix-tools pkgs.zim-tools pkgs.coreutils ];
-    text = ''
-      dir="''${OFFLINE_AI_ZIM_DIR:-${corpus}/kiwix}"
-      port="''${OFFLINE_AI_LIBRARY_PORT:-${toString libraryPort}}"
-      shopt -s nullglob
-      good=()
-      for zim in "$dir"/*.zim; do
-        if zimdump info -- "$zim" > /dev/null 2>&1; then
-          good+=("$zim")
-        else
-          echo "skipping unreadable archive: $zim" >&2
-        fi
-      done
-      if [ "''${#good[@]}" -eq 0 ]; then
-        echo "no readable .zim archive in $dir; fetch some with: offline-ai library fetch" >&2
-        exit 1
-      fi
-      exec kiwix-serve --address 127.0.0.1 --port "$port" "''${good[@]}"
-    '';
+    text = import ../../lib/script.nix ./offline-ai-library-serve.sh {
+      corpus = corpus;
+      libraryPort = toString libraryPort;
+    };
   };
 
   # Downloads the archives the survival corpus lists (type: kiwix) into the
@@ -249,11 +235,11 @@ let
   libraryFetch = pkgs.writeShellApplication {
     name = "offline-ai-library-fetch";
     runtimeInputs = [ (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
-    text = ''
-      export OFFLINE_AI_SOURCES="''${OFFLINE_AI_SOURCES:-${home}/Repos/survival-corpus/sources.yaml}"
-      export OFFLINE_AI_ZIM_DIR="''${OFFLINE_AI_ZIM_DIR:-${corpus}/kiwix}"
-      exec python3 ${../../scripts/offline-ai-library-fetch.py} "$@"
-    '';
+    text = import ../../lib/script.nix ./offline-ai-library-fetch.sh {
+      home = home;
+      corpus = corpus;
+      offline_ai_library_fetch_py = ../../scripts/offline-ai-library-fetch.py;
+    };
   };
 
   # Every setting is a default the environment may override; the check in
@@ -271,27 +257,23 @@ let
       pkgs.man-db
       libraryFetch
     ];
-    text = ''
-      export OFFLINE_AI_URL="''${OFFLINE_AI_URL:-http://127.0.0.1:${toString port}}"
-      # The default model alone, as the smoke test and a run without the
-      # table read it; the table itself follows.
-      export OFFLINE_AI_UNIT="''${OFFLINE_AI_UNIT:-${default.unit}}"
-      export OFFLINE_AI_MODEL="''${OFFLINE_AI_MODEL:-${default.model}}"
-      export OFFLINE_AI_CONFIG_ROOT="''${OFFLINE_AI_CONFIG_ROOT:-/etc/nixos}"
-      export OFFLINE_AI_FLAKE_HOST="''${OFFLINE_AI_FLAKE_HOST:-${config.networking.hostName}}"
-      export OFFLINE_AI_NIXOS_OPTIONS="''${OFFLINE_AI_NIXOS_OPTIONS:-${config.system.build.manual.optionsJSON}/share/doc/nixos/options.json}"
-      export OFFLINE_AI_HM_OPTIONS="''${OFFLINE_AI_HM_OPTIONS:-/etc/profiles/per-user/jonathan/share/doc/home-manager/options.json}"
-      export OFFLINE_AI_DOC_DIRS="''${OFFLINE_AI_DOC_DIRS:-${collections}}"
-      export OFFLINE_AI_LIBRARY_URL="''${OFFLINE_AI_LIBRARY_URL:-http://127.0.0.1:${toString libraryPort}}"
-      export OFFLINE_AI_LIBRARY_UNIT="''${OFFLINE_AI_LIBRARY_UNIT:-${libraryUnit}}"
-      export OFFLINE_AI_MODE_MARKER="''${OFFLINE_AI_MODE_MARKER:-${markerOf default}}"
-      export OFFLINE_AI_RESERVATION="''${OFFLINE_AI_RESERVATION:-${reservationUnit default}}"
-      export OFFLINE_AI_MODELS="''${OFFLINE_AI_MODELS:-$(cat ${modelsFile})}"
-      export OFFLINE_AI_DEFAULT_MODEL="''${OFFLINE_AI_DEFAULT_MODEL:-${defaultModel}}"
-      export OFFLINE_AI_EVICT_SYSTEM="''${OFFLINE_AI_EVICT_SYSTEM-${lib.concatStringsSep " " evictSystem}}"
-      export OFFLINE_AI_EVICT_USER="''${OFFLINE_AI_EVICT_USER-${lib.concatStringsSep " " evictUser}}"
-      exec python3 ${../../scripts/offline-ai.py} "$@"
-    '';
+    text = import ../../lib/script.nix ./offline-ai.sh {
+      port = toString port;
+      unit = default.unit;
+      model = default.model;
+      hostName = config.networking.hostName;
+      optionsJSON = config.system.build.manual.optionsJSON;
+      collections = collections;
+      libraryPort = toString libraryPort;
+      libraryUnit = libraryUnit;
+      markerOf = markerOf default;
+      reservationUnit = reservationUnit default;
+      modelsFile = modelsFile;
+      defaultModel = defaultModel;
+      evictSystem = lib.concatStringsSep " " evictSystem;
+      evictUser = lib.concatStringsSep " " evictUser;
+      offline_ai_py = ../../scripts/offline-ai.py;
+    };
   };
 
   # Weekly smoke test: loads the model through the CLI above, asks one question,
@@ -309,13 +291,11 @@ let
       offlineAi
       config.services.buildCoordination.runnerPackage
     ];
-    text = ''
-      export OFFLINE_AI_UNIT="''${OFFLINE_AI_UNIT:-${default.unit}}"
-      # Every model unit: the smoke skips the night while any other than its
-      # own is up, instead of switching the operator's session away from it.
-      export OFFLINE_AI_MODEL_UNITS="''${OFFLINE_AI_MODEL_UNITS:-${lib.concatMapStringsSep " " (m: m.unit) (lib.attrValues models)}}"
-      exec python3 ${../../scripts/offline-ai-smoke.py} "$@"
-    '';
+    text = import ../../lib/script.nix ./offline-ai-smoke.sh {
+      unit = default.unit;
+      models = lib.concatMapStringsSep " " (m: m.unit) (lib.attrValues models);
+      offline_ai_smoke_py = ../../scripts/offline-ai-smoke.py;
+    };
   };
 in
 {

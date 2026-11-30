@@ -261,126 +261,10 @@ let
     # by luck, through the same ambient channel that left the writer
     # unresolvable. Named explicitly so it cannot go the same way.
     runtimeInputs = [ pkgs.coreutils pkgs.findutils pkgs.libnotify ];
-    text = ''
-      set -uo pipefail
-
-      # Resolved at runtime, never spelled literally — see the header.
-      state_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/aggregator"
-      stamp="$state_dir/schema-skew-notified"
-      # The OnFailure notifier's own 24h stamp, cleared here on recovery —
-      # see clear_stamps().
-      down_stamp="$state_dir/detector-down-notified"
-      # Written whenever this script ANNOUNCES, so the OnFailure notifier can
-      # tell "the check spoke and then failed on its verdict" from "the check
-      # died without saying anything" — the only case its toast is for.
-      spoke_marker="$state_dir/last-announced-invocation"
-      # The packaged probe, a store path from the same derivation as the
-      # writer named in AGGREGATOR_WRITER_BIN. It rediscovers the reader
-      # itself from ~/.claude.json. The override is an escape hatch and must
-      # name an EXECUTABLE — it is exec'd, not handed to an interpreter. The
-      # Claude Code SessionStart hook reads a variable of the same name from
-      # ITS OWN environment and additionally accepts a bare .py file; the two
-      # never share a process, so this unit's contract is the narrower one
-      # and a .py path here is announced as UNVERIFIED, never run.
-      probe="''${AGGREGATOR_SCHEMA_PROBE:-${probeBin}}"
-
-      notify() {
-        # Journal FIRST and unconditionally: a headless boot or a session with
-        # no notification daemon must still leave a diagnosable record, and
-        # the journal marker is what the VM lane asserts on because it works
-        # without a notification daemon.
-        echo "aggregator schema health: $1"
-        echo "$2"
-
-        # Recorded here, NOT after the toast: "announced" means the journal
-        # has it, which is the channel that cannot fail. A verdict whose toast
-        # was debounced away has still been announced, and the OnFailure
-        # notifier must not toast about it a second time.
-        mkdir -p "$state_dir" || true
-        printf '%s\n' "''${INVOCATION_ID:-none}" > "$spoke_marker" || true
-
-        # Debounce. Fails OPEN on an unreadable stamp — if we cannot tell
-        # whether we already spoke, speak. A missed toast is recoverable; a
-        # suppressed one on a fault nobody knows about is the whole incident.
-        if [ -n "$(find "$stamp" -mmin -1440 2>/dev/null)" ]; then
-          echo "desktop notification suppressed — already notified within 24h"
-          return 0
-        fi
-
-        if ${notifyCommand} -u critical -a aggregator "$1" "$2"; then
-          # Armed ONLY after a successful send, so a failed notify retries on
-          # the next tick instead of being debounced into silence.
-          mkdir -p "$state_dir" || true
-          touch "$stamp" || true
-        else
-          echo "notify-send failed (no notification daemon on session bus?) — recorded in journal only"
-        fi
-      }
-
-      if [ ! -x "$probe" ]; then
-        # The detector's own machinery is missing. With the packaged default
-        # this can only be a bad AGGREGATOR_SCHEMA_PROBE override — the store
-        # path is in this unit's closure and cannot be absent while the unit
-        # exists — but it is announced, not swallowed, all the same: a check
-        # that goes quiet when it cannot run is indistinguishable from one
-        # reporting good news, and exiting non-zero routes it into OnFailure
-        # as a second backstop.
-        #
-        # Exit 30, the probe's own UNKNOWN code, and not the ad-hoc 1 this
-        # used to be: "the probe is absent" IS could-not-measure, so it
-        # should be indistinguishable from every other could-not-measure to
-        # anything reading the exit status. It also leaves 1 and 2 meaning
-        # "the detector itself crashed", which is the distinction
-        # schema_probe.py's exit-code table is built around.
-        notify "aggregator recall health UNVERIFIED" \
-          "The schema-skew probe at $probe is missing or not executable, so whether aggregator recall works is unknown. It is the aggregator package's aggregator-schema-probe console script; AGGREGATOR_SCHEMA_PROBE, if set, must name an executable."
-        exit 30
-      fi
-
-      # The probe's exit code IS the verdict: 0 fine, 10 writer behind
-      # (will-rot), 20 cache behind the reader (recall dead now), 30 could not
-      # measure. writeShellApplication turns errexit ON by default, which
-      # would abort here on every unhealthy verdict — i.e. the detector would
-      # die precisely when it had something to report — so it is disabled for
-      # this one call and restored immediately after. Deliberately NOT the
-      # `if ! cmd; then rc=$?` shape, which bash zeroes (the PR #67 incident).
-      set +e
-      summary=$("$probe" --text 2>&1)
-      rc=$?
-      set -e
-
-      if [ "$rc" -eq 0 ]; then
-        # Healthy — and VERIFIED healthy, which after this change is the only
-        # thing that exits 0. Silent by design: a detector that speaks every
-        # hour is one nobody reads on the hour it matters. Clear both debounce
-        # stamps so the NEXT incident is announced immediately rather than
-        # being suppressed by one left over from the last. The detector-down
-        # stamp is cleared from HERE because its own notifier never sees a
-        # healthy run — OnFailure only ever fires on failure — which is the
-        # gap mkFailureNotify has upstream and this unit can close.
-        rm -f "$stamp" "$down_stamp" "$spoke_marker" || true
-        exit 0
-      fi
-
-      case "$rc" in
-        20) headline="AGGREGATOR RECALL IS DEAD" ;;
-        10) headline="aggregator recall will break on the next ingest tick" ;;
-        30) headline="aggregator recall health UNVERIFIED" ;;
-        # An exit code this script does not know. Per the rule this whole unit
-        # is built on, an unrecognised verdict is announced, never assumed
-        # benign — the probe grew a state and this case is how we find out.
-        *)  headline="aggregator schema probe returned unrecognised status $rc" ;;
-      esac
-
-      notify "$headline" "$summary"
-
-      # THE VERDICT IS THE EXIT STATUS. This was `exit 0`, which is how a
-      # detector that had never once been able to pass still recorded
-      # Result=success on every run for a day and never fired OnFailure. An
-      # UNVERIFIED or unhealthy result must be distinguishable to systemd from
-      # a verified-healthy one, and this is where that happens.
-      exit "$rc"
-    '';
+    text = import ../../lib/script.nix ./aggregator-schema-health.sh {
+      probeBin = probeBin;
+      notifyCommand = notifyCommand;
+    };
   };
 
   # Backstop for the detector itself dying — python missing from the closure,
@@ -392,62 +276,11 @@ let
   # situations that want opposite treatment, and telling them apart is its main
   # job. See the header's OnFailure-siren section.
   healthFailureNotifyScript =
-    pkgs.writeShellScript "aggregator-schema-health-failure-notify" ''
-      set -uo pipefail
-
-      echo "aggregator-schema-health FAILED (result=''${MONITOR_SERVICE_RESULT:-unknown} status=''${MONITOR_EXIT_STATUS:-unknown}) — inspect: journalctl --user -u aggregator-schema-health.service -n 100"
-
-      state_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/aggregator"
-      spoke_marker="$state_dir/last-announced-invocation"
-      down_stamp="$state_dir/detector-down-notified"
-
-      # (1) Did the check already speak about THIS run? It stamps its own
-      # $INVOCATION_ID whenever it announces, and systemd hands us the
-      # triggering unit's invocation id in $MONITOR_INVOCATION_ID (verified on
-      # dellan: the two ids are byte-identical). Matching ids mean the verdict
-      # is already in the journal and already toasted under its own 24h
-      # debounce, so a second critical toast about the same fault would be pure
-      # nag — and nag is what gets a channel muted.
-      #
-      # Exact rather than heuristic on purpose. Branching on the exit status
-      # instead would misread the one case that matters most: a script that
-      # dies under `set -e` BEFORE announcing also exits non-zero with
-      # result=exit-code, and suppressing the toast there would silence the
-      # detector-is-down report entirely.
-      #
-      # Fails OPEN in every direction — unset id, unreadable marker, no match —
-      # because an extra toast is recoverable and a swallowed one is the
-      # incident.
-      spoke=""
-      if [ -n "''${MONITOR_INVOCATION_ID:-}" ] && [ -r "$spoke_marker" ]; then
-        spoke="$(${pkgs.coreutils}/bin/cat "$spoke_marker" 2>/dev/null)" || spoke=""
-      fi
-      if [ -n "$spoke" ] && [ "$spoke" = "''${MONITOR_INVOCATION_ID:-}" ]; then
-        echo "the check announced its own verdict for this run (invocation $spoke) — already in the journal above and toasted under its own 24h debounce; not raising a second notification"
-        exit 0
-      fi
-
-      # (2) The check died without saying anything. This IS the case worth a
-      # toast, and it gets its own 24h debounce so a detector that is down for
-      # a week reports once a day rather than every hour. Cleared by the health
-      # script on the next verified-healthy run, which is the recovery path
-      # OnFailure notifiers structurally cannot have.
-      if [ -n "$(${pkgs.findutils}/bin/find "$down_stamp" -mmin -1440 2>/dev/null)" ]; then
-        echo "desktop notification suppressed — already notified within 24h (stamp: $down_stamp). Failure is in the journal above."
-        exit 0
-      fi
-
-      if ${notifyCommand} -u critical -a aggregator \
-        "aggregator recall detector FAILED" \
-        "aggregator-schema-health could not complete, so nothing is currently watching whether recall works. Inspect: journalctl --user -u aggregator-schema-health.service -n 100"; then
-        ${pkgs.coreutils}/bin/mkdir -p "$state_dir" 2>/dev/null
-        ${pkgs.coreutils}/bin/touch "$down_stamp" 2>/dev/null
-      else
-        # Not arming the debounce on an undelivered popup: a toast nobody saw
-        # must not buy a day of silence, so the next failing tick tries again.
-        echo "notify-send failed (no notification daemon on session bus?) — failure recorded in journal only. NOT arming the 24h debounce."
-      fi
-    '';
+    pkgs.writeShellScript "aggregator-schema-health-failure-notify" (import ../../lib/script.nix ./aggregator-schema-health-failure-notify.sh {
+      coreutils = pkgs.coreutils;
+      findutils = pkgs.findutils;
+      notifyCommand = notifyCommand;
+    });
 in
 {
   systemd.user.services.aggregator-schema-health = {

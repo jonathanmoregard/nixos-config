@@ -8,8 +8,8 @@
 { pkgs }:
 pkgs.runCommand "secret-redact-check" {
   nativeBuildInputs = [ pkgs.python3 pkgs.bash ];
-} ''
-  export HOME=$TMPDIR
-  python3 ${./secret-redact.py} ${pkgs.secret-redact}/bin/secret-redact ${pkgs.bash}/bin/sh
-  touch $out
-''
+} (import ../lib/script.nix ./secret-redact-check.sh {
+  secret_redact_py = ./secret-redact.py;
+  secret_redact = pkgs.secret-redact;
+  bash = pkgs.bash;
+})
