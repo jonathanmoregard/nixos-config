@@ -6,9 +6,10 @@ missing those shaders and fails with hundreds of "undefined reference to
 matmul_*" errors that hide the cause. CI hit this on a busy 4-core runner;
 `prlimit --nproc` reproduces it: exit 0, 839 of 846 mul_mm variants dropped.
 
-Here a launch error (fork/pipe, e.g. EAGAIN under load) is retried with
-backoff, and any shader that still fails ends the generator with exit 1 and
-glslc's message. Each vendored copy (llama.cpp, whisper.cpp) is patched.
+Here glslc is started with vfork (no copy of the generator's memory, which
+CI's fork refused with ENOMEM), a launch error is retried with backoff, and
+any shader that still fails ends the generator with exit 1 and glslc's
+message. Each vendored copy (llama.cpp, whisper.cpp) is patched.
 
 usage: vulkan-shaders-gen-fail-loud.py VENDOR_DIR
 """
@@ -46,6 +47,33 @@ EDITS = [
 
 HEADERS = "#include <chrono>\n#include <thread>\n#include <unistd.h>\n"
 
+# fork() copies the generator's address space for each glslc run; under
+# memory pressure the kernel refuses with ENOMEM ("Cannot allocate memory",
+# PR CI after the retry above), every attempt. vfork() shares it until exec,
+# as posix_spawn does. The child may then only call close/dup2/exec/_exit, so
+# llama.cpp's argv, built after the fork, moves before it.
+FORK = re.compile(r"pid_t pid = fork\(\);")
+ARGV_AFTER_FORK = re.compile(
+    r"(\n[ \t]*pid_t pid = vfork\(\);\n[ \t]*if \(pid < 0\) \{\n(?:[^\n]*\n){1,3}?[ \t]*\}\n)"
+    r"\n([ \t]*std::vector<char\*> argv;\n[ \t]*for \(std::string& part : command\) \{\n"
+    r"[ \t]*argv\.push_back\(part\.data\(\)\);\n[ \t]*\}\n[ \t]*argv\.push_back\(nullptr\);\n)"
+)
+CHILD = re.compile(r"vfork\(\);(.*?)if \(pid == 0\) \{(.*?)_exit\(EXIT_FAILURE\);", re.DOTALL)
+
+
+def use_vfork(path: pathlib.Path, text: str) -> str:
+    text, n = FORK.subn("pid_t pid = vfork();", text)
+    if n != 1:
+        sys.exit(f"{path}: 'start glslc with vfork' matched {n} times, expected 1; upstream changed")
+    text, _ = ARGV_AFTER_FORK.subn(lambda m: "\n" + m.group(2) + m.group(1), text)
+    child = CHILD.search(text)
+    if not child:
+        sys.exit(f"{path}: no vfork child block found; upstream changed")
+    between = child.group(1) + child.group(2)
+    if re.search(r"push_back|std::string|new |malloc", between):
+        sys.exit(f"{path}: the vfork child allocates before exec; upstream changed")
+    return text
+
 
 def patch(path: pathlib.Path) -> str:
     text = path.read_text()
@@ -53,7 +81,7 @@ def patch(path: pathlib.Path) -> str:
         text, n = pattern.subn(repl, text)
         if n != 1:
             sys.exit(f"{path}: '{what}' matched {n} times, expected 1; upstream changed")
-    return HEADERS + text
+    return HEADERS + use_vfork(path, text)
 
 
 def main() -> None:
