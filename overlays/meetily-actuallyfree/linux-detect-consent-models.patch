@@ -32,20 +32,22 @@ index 47015f8..f88328e 100644
  
  ### October integration interfaces
 diff --git a/docs/LABS_MACWHISPER_FEATURES.md b/docs/LABS_MACWHISPER_FEATURES.md
-index d1e9e4f..1585a12 100644
+index d1e9e4f..d973ca4 100644
 --- a/docs/LABS_MACWHISPER_FEATURES.md
 +++ b/docs/LABS_MACWHISPER_FEATURES.md
-@@ -40,7 +40,8 @@ Windows browser meeting window titles alongside the existing process and
+@@ -39,8 +39,9 @@ used:
+ Windows browser meeting window titles alongside the existing process and
  NonPackaged lease checks. Blocking scans run in `spawn_blocking`, and a monitor
  generation prevents duplicate loops after settings changes. The detector emits
- `meeting-detected` with `active_media` and `meeting-ended` after 45 seconds of
+-`meeting-detected` with `active_media` and `meeting-ended` after 45 seconds of
 -missing signals. Labs auto-start acts only on an active Windows media lease;
++`meeting-detected` with `active_media` and `meeting-ended` after 10 seconds of
 +missing signals. Labs auto-start acts only on an active media signal (Windows
 +lease, Linux PipeWire mic stream);
  process-only detection still prompts. The frontend stores ownership only after
  a successful start and runs the usual stop/save workflow only for an owned
  recording. Enabling Labs meeting automation also enables the existing Detection
-@@ -50,10 +51,62 @@ The plan's proposal to bind the detected PID directly to per-app capture is not
+@@ -50,10 +51,63 @@ The plan's proposal to bind the detected PID directly to per-app capture is not
  used. Browser PIDs can contain unrelated tabs, and process capture settings are
  independently selected by the user. The detector does not yet meter WASAPI
  sessions or distinguish a muted live call from an idle app with an open media
@@ -79,8 +81,9 @@ index d1e9e4f..1585a12 100644
 +detected. `DetectionTracker` owns prompt/end state: on Linux a mic detection
 +must persist for `START_DWELL` (10 s, re-scanned when due rather than after a
 +full interval) before it prompts, so a short mic test stays silent; other
-+platforms use a zero dwell and keep their previous timing. The 45 s end grace
-+is unchanged.
++platforms use a zero dwell and keep their previous timing. The end grace is 10 s
++on every platform (was 45 s; pinned by
++`production_grace_ends_a_call_ten_seconds_after_it_goes`).
 +
 +Tests: `meeting_detection::linux_mic_tests` (pw-dump/xprop/wmctrl fixtures)
 +and `tracker_tests` run on every platform. The ignored
@@ -124,6 +127,22 @@ index 2772648..4620399 100644
  [dev-dependencies]
  tempfile = "3.3.0"
  infer = "0.15"
+diff --git a/frontend/src-tauri/src/api/api.rs b/frontend/src-tauri/src/api/api.rs
+index 801c9e9..9ea2f18 100644
+--- a/frontend/src-tauri/src/api/api.rs
++++ b/frontend/src-tauri/src/api/api.rs
+@@ -778,7 +778,10 @@ pub async fn api_get_transcript_config<R: Runtime>(
+             log_info!(
+                 "Found transcript config: provider={}, model={}",
+                 &config.provider,
+-                &config.model
++                crate::audio::transcription::openai_compatible_provider::loggable_model(
++                    &config.provider,
++                    &config.model
++                )
+             );
+             match SettingsRepository::get_transcript_api_key(pool, &config.provider).await {
+                 Ok(api_key) => {
 diff --git a/frontend/src-tauri/src/audio/capture/pulse_linux.rs b/frontend/src-tauri/src/audio/capture/pulse_linux.rs
 index fd7ffde..a83cf29 100644
 --- a/frontend/src-tauri/src/audio/capture/pulse_linux.rs
@@ -150,13 +169,14 @@ index fd7ffde..a83cf29 100644
  
      if let Some(source) = default_source {
 diff --git a/frontend/src-tauri/src/audio/retranscription.rs b/frontend/src-tauri/src/audio/retranscription.rs
-index 19b8a00..2b3c05c 100644
+index 19b8a00..1cbf145 100644
 --- a/frontend/src-tauri/src/audio/retranscription.rs
 +++ b/frontend/src-tauri/src/audio/retranscription.rs
-@@ -10,6 +10,11 @@ use crate::database::repositories::vocabulary::VocabularyRepository;
+@@ -10,6 +10,12 @@ use crate::database::repositories::vocabulary::VocabularyRepository;
  use crate::parakeet_engine::ParakeetEngine;
  use crate::state::AppState;
  use crate::whisper_engine::WhisperEngine;
++use super::transcription::openai_compatible_provider::loggable_model;
 +use super::transcription::{OpenAiCompatibleProvider, TranscriptionProvider};
 +
 +/// `provider` for the live transcription server (the saved transcript
@@ -165,7 +185,7 @@ index 19b8a00..2b3c05c 100644
  use anyhow::{anyhow, Result};
  use chrono::{DateTime, Utc};
  use log::{debug, error, info, warn};
-@@ -109,6 +114,7 @@ async fn start_retranscription<R: Runtime>(
+@@ -109,6 +115,7 @@ async fn start_retranscription<R: Runtime>(
      vocabulary: Option<String>,
  ) -> Result<RetranscriptionResult> {
      let use_parakeet = provider.as_deref() == Some("parakeet");
@@ -173,7 +193,7 @@ index 19b8a00..2b3c05c 100644
      let batch_lease = super::common::acquire_stt_batch_lease().await;
      let result = run_retranscription(
          app.clone(),
-@@ -122,8 +128,11 @@ async fn start_retranscription<R: Runtime>(
+@@ -122,8 +129,11 @@ async fn start_retranscription<R: Runtime>(
      .await;
      drop(batch_lease);
  
@@ -187,7 +207,7 @@ index 19b8a00..2b3c05c 100644
  
      // Guard will automatically clear flag on drop
      // No need for manual: RETRANSCRIPTION_IN_PROGRESS.store(false, Ordering::SeqCst);
-@@ -273,6 +282,9 @@ async fn run_retranscription<R: Runtime>(
+@@ -273,10 +283,16 @@ async fn run_retranscription<R: Runtime>(
  
      // Determine which provider to use (default to whisper)
      let use_parakeet = provider.as_deref() == Some("parakeet");
@@ -197,7 +217,15 @@ index 19b8a00..2b3c05c 100644
  
      info!(
          "Starting retranscription for meeting {} with language {:?}, model {:?}, provider {:?}",
-@@ -401,7 +413,15 @@ async fn run_retranscription<R: Runtime>(
+-        meeting_id, language, model, provider
++        meeting_id,
++        language,
++        model.as_deref().map(|model| loggable_model(provider.as_deref().unwrap_or_default(), model)),
++        provider
+     );
+ 
+     let source_count = sources.len();
+@@ -401,7 +417,15 @@ async fn run_retranscription<R: Runtime>(
      emit_progress(&app, &meeting_id, "transcribing", 25, "Loading transcription engine...");
  
      // Initialize the appropriate engine once (not per-segment)
@@ -214,7 +242,7 @@ index 19b8a00..2b3c05c 100644
          Some(get_or_init_whisper(&app, model.as_deref()).await?)
      } else {
          None
-@@ -484,7 +504,13 @@ async fn run_retranscription<R: Runtime>(
+@@ -484,7 +508,13 @@ async fn run_retranscription<R: Runtime>(
          }
  
          // Transcribe this segment
@@ -229,11 +257,45 @@ index 19b8a00..2b3c05c 100644
              let engine = parakeet_engine.as_ref().unwrap();
              let text = engine
                  .transcribe_audio(segment.samples.clone(), vocabulary.as_deref())
+@@ -813,7 +843,11 @@ async fn get_configured_whisper_model<R: Runtime>(app: &AppHandle<R>) -> Result<
+ 
+     match result {
+         Some((provider, model)) => {
+-            info!("Found transcript config: provider={}, model={}", provider, model);
++            info!(
++                "Found transcript config: provider={}, model={}",
++                provider,
++                loggable_model(&provider, &model)
++            );
+ 
+             // Check if provider is Whisper-based
+             if provider == "localWhisper" || provider == "whisper" {
+@@ -913,7 +947,11 @@ async fn get_configured_parakeet_model<R: Runtime>(app: &AppHandle<R>) -> Result
+ 
+     match result {
+         Some((provider, model)) => {
+-            info!("Found transcript config: provider={}, model={}", provider, model);
++            info!(
++                "Found transcript config: provider={}, model={}",
++                provider,
++                loggable_model(&provider, &model)
++            );
+ 
+             if provider == "parakeet" {
+                 Ok(model)
 diff --git a/frontend/src-tauri/src/audio/transcription/engine.rs b/frontend/src-tauri/src/audio/transcription/engine.rs
-index 415cdc1..2fc8af0 100644
+index 415cdc1..1b2e2df 100644
 --- a/frontend/src-tauri/src/audio/transcription/engine.rs
 +++ b/frontend/src-tauri/src/audio/transcription/engine.rs
-@@ -51,7 +51,8 @@ impl TranscriptionEngine {
+@@ -2,6 +2,7 @@
+ //
+ // TranscriptionEngine enum and model initialization/validation logic.
+ 
++use super::openai_compatible_provider::loggable_model;
+ use super::provider::TranscriptionProvider;
+ use log::{info, warn};
+ use std::sync::Arc;
+@@ -51,7 +52,8 @@ impl TranscriptionEngine {
  // MODEL VALIDATION AND INITIALIZATION
  // ============================================================================
  
@@ -243,15 +305,31 @@ index 415cdc1..2fc8af0 100644
  pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
      // Check transcript configuration to determine which engine to validate
      let config = match crate::api::api::api_get_transcript_config(
-@@ -135,10 +136,17 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>)
+@@ -64,7 +66,8 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>)
+         Ok(Some(config)) => {
+             info!(
+                 "📝 Found transcript config - provider: {}, model: {}",
+-                config.provider, config.model
++                config.provider,
++                loggable_model(&config.provider, &config.model)
+             );
+             config
+         }
+@@ -135,10 +138,23 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>)
                  }
              }
          }
 +        "openaiCompatible" => {
 +            // Offline check only: whether the server answers shows per segment.
-+            info!("🔍 Validating transcription server URL '{}'...", config.model);
++            info!(
++                "🔍 Validating transcription server URL '{}'...",
++                loggable_model(&config.provider, &config.model)
++            );
 +            super::openai_compatible_provider::parse_endpoint(&config.model).map(|url| {
-+                info!("✅ Live transcription will use the server at {}", url);
++                info!(
++                    "✅ Live transcription will use the server at {}",
++                    super::openai_compatible_provider::redacted_endpoint(&url)
++                );
 +            })
 +        }
          other => {
@@ -262,18 +340,51 @@ index 415cdc1..2fc8af0 100644
                  other
              ))
          }
-@@ -212,6 +220,11 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
+@@ -160,7 +176,8 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
+         Ok(Some(config)) => {
+             info!(
+                 "📝 Transcript config - provider: {}, model: {}",
+-                config.provider, config.model
++                config.provider,
++                loggable_model(&config.provider, &config.model)
+             );
+             config
+         }
+@@ -212,6 +229,14 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                  }
              }
          }
 +        "openaiCompatible" => {
-+            info!("🌐 Using the transcription server at {}", config.model);
++            info!(
++                "🌐 Using the transcription server at {}",
++                loggable_model(&config.provider, &config.model)
++            );
 +            let provider = super::openai_compatible_provider::OpenAiCompatibleProvider::new(&config.model)?;
 +            Ok(TranscriptionEngine::Provider(Arc::new(provider)))
 +        }
          "localWhisper" | _ => {
              info!("🎤 Initializing Whisper transcription engine");
              let whisper_engine = get_or_init_whisper(app).await?;
+@@ -252,7 +277,8 @@ pub async fn get_or_init_whisper<R: Runtime>(
+                 Ok(Some(config)) => {
+                     info!(
+                         "📝 Saved transcript config - provider: {}, model: {}",
+-                        config.provider, config.model
++                        config.provider,
++                        loggable_model(&config.provider, &config.model)
+                     );
+                     if config.provider == "localWhisper" && !config.model.is_empty() {
+                         Some(config.model)
+@@ -328,7 +354,8 @@ pub async fn get_or_init_whisper<R: Runtime>(
+             Ok(Some(config)) => {
+                 info!(
+                     "Got transcript config from API - provider: {}, model: {}",
+-                    config.provider, config.model
++                    config.provider,
++                    loggable_model(&config.provider, &config.model)
+                 );
+                 if config.provider == "localWhisper" {
+                     info!("Using model from API config: {}", config.model);
 diff --git a/frontend/src-tauri/src/audio/transcription/mod.rs b/frontend/src-tauri/src/audio/transcription/mod.rs
 index 10bd7ca..7c74318 100644
 --- a/frontend/src-tauri/src/audio/transcription/mod.rs
@@ -296,10 +407,10 @@ index 10bd7ca..7c74318 100644
      validate_transcription_model_ready,
 diff --git a/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs b/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs
 new file mode 100644
-index 0000000..6a5ebc2
+index 0000000..374ec6f
 --- /dev/null
 +++ b/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs
-@@ -0,0 +1,388 @@
+@@ -0,0 +1,535 @@
 +// audio/transcription/openai_compatible_provider.rs
 +//
 +// Live transcription through an OpenAI-compatible HTTP endpoint
@@ -310,6 +421,9 @@ index 0000000..6a5ebc2
 +use async_trait::async_trait;
 +use std::time::Duration;
 +
++/// The transcript config provider whose `model` is this server's URL.
++pub const OPENAI_COMPATIBLE_PROVIDER: &str = "openaiCompatible";
++
 +/// Endpoint used when the saved config names none.
 +pub const DEFAULT_ENDPOINT: &str = "http://127.0.0.1:8766/v1/audio/transcriptions";
 +
@@ -319,22 +433,69 @@ index 0000000..6a5ebc2
 +/// One segment's whole round trip; a Swedish clip is transcribed twice by the router.
 +const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 +
-+/// The endpoint URL from the saved config (`transcript_settings.model`): an
-+/// http(s) URL, or the default when empty.
-+pub fn parse_endpoint(endpoint: &str) -> Result<reqwest::Url, String> {
++/// The saved endpoint (`transcript_settings.model`) as a URL, the default when
++/// empty. Parse errors name no part of the input: it may hold a credential.
++fn parse_url(endpoint: &str) -> Result<reqwest::Url, String> {
 +    let endpoint = match endpoint.trim() {
 +        "" => DEFAULT_ENDPOINT,
 +        endpoint => endpoint,
 +    };
-+    let url = reqwest::Url::parse(endpoint)
-+        .map_err(|e| format!("Transcription server URL '{}' is not valid: {}", endpoint, e))?;
++    reqwest::Url::parse(endpoint).map_err(|e| format!("Transcription server URL is not valid: {}", e))
++}
++
++/// Whether `url` names this computer: 127.0.0.0/8, ::1 or `localhost`.
++fn is_loopback(url: &reqwest::Url) -> bool {
++    match url.host() {
++        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
++        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
++        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
++        None => false,
++    }
++}
++
++/// The endpoint URL from the saved config (`transcript_settings.model`), or
++/// the default when empty. Plain http only to this computer: each request
++/// carries meeting audio and the vocabulary, which must not cross a network
++/// unencrypted.
++pub fn parse_endpoint(endpoint: &str) -> Result<reqwest::Url, String> {
++    let url = parse_url(endpoint)?;
 +    match url.scheme() {
-+        "http" | "https" => Ok(url),
++        "https" => Ok(url),
++        "http" if is_loopback(&url) => Ok(url),
++        "http" => Err(format!(
++            "Transcription server URL '{}' must use https: plain http is only allowed for this \
++             computer (localhost, 127.0.0.1 or ::1), because meeting audio would otherwise cross \
++             the network unencrypted",
++            redacted_endpoint(&url)
++        )),
 +        scheme => Err(format!(
 +            "Transcription server URL '{}' must use http or https, not '{}'",
-+            endpoint, scheme
++            redacted_endpoint(&url),
++            scheme
 +        )),
 +    }
++}
++
++/// `scheme://host[:port]/path` of `url`, for logs and messages: the query,
++/// fragment and userinfo can carry credentials and are left out.
++pub fn redacted_endpoint(url: &reqwest::Url) -> String {
++    let host = url.host_str().unwrap_or_default();
++    match url.port() {
++        Some(port) => format!("{}://{}:{}{}", url.scheme(), host, port, url.path()),
++        None => format!("{}://{}{}", url.scheme(), host, url.path()),
++    }
++}
++
++/// A transcript config's `model` as it may appear in a log line: for the
++/// transcription server (whose model is its URL) the redacted URL, for every
++/// other provider the model name unchanged.
++pub fn loggable_model(provider: &str, model: &str) -> String {
++    if provider != OPENAI_COMPATIBLE_PROVIDER {
++        return model.to_string();
++    }
++    parse_url(model)
++        .map(|url| redacted_endpoint(&url))
++        .unwrap_or_else(|_| "<invalid URL>".to_string())
 +}
 +
 +/// 16-bit PCM mono WAV of `samples`, clipped to [-1, 1].
@@ -418,7 +579,8 @@ index 0000000..6a5ebc2
 +        let failed = |message: String| {
 +            TranscriptionError::EngineFailed(format!(
 +                "transcription server {}: {}",
-+                self.endpoint, message
++                redacted_endpoint(&self.endpoint),
++                message
 +            ))
 +        };
 +        let file = reqwest::multipart::Part::bytes(encode_wav(&audio, SAMPLE_RATE))
@@ -438,12 +600,13 @@ index 0000000..6a5ebc2
 +            .multipart(form)
 +            .send()
 +            .await
-+            .map_err(|e| failed(format!("request failed: {}", e)))?;
++            // reqwest's own message names the whole URL, query included.
++            .map_err(|e| failed(format!("request failed: {}", e.without_url())))?;
 +        let status = response.status();
 +        let body = response
 +            .text()
 +            .await
-+            .map_err(|e| failed(format!("could not read the reply: {}", e)))?;
++            .map_err(|e| failed(format!("could not read the reply: {}", e.without_url())))?;
 +        let text = parse_reply(status, &body).map_err(|e| match e {
 +            TranscriptionError::EngineFailed(message) => failed(message),
 +            other => other,
@@ -460,8 +623,9 @@ index 0000000..6a5ebc2
 +        true
 +    }
 +
++    /// The server's URL without credentials: callers log this name.
 +    async fn get_current_model(&self) -> Option<String> {
-+        Some(self.endpoint.to_string())
++        Some(redacted_endpoint(&self.endpoint))
 +    }
 +
 +    fn provider_name(&self) -> &'static str {
@@ -528,6 +692,76 @@ index 0000000..6a5ebc2
 +        );
 +        assert!(parse_endpoint("parakeet-tdt-0.6b-v3-int8").is_err());
 +        assert!(parse_endpoint("ftp://127.0.0.1/x").is_err());
++    }
++
++    #[test]
++    fn plain_http_is_accepted_for_loopback_hosts() {
++        for url in [
++            "http://127.0.0.1:8766/v1/audio/transcriptions",
++            "http://127.1.2.3/v1/audio/transcriptions",
++            "http://[::1]:9000/v1/audio/transcriptions",
++            "http://localhost/v1/audio/transcriptions",
++            "http://LocalHost:9000/v1/audio/transcriptions",
++        ] {
++            assert!(parse_endpoint(url).is_ok(), "{url}: {:?}", parse_endpoint(url));
++        }
++    }
++
++    #[test]
++    fn plain_http_to_another_host_needs_https() {
++        for url in [
++            "http://192.168.1.10:8766/v1/audio/transcriptions",
++            "http://stt.example/v1/audio/transcriptions",
++            "http://localhost.stt.example/v1/audio/transcriptions",
++            "http://[2001:db8::1]/v1/audio/transcriptions",
++        ] {
++            let err = parse_endpoint(url).unwrap_err();
++            assert!(err.contains("https"), "{url}: {err}");
++            assert!(err.contains("unencrypted"), "says why: {err}");
++        }
++        assert!(parse_endpoint("https://stt.example/v1/audio/transcriptions").is_ok());
++        assert!(parse_endpoint("https://192.168.1.10:8766/v1/audio/transcriptions").is_ok());
++    }
++
++    #[test]
++    fn redacted_endpoint_keeps_only_scheme_host_port_and_path() {
++        let url = reqwest::Url::parse(
++            "https://user:pa55word@stt.example:8443/v1/audio/transcriptions?token=s3cret#frag",
++        )
++        .unwrap();
++        assert_eq!(redacted_endpoint(&url), "https://stt.example:8443/v1/audio/transcriptions");
++        let ipv6 = reqwest::Url::parse("http://[::1]:9000/v1?key=s3cret").unwrap();
++        assert_eq!(redacted_endpoint(&ipv6), "http://[::1]:9000/v1");
++    }
++
++    #[test]
++    fn loggable_model_redacts_only_the_server_url() {
++        let secret = "https://user:pa55word@stt.example/v1/audio/transcriptions?token=s3cret";
++        assert_eq!(
++            loggable_model("openaiCompatible", secret),
++            "https://stt.example/v1/audio/transcriptions"
++        );
++        // Not yet usable (plain http to another host), but still never logged whole.
++        assert_eq!(
++            loggable_model("openaiCompatible", "http://10.0.0.5/v1?token=s3cret"),
++            "http://10.0.0.5/v1"
++        );
++        assert_eq!(loggable_model("openaiCompatible", ""), DEFAULT_ENDPOINT);
++        let unparseable = loggable_model("openaiCompatible", "s3cret token");
++        assert!(!unparseable.contains("s3cret"), "{unparseable}");
++        assert_eq!(loggable_model("parakeet", "parakeet-tdt-0.6b-v3-int8"), "parakeet-tdt-0.6b-v3-int8");
++    }
++
++    #[test]
++    fn endpoint_errors_never_echo_query_or_userinfo() {
++        for url in [
++            "http://user:pa55word@10.0.0.5/v1?token=s3cret",
++            "ftp://user:pa55word@127.0.0.1/x?token=s3cret",
++            "http://user:pa55word@[::1/x?token=s3cret",
++        ] {
++            let err = parse_endpoint(url).unwrap_err();
++            assert!(!err.contains("s3cret") && !err.contains("pa55word"), "{err}");
++        }
 +    }
 +
 +    #[test]
@@ -667,10 +901,34 @@ index 0000000..6a5ebc2
 +    }
 +
 +    #[tokio::test]
++    async fn transcribe_errors_never_carry_the_query_string() {
++        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++        let address = listener.local_addr().unwrap();
++        drop(listener);
++        let url = format!("http://user:pa55word@{address}/v1/audio/transcriptions?token=s3cret");
++        let provider = OpenAiCompatibleProvider::new(&url).unwrap();
++        let err = provider.transcribe(vec![0.1; 1600], None, None).await.unwrap_err();
++        let TranscriptionError::EngineFailed(message) = err else { panic!("{err:?}") };
++        assert!(message.contains(&format!("http://{address}/v1/audio/transcriptions")), "{message}");
++        assert!(!message.contains("s3cret") && !message.contains("pa55word"), "{message}");
++    }
++
++    #[tokio::test]
 +    async fn provider_is_ready_without_a_local_model() {
 +        let provider = OpenAiCompatibleProvider::new(DEFAULT_ENDPOINT).unwrap();
 +        assert!(provider.is_model_loaded().await);
 +        assert_eq!(provider.get_current_model().await.as_deref(), Some(DEFAULT_ENDPOINT));
++    }
++
++    #[tokio::test]
++    async fn current_model_names_the_server_without_secrets() {
++        let provider =
++            OpenAiCompatibleProvider::new("https://user:pa55word@stt.example/v1/audio/transcriptions?token=s3cret")
++                .unwrap();
++        assert_eq!(
++            provider.get_current_model().await.as_deref(),
++            Some("https://stt.example/v1/audio/transcriptions")
++        );
 +    }
 +
 +    /// The request format against the real local router: one second of a
@@ -754,7 +1012,7 @@ index a3203a2..fb3dd61 100644
              notifications::commands::is_dnd_active,
              notifications::commands::get_system_dnd_status,
 diff --git a/frontend/src-tauri/src/meeting_detection.rs b/frontend/src-tauri/src/meeting_detection.rs
-index ec40871..4981d25 100644
+index ec40871..2f8befb 100644
 --- a/frontend/src-tauri/src/meeting_detection.rs
 +++ b/frontend/src-tauri/src/meeting_detection.rs
 @@ -4,7 +4,14 @@
@@ -783,7 +1041,71 @@ index ec40871..4981d25 100644
      active_media: bool,
  }
  
-@@ -161,6 +169,13 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String,
+@@ -148,19 +156,74 @@ fn is_self_process(name: &str) -> bool {
+     n.contains("meetily") || n.contains("meetily-actually")
+ }
+ 
+-/// Scan the process list once and, if a (non-ignored) meeting app is present,
+-/// return `(friendly_name, process_name)`.
++/// What a scan saw of a meeting app.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++enum Evidence {
++    /// Its process is running; this platform gave no mic/camera signal.
++    Process,
++    /// It holds a mic stream that is not capturing (PipeWire `idle` or
++    /// `suspended`): Chrome's Meet stream goes idle while the user is muted.
++    /// Keeps a call already detected alive, never starts one.
++    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
++    MicIdle,
++    /// It is capturing from the mic or camera.
++    MicActive,
++}
++
++/// One meeting app seen by a scan.
++#[derive(Clone, Debug, PartialEq, Eq)]
++struct Detection {
++    /// Friendly name, e.g. "Zoom".
++    app: String,
++    /// Raw process name that matched, e.g. "zoom.exe".
++    process: String,
++    evidence: Evidence,
++}
++
++impl Detection {
++    fn new(app: impl Into<String>, process: impl Into<String>, evidence: Evidence) -> Self {
++        Self { app: app.into(), process: process.into(), evidence }
++    }
++
++    /// Backed by the mic/camera rather than only a running process.
++    fn active_media(&self) -> bool {
++        self.evidence != Evidence::Process
++    }
++
++    /// Same call: the same app in the same process, whatever the evidence.
++    fn same_call(&self, other: &Detection) -> bool {
++        self.app == other.app && self.process == other.process
++    }
++}
++
++/// Add `detection` to `found`, once per call, keeping the strongest evidence.
++fn push_detection(found: &mut Vec<Detection>, detection: Detection) {
++    match found.iter_mut().find(|d| d.same_call(&detection)) {
++        Some(existing) => existing.evidence = existing.evidence.max(detection.evidence),
++        None => found.push(detection),
++    }
++}
++
++/// Scan the process list once and return every (non-ignored) meeting app
++/// present, one entry per call.
+ ///
+ /// On Windows, when CapabilityAccessManager reports mic/camera holders, we only
+ /// alert if a *known* meeting app is among them. We never invent a name from a
+ /// random exe (that produced the nonsense "Meetily meeting detected" toast when
+ /// this app itself held the mic).
+-fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String, String, bool)> {
++fn scan_for_meeting_apps(settings: &MeetingDetectionSettings) -> Vec<Detection> {
+     use sysinfo::System;
+ 
      let mut sys = System::new_all();
      sys.refresh_all();
  
@@ -797,7 +1119,74 @@ index ec40871..4981d25 100644
      let ignored: Vec<String> = settings
          .ignored_apps
          .iter()
-@@ -324,11 +339,446 @@ fn windows_browser_meeting_pids() -> std::collections::HashSet<u32> {
+@@ -196,6 +259,8 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String,
+             .any(|m| m == name || m.contains(stem) || stem.contains(m.trim_end_matches(".exe")))
+     };
+ 
++    let mut found = Vec::new();
++
+     // 1) Known meeting app that is actively using mic/camera (best signal).
+     if !media_in_use.is_empty() {
+         for process in sys.processes().values() {
+@@ -205,22 +270,17 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String,
+             }
+             #[cfg(windows)]
+             if is_browser(&name) && browser_meeting_pids.contains(&process.pid().as_u32()) {
+-                return Some(("Browser meeting".into(), name, true));
++                push_detection(&mut found, Detection::new("Browser meeting", name, Evidence::MicActive));
++                continue;
+             }
+-            for keyword in &settings.meeting_apps {
+-                let kw = keyword.trim().to_lowercase();
+-                if kw.is_empty() {
+-                    continue;
+-                }
+-                if process_matches_keyword(&name, &kw) {
+-                    return Some((friendly_name(&kw), name, true));
+-                }
++            if let Some(kw) = matching_keyword(&settings.meeting_apps, &name) {
++                push_detection(&mut found, Detection::new(friendly_name(&kw), name, Evidence::MicActive));
+             }
+         }
+         // CAM has holders but none are known meeting apps (e.g. only Meetily or
+         // a browser). Do not fall through to process-only — that re-fires on idle
+         // Zoom/Teams sitting in the tray.
+-        return None;
++        return found;
+     }
+ 
+     // 2) No CAM signal: process-name match only (macOS/Linux / older Windows).
+@@ -229,17 +289,20 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String,
+         if is_skipped(&name) {
+             continue;
+         }
+-        for keyword in &settings.meeting_apps {
+-            let kw = keyword.trim().to_lowercase();
+-            if kw.is_empty() {
+-                continue;
+-            }
+-            if process_matches_keyword(&name, &kw) {
+-                return Some((friendly_name(&kw), name, false));
+-            }
++        if let Some(kw) = matching_keyword(&settings.meeting_apps, &name) {
++            push_detection(&mut found, Detection::new(friendly_name(&kw), name, Evidence::Process));
+         }
+     }
+-    None
++    found
++}
++
++/// The first configured meeting-app keyword (trimmed, lower-cased) that
++/// `process_name` matches.
++fn matching_keyword(meeting_apps: &[String], process_name: &str) -> Option<String> {
++    meeting_apps
++        .iter()
++        .map(|keyword| keyword.trim().to_lowercase())
++        .find(|kw| !kw.is_empty() && process_matches_keyword(process_name, kw))
+ }
+ 
+ /// Windows: executables currently holding microphone or webcam via
+@@ -324,11 +387,509 @@ fn windows_browser_meeting_pids() -> std::collections::HashSet<u32> {
      matches
  }
  
@@ -867,6 +1256,16 @@ index ec40871..4981d25 100644
 +    app_name: String,
 +    /// `application.process.id` of the stream, else of its client.
 +    pid: Option<u32>,
++    /// The stream node is `running` (capturing). Other states (`idle`,
++    /// `suspended`, …) mean the stream is held but not capturing.
++    capturing: bool,
++}
++
++#[cfg(any(target_os = "linux", test))]
++impl MicHolder {
++    fn evidence(&self) -> Evidence {
++        if self.capturing { Evidence::MicActive } else { Evidence::MicIdle }
++    }
 +}
 +
 +#[cfg(any(target_os = "linux", test))]
@@ -933,7 +1332,8 @@ index ec40871..4981d25 100644
 +        {
 +            continue;
 +        }
-+        if object.get("info").and_then(|i| i.get("state")).and_then(|s| s.as_str()) == Some("error") {
++        let state = object.get("info").and_then(|i| i.get("state")).and_then(|s| s.as_str());
++        if state == Some("error") {
 +            continue;
 +        }
 +        let client = json_prop_str(&props, "client.id")
@@ -953,25 +1353,27 @@ index ec40871..4981d25 100644
 +            binary: lookup("application.process.binary"),
 +            app_name: lookup("application.name"),
 +            pid,
++            capturing: state == Some("running"),
 +        });
 +    }
 +    Some(holders)
 +}
 +
 +#[cfg(any(target_os = "linux", test))]
-+/// Meeting detection from a `pw-dump` snapshot.
++/// Meeting detection from a `pw-dump` snapshot: every call holding the mic,
++/// empty when none does or the snapshot does not parse.
 +///
 +/// `parent_of` walks the process tree (Chrome captures in a child process of
 +/// the window owner); `window_titles` lists `(pid, title)` of visible windows
 +/// and is only called when a browser holds the mic.
-+fn linux_mic_meeting(
++fn linux_mic_meetings(
 +    pw_dump_json: &str,
 +    settings: &MeetingDetectionSettings,
 +    self_pid: u32,
 +    parent_of: &dyn Fn(u32) -> Option<u32>,
 +    window_titles: &mut dyn FnMut() -> Vec<(u32, String)>,
-+) -> Option<(String, String, bool)> {
-+    let holders = parse_pw_dump_mic_holders(pw_dump_json)?;
++) -> Vec<Detection> {
++    let Some(holders) = parse_pw_dump_mic_holders(pw_dump_json) else { return Vec::new() };
 +    let ignored: Vec<String> = settings
 +        .ignored_apps
 +        .iter()
@@ -997,24 +1399,18 @@ index ec40871..4981d25 100644
 +        .collect();
 +    let process_name = |h: &MicHolder| if h.binary.is_empty() { h.app_name.clone() } else { h.binary.clone() };
 +
++    let mut found = Vec::new();
++    let mut browsers: Vec<&MicHolder> = Vec::new();
 +    for holder in &candidates {
-+        for kw in &keywords {
-+            if process_matches_keyword(&holder.binary, kw) || process_matches_keyword(&holder.app_name, kw) {
-+                return Some((friendly_name(kw), process_name(holder), true));
-+            }
++        let matches = |kw: &str| process_matches_keyword(&holder.binary, kw) || process_matches_keyword(&holder.app_name, kw);
++        if let Some(kw) = keywords.iter().find(|kw| matches(kw)) {
++            push_detection(&mut found, Detection::new(friendly_name(kw), process_name(holder), holder.evidence()));
++        } else if BROWSER_KEYWORDS.iter().any(|kw| matches(kw)) {
++            browsers.push(holder);
 +        }
 +    }
-+
-+    let browsers: Vec<&&MicHolder> = candidates
-+        .iter()
-+        .filter(|h| {
-+            BROWSER_KEYWORDS.iter().any(|kw| {
-+                process_matches_keyword(&h.binary, kw) || process_matches_keyword(&h.app_name, kw)
-+            })
-+        })
-+        .collect();
 +    if browsers.is_empty() {
-+        return None;
++        return found;
 +    }
 +    let windows = window_titles();
 +    for holder in browsers {
@@ -1032,10 +1428,10 @@ index ec40871..4981d25 100644
 +            .filter(|(window_pid, _)| lineage.contains(window_pid))
 +            .find_map(|(_, title)| browser_meeting_service(title))
 +        {
-+            return Some((service.to_string(), process_name(holder), true));
++            push_detection(&mut found, Detection::new(service, process_name(holder), holder.evidence()));
 +        }
 +    }
-+    None
++    found
 +}
 +
 +#[cfg(any(target_os = "linux", test))]
@@ -1084,7 +1480,10 @@ index ec40871..4981d25 100644
 +}
 +
 +/// Run a helper binary with a deadline; a wedged PipeWire or X server must
-+/// not stall the monitor loop. `Err` only when the binary cannot be spawned.
++/// not stall the monitor loop. The deadline covers both the output and the
++/// exit: a helper still running at the deadline is killed and reaped, even
++/// one that has already closed its stdout. `Err` only when the binary cannot
++/// be spawned.
 +#[cfg(target_os = "linux")]
 +fn run_with_timeout(
 +    program: &str,
@@ -1107,11 +1506,22 @@ index ec40871..4981d25 100644
 +        let _ = stdout.read_to_end(&mut buf);
 +        let _ = tx.send(buf);
 +    });
++    let deadline = std::time::Instant::now() + timeout;
 +    let output = rx.recv_timeout(timeout).ok();
-+    if output.is_none() {
-+        let _ = child.kill();
-+    }
-+    let status = child.wait().ok();
++    let status = loop {
++        match child.try_wait() {
++            Ok(Some(status)) => break Some(status),
++            Ok(None) if output.is_some() && std::time::Instant::now() < deadline => {
++                std::thread::sleep(std::time::Duration::from_millis(10));
++            }
++            // Past the deadline (or no output by then): kill and reap.
++            _ => {
++                let _ = child.kill();
++                let _ = child.wait();
++                break None;
++            }
++        }
++    };
 +    Ok(match (output, status) {
 +        (Some(buf), Some(status)) if status.success() => Some(String::from_utf8_lossy(&buf).into_owned()),
 +        _ => None,
@@ -1146,12 +1556,12 @@ index ec40871..4981d25 100644
 +/// Linux scan: `Some(result)` when `pw-dump` ran, `None` when it is not
 +/// installed (no PipeWire) so the caller falls back to process names.
 +#[cfg(target_os = "linux")]
-+fn linux_scan(settings: &MeetingDetectionSettings, sys: &sysinfo::System) -> Option<Option<Detection>> {
++fn linux_scan(settings: &MeetingDetectionSettings, sys: &sysinfo::System) -> Option<Vec<Detection>> {
 +    static WARNED: std::sync::Once = std::sync::Once::new();
 +    let json = match run_with_timeout("pw-dump", &[], std::time::Duration::from_secs(5)) {
 +        Ok(Some(json)) => json,
 +        // pw-dump ran but failed or timed out: no reliable signal, no prompt.
-+        Ok(None) => return Some(None),
++        Ok(None) => return Some(Vec::new()),
 +        Err(error) => {
 +            WARNED.call_once(|| {
 +                log::warn!("Meeting detection: pw-dump unavailable ({error}); using process names only")
@@ -1164,10 +1574,9 @@ index ec40871..4981d25 100644
 +            .and_then(|p| p.parent())
 +            .map(|p| p.as_u32())
 +    };
-+    Some(linux_mic_meeting(&json, settings, std::process::id(), &parent_of, &mut x11_window_titles))
++    Some(linux_mic_meetings(&json, settings, std::process::id(), &parent_of, &mut x11_window_titles))
 +}
 +
-+type Detection = (String, String, bool);
 +
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +enum TrackerEvent {
@@ -1178,76 +1587,119 @@ index ec40871..4981d25 100644
 +/// Turns per-tick scan results into prompt/ended events.
 +///
 +/// - A mic-backed detection (`active_media`) must persist for `start_dwell`
-+///   before prompting, so a brief mic test stays silent.
-+/// - A detected meeting ends only after `end_grace` without detection.
++///   before prompting, so a brief mic test stays silent. An idle mic stream
++///   never prompts.
++/// - Each prompted call is tracked on its own: it ends only after
++///   `end_grace` without being seen, whatever other calls are seen meanwhile,
++///   and seeing it again inside the grace restarts its timer. An idle mic
++///   stream counts as seen, so a muted call is kept.
 +/// - A process-only result for the same process does not keep a mic-backed
 +///   meeting alive once the app releases the mic but stays open.
 +struct DetectionTracker {
 +    start_dwell: std::time::Duration,
 +    end_grace: std::time::Duration,
-+    alerted: Option<Detection>,
++    /// Calls prompted for and not yet ended.
++    alerted: Vec<AlertedCall>,
++    /// Mic calls dwelling before their prompt, with when each was first seen.
++    pending: Vec<(Detection, std::time::Instant)>,
++}
++
++struct AlertedCall {
++    detection: Detection,
++    /// Seen with mic evidence at some point, so a process-only result no
++    /// longer counts for it.
++    mic_backed: bool,
 +    missing_since: Option<std::time::Instant>,
-+    pending: Option<(Detection, std::time::Instant)>,
 +}
 +
 +impl DetectionTracker {
 +    fn new(start_dwell: std::time::Duration, end_grace: std::time::Duration) -> Self {
-+        Self { start_dwell, end_grace, alerted: None, missing_since: None, pending: None }
++        Self { start_dwell, end_grace, alerted: Vec::new(), pending: Vec::new() }
 +    }
 +
-+    fn observe(&mut self, scan: Option<Detection>, now: std::time::Instant) -> Option<TrackerEvent> {
-+        let scan = match (self.alerted.as_ref(), scan) {
-+            (Some((_, process, true)), Some((_, candidate, false))) if process == &candidate => None,
-+            (_, other) => other,
++    /// The tracker the monitor runs: `START_DWELL` and `END_GRACE`.
++    fn for_monitor() -> Self {
++        Self::new(START_DWELL, END_GRACE)
++    }
++
++    /// One scan's detections (every call seen, once each). Returns the calls
++    /// that ended, then the calls to prompt for.
++    fn observe(&mut self, scan: &[Detection], now: std::time::Instant) -> Vec<TrackerEvent> {
++        let mut events = Vec::new();
++
++        let seen = |call: &AlertedCall| {
++            scan.iter()
++                .filter(|d| d.same_call(&call.detection))
++                .map(|d| d.evidence)
++                .max()
++                .filter(|evidence| !(call.mic_backed && *evidence == Evidence::Process))
 +        };
-+        match scan {
-+            Some(detection) => {
-+                self.missing_since = None;
-+                if self.alerted.as_ref() == Some(&detection) {
-+                    self.pending = None;
-+                    return None;
-+                }
-+                if detection.2 && !self.start_dwell.is_zero() {
-+                    let since = match &self.pending {
-+                        Some((pending, since)) if pending == &detection => *since,
-+                        _ => {
-+                            self.pending = Some((detection, now));
-+                            return None;
-+                        }
-+                    };
-+                    if now.duration_since(since) < self.start_dwell {
-+                        return None;
-+                    }
-+                }
-+                self.pending = None;
-+                self.alerted = Some(detection.clone());
-+                Some(TrackerEvent::Detected(detection))
++        let end_grace = self.end_grace;
++        self.alerted.retain_mut(|call| {
++            if let Some(evidence) = seen(call) {
++                call.missing_since = None;
++                call.mic_backed |= evidence != Evidence::Process;
++                return true;
 +            }
-+            None => {
-+                self.pending = None;
-+                let (app, process, _) = self.alerted.as_ref()?;
-+                let since = *self.missing_since.get_or_insert(now);
-+                if now.duration_since(since) < self.end_grace {
-+                    return None;
-+                }
-+                let event = TrackerEvent::Ended { app: app.clone(), process: process.clone() };
-+                self.alerted = None;
-+                self.missing_since = None;
-+                Some(event)
++            let since = *call.missing_since.get_or_insert(now);
++            if now.duration_since(since) < end_grace {
++                return true;
 +            }
++            events.push(TrackerEvent::Ended {
++                app: call.detection.app.clone(),
++                process: call.detection.process.clone(),
++            });
++            false
++        });
++
++        let mut pending = Vec::new();
++        for detection in scan {
++            // Calls already prompted for (process-only results of a mic call
++            // that ended this tick included), and idle mic streams, never prompt.
++            if detection.evidence == Evidence::MicIdle
++                || self.alerted.iter().any(|call| call.detection.same_call(detection))
++                || events.iter().any(|event| {
++                    matches!(event, TrackerEvent::Ended { app, process }
++                        if *app == detection.app && *process == detection.process)
++                })
++            {
++                continue;
++            }
++            if detection.active_media() && !self.start_dwell.is_zero() {
++                let since = self
++                    .pending
++                    .iter()
++                    .find(|(p, _)| p.same_call(detection))
++                    .map_or(now, |(_, since)| *since);
++                if now.duration_since(since) < self.start_dwell {
++                    pending.push((detection.clone(), since));
++                    continue;
++                }
++            }
++            self.alerted.push(AlertedCall {
++                detection: detection.clone(),
++                mic_backed: detection.active_media(),
++                missing_since: None,
++            });
++            events.push(TrackerEvent::Detected(detection.clone()));
 +        }
++        // A pending call not seen this tick starts its dwell over.
++        self.pending = pending;
++        events
 +    }
 +
 +    /// Time left before a pending mic detection may prompt, so the monitor
 +    /// can re-scan then instead of waiting a full poll interval.
 +    fn dwell_remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
-+        let (_, since) = self.pending.as_ref()?;
-+        Some(self.start_dwell.saturating_sub(now.duration_since(*since)))
++        self.pending
++            .iter()
++            .map(|(_, since)| self.start_dwell.saturating_sub(now.duration_since(*since)))
++            .min()
 +    }
  }
  
  /// Does a process name match a meeting-app keyword?
-@@ -376,7 +826,6 @@ mod tests {
+@@ -376,7 +937,6 @@ mod tests {
          assert!(!process_matches_keyword("steamwebhelper.exe", "teams"));
      }
  
@@ -1255,7 +1707,7 @@ index ec40871..4981d25 100644
      #[test]
      fn browser_title_requires_meeting_context() {
          assert!(super::browser_title_is_meeting("Google Meet - Project Sync"));
-@@ -384,8 +833,437 @@ mod tests {
+@@ -384,8 +944,656 @@ mod tests {
          assert!(!super::browser_title_is_meeting("Meetily documentation - Chrome"));
          assert!(!super::browser_title_is_meeting("Microsoft Teams home - Edge"));
      }
@@ -1284,8 +1736,9 @@ index ec40871..4981d25 100644
 +#[cfg(test)]
 +mod linux_mic_tests {
 +    use super::{
-+        linux_mic_meeting, parse_pw_dump_mic_holders, parse_wmctrl_windows,
-+        parse_xprop_client_list, parse_xprop_window, MeetingDetectionSettings, MicHolder,
++        linux_mic_meetings, parse_pw_dump_mic_holders, parse_wmctrl_windows,
++        parse_xprop_client_list, parse_xprop_window, Detection, Evidence, MeetingDetectionSettings,
++        MicHolder,
 +    };
 +
 +    const SELF_PID: u32 = 999;
@@ -1310,14 +1763,29 @@ index ec40871..4981d25 100644
 +        detect_with(json, windows, &no_parent, &MeetingDetectionSettings::default())
 +    }
 +
++    /// The single call detected as `(app, process, active_media)`, if any.
 +    fn detect_with(
 +        json: &str,
 +        windows: Vec<(u32, String)>,
 +        parent_of: &dyn Fn(u32) -> Option<u32>,
 +        settings: &MeetingDetectionSettings,
 +    ) -> Option<(String, String, bool)> {
++        let found = detect_all(json, windows, parent_of, settings);
++        assert!(found.len() <= 1, "expected at most one call: {found:?}");
++        found.into_iter().next().map(|d| {
++            let active_media = d.active_media();
++            (d.app, d.process, active_media)
++        })
++    }
++
++    fn detect_all(
++        json: &str,
++        windows: Vec<(u32, String)>,
++        parent_of: &dyn Fn(u32) -> Option<u32>,
++        settings: &MeetingDetectionSettings,
++    ) -> Vec<Detection> {
 +        let mut titles = move || windows.clone();
-+        linux_mic_meeting(json, settings, SELF_PID, parent_of, &mut titles)
++        linux_mic_meetings(json, settings, SELF_PID, parent_of, &mut titles)
 +    }
 +
 +    fn zoom_dump() -> String {
@@ -1542,7 +2010,82 @@ index ec40871..4981d25 100644
 +                binary: "slack".to_string(),
 +                app_name: "slack".to_string(),
 +                pid: Some(60606),
++                capturing: true,
 +            }])
++        );
++    }
++
++    fn with_state(stream: serde_json::Value, state: &str) -> serde_json::Value {
++        let mut stream = stream;
++        stream["info"]["state"] = serde_json::json!(state);
++        stream
++    }
++
++    fn zoom_stream() -> serde_json::Value {
++        stream(serde_json::json!({
++            "media.class": "Stream/Input/Audio",
++            "node.name": "ZOOM VoiceEngine",
++            "application.name": "ZOOM VoiceEngine",
++            "application.process.binary": "zoom",
++            "application.process.id": 31337
++        }))
++    }
++
++    #[test]
++    fn idle_or_suspended_stream_is_held_but_not_capturing() {
++        let settings = MeetingDetectionSettings::default();
++        for state in ["idle", "suspended"] {
++            let json = dump(vec![with_state(zoom_stream(), state)]);
++            assert_eq!(
++                detect_all(&json, vec![], &no_parent, &settings),
++                vec![Detection::new("Zoom", "zoom", Evidence::MicIdle)],
++                "{state}"
++            );
++        }
++        let running = dump(vec![zoom_stream()]);
++        assert_eq!(
++            detect_all(&running, vec![], &no_parent, &settings),
++            vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]
++        );
++    }
++
++    #[test]
++    fn muted_browser_meeting_is_idle_evidence() {
++        // Chrome keeps its Meet capture stream but idles it while muted.
++        let json = dump(vec![with_state(
++            stream(serde_json::json!({
++                "media.class": "Stream/Input/Audio",
++                "node.name": "Google Chrome input",
++                "application.name": "Google Chrome",
++                "application.process.binary": "chrome",
++                "application.process.id": 5000
++            })),
++            "idle",
++        )]);
++        let windows = vec![(5000, "Meet – fsn-hkkv-hay - Google Chrome".to_string())];
++        assert_eq!(
++            detect_all(&json, windows, &no_parent, &MeetingDetectionSettings::default()),
++            vec![Detection::new("Google Meet", "chrome", Evidence::MicIdle)]
++        );
++    }
++
++    #[test]
++    fn every_call_holding_the_mic_is_reported_once() {
++        let slack = stream(serde_json::json!({
++            "media.class": "Stream/Input/Audio",
++            "node.name": "WEBRTC VoiceEngine",
++            "application.name": "Slack",
++            "application.process.binary": "slack",
++            "application.process.id": 60606
++        }));
++        // Two Zoom streams, one idle: one Zoom call, capturing.
++        let json = dump(vec![with_state(zoom_stream(), "idle"), zoom_stream(), slack]);
++        assert_eq!(
++            detect_all(&json, vec![], &no_parent, &MeetingDetectionSettings::default()),
++            vec![
++                Detection::new("Zoom", "zoom", Evidence::MicActive),
++                Detection::new("Slack", "slack", Evidence::MicActive),
++            ]
 +        );
 +    }
 +
@@ -1568,6 +2111,36 @@ index ec40871..4981d25 100644
 +            parse_wmctrl_windows(out),
 +            vec![(4242, "Meet - abc-defg-hij — Mozilla Firefox".to_string())]
 +        );
++    }
+ }
+ 
++/// The helper deadline, against `sh` standing in for pw-dump/xprop/wmctrl.
++#[cfg(all(test, target_os = "linux"))]
++mod helper_timeout_tests {
++    use super::run_with_timeout;
++    use std::time::{Duration, Instant};
++
++    #[test]
++    fn helper_output_is_returned() {
++        let out = run_with_timeout("sh", &["-c", "echo hello"], Duration::from_secs(5)).unwrap();
++        assert_eq!(out.as_deref(), Some("hello\n"));
++    }
++
++    #[test]
++    fn helper_that_closes_stdout_then_stalls_is_killed_at_the_deadline() {
++        let started = Instant::now();
++        let out = run_with_timeout("sh", &["-c", "exec >&-; exec sleep 30"], Duration::from_millis(500)).unwrap();
++        let elapsed = started.elapsed();
++        assert_eq!(out, None, "a helper that never exits gives no result");
++        assert!(elapsed < Duration::from_secs(5), "returned after {elapsed:?}");
++    }
++
++    #[test]
++    fn helper_that_holds_stdout_open_is_killed_at_the_deadline() {
++        let started = Instant::now();
++        let out = run_with_timeout("sh", &["-c", "exec sleep 30"], Duration::from_millis(500)).unwrap();
++        assert_eq!(out, None);
++        assert!(started.elapsed() < Duration::from_secs(5), "returned after {:?}", started.elapsed());
 +    }
 +}
 +
@@ -1597,91 +2170,189 @@ index ec40871..4981d25 100644
 +/// Start dwell and end grace, independent of the platform scan.
 +#[cfg(test)]
 +mod tracker_tests {
-+    use super::{DetectionTracker, TrackerEvent};
++    use super::{Detection, DetectionTracker, Evidence, TrackerEvent};
 +    use std::time::{Duration, Instant};
 +
-+    fn zoom(active: bool) -> Option<(String, String, bool)> {
-+        Some(("Zoom".to_string(), "zoom".to_string(), active))
++    fn zoom(evidence: Evidence) -> Detection {
++        Detection::new("Zoom", "zoom", evidence)
++    }
++
++    fn slack(evidence: Evidence) -> Detection {
++        Detection::new("Slack", "slack", evidence)
++    }
++
++    fn detected(detection: Detection) -> Vec<TrackerEvent> {
++        vec![TrackerEvent::Detected(detection)]
++    }
++
++    fn ended(app: &str, process: &str) -> TrackerEvent {
++        TrackerEvent::Ended { app: app.to_string(), process: process.to_string() }
++    }
++
++    fn secs(s: u64) -> Duration {
++        Duration::from_secs(s)
 +    }
 +
 +    fn tracker() -> DetectionTracker {
-+        DetectionTracker::new(Duration::from_secs(10), Duration::from_secs(45))
++        DetectionTracker::new(secs(10), secs(45))
 +    }
++
++    use Evidence::{MicActive, MicIdle, Process};
 +
 +    #[test]
 +    fn mic_detection_waits_for_the_start_dwell() {
 +        let t0 = Instant::now();
 +        let mut t = tracker();
-+        assert_eq!(t.observe(zoom(true), t0), None);
-+        assert_eq!(t.dwell_remaining(t0 + Duration::from_secs(4)), Some(Duration::from_secs(6)));
-+        assert_eq!(t.observe(zoom(true), t0 + Duration::from_secs(9)), None);
-+        assert_eq!(
-+            t.observe(zoom(true), t0 + Duration::from_secs(10)),
-+            Some(TrackerEvent::Detected(zoom(true).unwrap()))
-+        );
-+        assert_eq!(t.dwell_remaining(t0 + Duration::from_secs(10)), None);
++        assert_eq!(t.observe(&[zoom(MicActive)], t0), vec![]);
++        assert_eq!(t.dwell_remaining(t0 + secs(4)), Some(secs(6)));
++        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(9)), vec![]);
++        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(10)), detected(zoom(MicActive)));
++        assert_eq!(t.dwell_remaining(t0 + secs(10)), None);
 +        // Prompt once per meeting.
-+        assert_eq!(t.observe(zoom(true), t0 + Duration::from_secs(25)), None);
++        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(25)), vec![]);
 +    }
 +
 +    #[test]
 +    fn brief_mic_test_does_not_prompt() {
 +        let t0 = Instant::now();
 +        let mut t = tracker();
-+        assert_eq!(t.observe(zoom(true), t0), None);
-+        assert_eq!(t.observe(None, t0 + Duration::from_secs(5)), None);
++        assert_eq!(t.observe(&[zoom(MicActive)], t0), vec![]);
++        assert_eq!(t.observe(&[], t0 + secs(5)), vec![]);
 +        // The mic coming back restarts the dwell rather than resuming it.
-+        assert_eq!(t.observe(zoom(true), t0 + Duration::from_secs(11)), None);
-+        assert_eq!(t.dwell_remaining(t0 + Duration::from_secs(11)), Some(Duration::from_secs(10)));
++        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(11)), vec![]);
++        assert_eq!(t.dwell_remaining(t0 + secs(11)), Some(secs(10)));
 +    }
 +
 +    #[test]
 +    fn process_only_detection_is_not_delayed() {
 +        let mut t = tracker();
-+        assert_eq!(
-+            t.observe(zoom(false), Instant::now()),
-+            Some(TrackerEvent::Detected(zoom(false).unwrap()))
-+        );
++        assert_eq!(t.observe(&[zoom(Process)], Instant::now()), detected(zoom(Process)));
 +    }
 +
 +    #[test]
 +    fn zero_dwell_alerts_immediately() {
-+        let mut t = DetectionTracker::new(Duration::ZERO, Duration::from_secs(45));
-+        assert_eq!(
-+            t.observe(zoom(true), Instant::now()),
-+            Some(TrackerEvent::Detected(zoom(true).unwrap()))
-+        );
++        let mut t = DetectionTracker::new(Duration::ZERO, secs(45));
++        assert_eq!(t.observe(&[zoom(MicActive)], Instant::now()), detected(zoom(MicActive)));
 +    }
 +
 +    #[test]
 +    fn meeting_ends_only_after_the_grace_period() {
 +        let t0 = Instant::now();
-+        let mut t = DetectionTracker::new(Duration::ZERO, Duration::from_secs(45));
-+        t.observe(zoom(true), t0);
-+        assert_eq!(t.observe(None, t0 + Duration::from_secs(15)), None);
++        let mut t = DetectionTracker::new(Duration::ZERO, secs(45));
++        t.observe(&[zoom(MicActive)], t0);
++        assert_eq!(t.observe(&[], t0 + secs(15)), vec![]);
 +        // A blip inside the grace keeps the meeting alive without re-prompting.
-+        assert_eq!(t.observe(zoom(true), t0 + Duration::from_secs(30)), None);
-+        assert_eq!(t.observe(None, t0 + Duration::from_secs(45)), None);
-+        assert_eq!(t.observe(None, t0 + Duration::from_secs(89)), None);
-+        assert_eq!(
-+            t.observe(None, t0 + Duration::from_secs(90)),
-+            Some(TrackerEvent::Ended { app: "Zoom".to_string(), process: "zoom".to_string() })
-+        );
++        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(30)), vec![]);
++        assert_eq!(t.observe(&[], t0 + secs(45)), vec![]);
++        assert_eq!(t.observe(&[], t0 + secs(89)), vec![]);
++        assert_eq!(t.observe(&[], t0 + secs(90)), vec![ended("Zoom", "zoom")]);
 +    }
 +
 +    #[test]
 +    fn process_only_fallback_does_not_extend_a_mic_meeting() {
 +        let t0 = Instant::now();
-+        let mut t = DetectionTracker::new(Duration::ZERO, Duration::from_secs(45));
-+        t.observe(zoom(true), t0);
-+        assert_eq!(t.observe(zoom(false), t0 + Duration::from_secs(15)), None);
-+        assert_eq!(
-+            t.observe(zoom(false), t0 + Duration::from_secs(60)),
-+            Some(TrackerEvent::Ended { app: "Zoom".to_string(), process: "zoom".to_string() })
-+        );
++        let mut t = DetectionTracker::new(Duration::ZERO, secs(45));
++        t.observe(&[zoom(MicActive)], t0);
++        assert_eq!(t.observe(&[zoom(Process)], t0 + secs(15)), vec![]);
++        assert_eq!(t.observe(&[zoom(Process)], t0 + secs(60)), vec![ended("Zoom", "zoom")]);
 +    }
- }
- 
++
++    #[test]
++    fn idle_mic_stream_never_starts_a_call() {
++        // A stream held but not capturing (PipeWire `idle`) is no evidence
++        // of a call: no prompt, no auto-start, however long it stays.
++        let t0 = Instant::now();
++        let mut t = DetectionTracker::for_monitor();
++        for at in [0, 5, 10, 20, 60, 600] {
++            assert_eq!(t.observe(&[zoom(MicIdle)], t0 + secs(at)), vec![], "at {at} s");
++        }
++        assert_eq!(t.dwell_remaining(t0 + secs(600)), None);
++    }
++
++    #[test]
++    fn muted_call_whose_stream_goes_idle_is_kept() {
++        // Chrome's Meet stream goes idle while the user is muted; muting must
++        // not end (and so auto-stop) the call.
++        let t0 = Instant::now();
++        let mut t = DetectionTracker::for_monitor();
++        let mut events = Vec::new();
++        for at in (0..=30).step_by(5) {
++            events.extend(t.observe(&[zoom(MicActive)], t0 + secs(at)));
++        }
++        assert_eq!(events, detected(zoom(MicActive)));
++        for at in (35..=600).step_by(5) {
++            assert_eq!(t.observe(&[zoom(MicIdle)], t0 + secs(at)), vec![], "muted, at {at} s");
++        }
++        // Unmuting is the same call: no second prompt.
++        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(605)), vec![]);
++    }
++
++    #[test]
++    fn production_grace_ends_a_call_ten_seconds_after_it_goes() {
++        // The monitor's own tracker (START_DWELL, END_GRACE), not test values.
++        let t0 = Instant::now();
++        let mut t = DetectionTracker::for_monitor();
++        let mut events = t.observe(&[zoom(MicActive)], t0);
++        let alerted = t0 + t.dwell_remaining(t0).unwrap_or_default();
++        events.extend(t.observe(&[zoom(MicActive)], alerted));
++        assert_eq!(events, detected(zoom(MicActive)));
++
++        let gone = alerted + secs(30);
++        assert_eq!(t.observe(&[], gone), vec![]);
++        assert_eq!(t.observe(&[], gone + secs(5)), vec![]);
++        assert_eq!(t.observe(&[], gone + Duration::from_millis(9_900)), vec![]);
++        assert_eq!(t.observe(&[], gone + secs(10)), vec![ended("Zoom", "zoom")]);
++    }
++
++    #[test]
++    fn another_call_does_not_cancel_the_alerted_calls_end() {
++        // Zoom ends and a Slack huddle starts: Zoom's meeting-ended must still
++        // fire, so a recording started for Zoom is stopped.
++        let t0 = Instant::now();
++        let mut t = DetectionTracker::new(secs(10), secs(10));
++        t.observe(&[zoom(MicActive)], t0);
++        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(10)), detected(zoom(MicActive)));
++
++        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(15)), vec![]);
++        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(20)), vec![]);
++        assert_eq!(
++            t.observe(&[slack(MicActive)], t0 + secs(25)),
++            vec![ended("Zoom", "zoom"), TrackerEvent::Detected(slack(MicActive))]
++        );
++        // Slack is tracked on its own from here.
++        assert_eq!(t.observe(&[], t0 + secs(30)), vec![]);
++        assert_eq!(t.observe(&[], t0 + secs(40)), vec![ended("Slack", "slack")]);
++    }
++
++    #[test]
++    fn alerted_call_back_within_grace_keeps_its_call_while_another_is_seen() {
++        let t0 = Instant::now();
++        let mut t = DetectionTracker::new(Duration::ZERO, secs(10));
++        assert_eq!(t.observe(&[zoom(MicActive)], t0), detected(zoom(MicActive)));
++        // Slack shows up while Zoom drops out for a moment.
++        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(5)), detected(slack(MicActive)));
++        assert_eq!(t.observe(&[zoom(MicActive), slack(MicActive)], t0 + secs(12)), vec![]);
++        // Zoom's timer restarted at its return: 8 s later it has not ended.
++        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(14)), vec![]);
++        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(23)), vec![]);
++        assert_eq!(t.observe(&[slack(MicActive)], t0 + secs(24)), vec![ended("Zoom", "zoom")]);
++    }
++
++    #[test]
++    fn two_calls_at_once_are_both_prompted_and_kept() {
++        let t0 = Instant::now();
++        let mut t = DetectionTracker::new(Duration::ZERO, secs(10));
++        assert_eq!(t.observe(&[zoom(MicActive)], t0), detected(zoom(MicActive)));
++        assert_eq!(
++            t.observe(&[zoom(MicActive), slack(MicActive)], t0 + secs(5)),
++            detected(slack(MicActive))
++        );
++        for at in [10, 20, 60] {
++            assert_eq!(t.observe(&[slack(MicActive), zoom(MicActive)], t0 + secs(at)), vec![]);
++        }
++    }
++}
++
 +/// How long the mic must stay held before prompting. Linux only: the other
 +/// platforms keep their existing immediate prompt.
 +const START_DWELL: std::time::Duration =
@@ -1693,7 +2364,7 @@ index ec40871..4981d25 100644
  /// Start (or restart) the background monitor with the given settings.
  fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
      // A generation token prevents an old sleeping loop from reviving after a restart.
-@@ -404,10 +1282,8 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
+@@ -404,10 +1612,8 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
  
      tauri::async_runtime::spawn(async move {
          log::info!("🔍 Meeting detection monitor started");
@@ -1702,12 +2373,19 @@ index ec40871..4981d25 100644
 -        let mut alerted: Option<(String, String, bool)> = None;
 -        let mut missing_since: Option<std::time::Instant> = None;
 +        // Prompts once per meeting rather than every tick (see DetectionTracker).
-+        let mut tracker = DetectionTracker::new(START_DWELL, END_GRACE);
++        let mut tracker = DetectionTracker::for_monitor();
  
          // Give the loop a moment before the first heavy scan.
          tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-@@ -427,43 +1303,33 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
-                 Err(error) => { log::warn!("Meeting detection scan failed: {error}"); None }
+@@ -422,48 +1628,41 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
+             }
+ 
+             let scan_settings = current.clone();
+-            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_app(&scan_settings)).await {
++            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_apps(&scan_settings)).await {
+                 Ok(scan) => scan,
+-                Err(error) => { log::warn!("Meeting detection scan failed: {error}"); None }
++                Err(error) => { log::warn!("Meeting detection scan failed: {error}"); Vec::new() }
              };
              if MONITOR_GENERATION.load(Ordering::SeqCst) != generation { break; }
 -            // A process-only fallback must not keep a formerly active meeting
@@ -1722,30 +2400,25 @@ index ec40871..4981d25 100644
 -                    if alerted.as_ref() != Some(&(friendly.clone(), process.clone(), active_media)) {
 -                        alerted = Some((friendly.clone(), process.clone(), active_media));
 -                        log::info!("🔔 Meeting app detected: {} ({})", friendly, process);
--                        let _ = app.emit(
--                            "meeting-detected",
--                            MeetingDetectedPayload {
++            let now = std::time::Instant::now();
++            for event in tracker.observe(&scan, now) {
++                match event {
++                    TrackerEvent::Detected(detection) => {
++                        log::info!("🔔 Meeting app detected: {} ({})", detection.app, detection.process);
++                        let active_media = detection.active_media();
+                         let _ = app.emit(
+                             "meeting-detected",
+                             MeetingDetectedPayload {
 -                                app: friendly,
 -                                process,
--                                notify: current.notify,
--                                active_media,
--                            },
--                        );
--                    }
-+            let now = std::time::Instant::now();
-+            match tracker.observe(scan, now) {
-+                Some(TrackerEvent::Detected((friendly, process, active_media))) => {
-+                    log::info!("🔔 Meeting app detected: {} ({})", friendly, process);
-+                    let _ = app.emit(
-+                        "meeting-detected",
-+                        MeetingDetectedPayload {
-+                            app: friendly,
-+                            process,
-+                            notify: current.notify,
-+                            active_media,
-+                        },
-+                    );
-                 }
++                                app: detection.app,
++                                process: detection.process,
+                                 notify: current.notify,
+                                 active_media,
+                             },
+                         );
+                     }
+-                }
 -                None => {
 -                    if let Some((app_name, process, _)) = &alerted {
 -                        let since = missing_since.get_or_insert_with(std::time::Instant::now);
@@ -1754,11 +2427,11 @@ index ec40871..4981d25 100644
 -                            alerted = None;
 -                            missing_since = None;
 -                        }
--                    }
-+                Some(TrackerEvent::Ended { app: app_name, process }) => {
-+                    let _ = app.emit("meeting-ended", MeetingEndedPayload { app: app_name, process });
++                    TrackerEvent::Ended { app: app_name, process } => {
++                        log::info!("Meeting app ended: {} ({})", app_name, process);
++                        let _ = app.emit("meeting-ended", MeetingEndedPayload { app: app_name, process });
+                     }
                  }
-+                None => {}
              }
  
 -            let interval = current.interval_secs.clamp(3, 3600);
@@ -1774,10 +2447,18 @@ index ec40871..4981d25 100644
  
          log::info!("🔍 Meeting detection monitor stopped");
 diff --git a/frontend/src-tauri/src/notifications/commands.rs b/frontend/src-tauri/src/notifications/commands.rs
-index 0b6eb3a..b633422 100644
+index 0b6eb3a..e98d3c3 100644
 --- a/frontend/src-tauri/src/notifications/commands.rs
 +++ b/frontend/src-tauri/src/notifications/commands.rs
-@@ -125,6 +125,37 @@ pub async fn show_simple_notification(
+@@ -112,6 +112,7 @@ pub async fn show_simple_notification(
+         icon: None,
+         sound: true,
+         actions: Vec::new(),
++        prompt_id: None,
+     };
+ 
+     let manager_lock = manager_state.read().await;
+@@ -125,6 +126,43 @@ pub async fn show_simple_notification(
      }
  }
  
@@ -1787,19 +2468,25 @@ index 0b6eb3a..b633422 100644
 +/// recording and Skip buttons (see `native_linux`). Elsewhere: the same
 +/// notification the frontend used to send through `show_simple_notification`
 +/// (Windows adds its own Start recording button in `native_windows`).
++///
++/// `prompt_id` names the prompt in the frontend; the Start recording action
++/// sends it back in `start-recording-from-notification`, so the recording is
++/// tied to the call this notification was shown for.
 +#[tauri::command]
 +pub async fn show_meeting_detected_notification(
 +    app: String,
++    prompt_id: Option<String>,
 +    manager_state: State<'_, NotificationManagerState<Wry>>,
 +) -> Result<(), String> {
 +    #[cfg(target_os = "linux")]
-+    let notification = crate::notifications::native_linux::meeting_detected_notification(&app);
++    let notification = crate::notifications::native_linux::meeting_detected_notification(&app, prompt_id);
 +    #[cfg(not(target_os = "linux"))]
 +    let notification = Notification::new(
 +        format!("{app} meeting detected"),
 +        "Start recording this meeting now?",
 +        NotificationType::Test,
-+    );
++    )
++    .with_prompt_id(prompt_id);
 +
 +    let manager_lock = manager_state.read().await;
 +    if let Some(manager) = manager_lock.as_ref() {
@@ -1833,10 +2520,10 @@ index a07677d..a4d6dd6 100644
      Notification, NotificationType, NotificationPriority, NotificationTimeout
 diff --git a/frontend/src-tauri/src/notifications/native_linux.rs b/frontend/src-tauri/src/notifications/native_linux.rs
 new file mode 100644
-index 0000000..dba3673
+index 0000000..f5125c1
 --- /dev/null
 +++ b/frontend/src-tauri/src/notifications/native_linux.rs
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,148 @@
 +//! Linux desktop notifications with action buttons.
 +//!
 +//! `tauri-plugin-notification` cannot attach actions on Linux, so the meeting
@@ -1851,7 +2538,8 @@ index 0000000..dba3673
 +//!   carry the start action here and falls back to the plugin (no buttons) if
 +//!   the notification server is unreachable.
 +//! - Only the explicit **Start recording** action starts anything. It emits
-+//!   `start-recording-from-notification`, the same start path as the Windows
++//!   `start-recording-from-notification` with the prompt's id (see
++//!   `StartRecordingFromNotification`), the same start path as the Windows
 +//!   toast and the in-app toast. **Skip**, a body click, expiry or dismissal
 +//!   do nothing.
 +
@@ -1864,7 +2552,7 @@ index 0000000..dba3673
 +
 +/// The consent prompt for a detected meeting: "<App> meeting detected" /
 +/// "Transcribe this meeting?" with Start recording and Skip buttons.
-+pub fn meeting_detected_notification(app: &str) -> Notification {
++pub fn meeting_detected_notification(app: &str, prompt_id: Option<String>) -> Notification {
 +    let button = |id: &str, title: &str| NotificationAction {
 +        id: id.to_string(),
 +        title: title.to_string(),
@@ -1875,6 +2563,7 @@ index 0000000..dba3673
 +    Notification::new(format!("{app} meeting detected"), "Transcribe this meeting?", NotificationType::Test)
 +        .add_action(button(START_RECORDING_ACTION, "Start recording"))
 +        .add_action(button(SKIP_ACTION, "Skip"))
++        .with_prompt_id(prompt_id)
 +}
 +
 +/// Whether an invoked action id means the user agreed to record.
@@ -1907,6 +2596,7 @@ index 0000000..dba3673
 +    let handle = native.show().map_err(|e| format!("desktop notification failed: {e}"))?;
 +
 +    let app = app.clone();
++    let payload = notification.start_recording_payload();
 +    std::thread::Builder::new()
 +        .name("meeting-prompt-notification".into())
 +        .spawn(move || {
@@ -1923,7 +2613,8 @@ index 0000000..dba3673
 +                    let _ = win.show();
 +                    let _ = win.set_focus();
 +                }
-+                let _ = app.emit("start-recording-from-notification", ());
++                // Names the prompt, so the start is for the call it was shown for.
++                let _ = app.emit("start-recording-from-notification", payload);
 +            });
 +        })
 +        .map(|_| ())
@@ -1940,12 +2631,35 @@ index 0000000..dba3673
 +
 +    #[test]
 +    fn meeting_prompt_asks_to_transcribe_with_start_and_skip() {
-+        let n = meeting_detected_notification("Zoom");
++        let n = meeting_detected_notification("Zoom", None);
 +        assert_eq!(n.title, "Zoom meeting detected");
 +        assert_eq!(n.body, "Transcribe this meeting?");
 +        let actions: Vec<(&str, &str)> =
 +            n.actions.iter().map(|a| (a.id.as_str(), a.title.as_str())).collect();
 +        assert_eq!(actions, vec![(START_RECORDING_ACTION, "Start recording"), (SKIP_ACTION, "Skip")]);
++    }
++
++    #[test]
++    fn start_action_names_the_prompt_it_was_shown_for() {
++        let zoom = meeting_detected_notification("Zoom", Some("prompt-zoom".to_string()));
++        let teams = meeting_detected_notification("Microsoft Teams", Some("prompt-teams".to_string()));
++        assert_eq!(
++            serde_json::to_value(zoom.start_recording_payload()).unwrap(),
++            serde_json::json!({ "prompt_id": "prompt-zoom" })
++        );
++        assert_eq!(
++            serde_json::to_value(teams.start_recording_payload()).unwrap(),
++            serde_json::json!({ "prompt_id": "prompt-teams" })
++        );
++    }
++
++    #[test]
++    fn a_notification_that_is_no_prompt_names_none() {
++        let plain = Notification::new("Recording saved", "", NotificationType::Test);
++        assert_eq!(
++            serde_json::to_value(plain.start_recording_payload()).unwrap(),
++            serde_json::json!({ "prompt_id": null })
++        );
 +    }
 +
 +    #[test]
@@ -1958,11 +2672,49 @@ index 0000000..dba3673
 +        }
 +    }
 +}
+diff --git a/frontend/src-tauri/src/notifications/native_windows.rs b/frontend/src-tauri/src/notifications/native_windows.rs
+index 4968b5b..f42af4c 100644
+--- a/frontend/src-tauri/src/notifications/native_windows.rs
++++ b/frontend/src-tauri/src/notifications/native_windows.rs
+@@ -109,12 +109,14 @@ fn register_aumid(icon: &Path) -> std::io::Result<()> {
+ }
+ 
+ /// Show a native toast attributed to Meetily, with a **Start recording** action.
+-/// Button (and body click) emit `start-recording-from-notification` so the UI
+-/// can start capture the same way as the sidebar / in-app toast.
++/// Button (and body click) emit `start-recording-from-notification` with
++/// `start` (which meeting prompt, if any) so the UI can start capture the same
++/// way as the sidebar / in-app toast.
+ pub fn show_toast<R: tauri::Runtime>(
+     app: &tauri::AppHandle<R>,
+     title: &str,
+     body: &str,
++    start: crate::notifications::types::StartRecordingFromNotification,
+ ) -> Result<(), String> {
+     ensure_app_identity();
+ 
+@@ -140,7 +142,7 @@ pub fn show_toast<R: tauri::Runtime>(
+                     let _ = win.show();
+                     let _ = win.set_focus();
+                 }
+-                let _ = app_click.emit("start-recording-from-notification", ());
++                let _ = app_click.emit("start-recording-from-notification", start.clone());
+             }
+             Ok(())
+         })
 diff --git a/frontend/src-tauri/src/notifications/system.rs b/frontend/src-tauri/src/notifications/system.rs
-index 62238a8..d4f0a09 100644
+index 62238a8..db7811a 100644
 --- a/frontend/src-tauri/src/notifications/system.rs
 +++ b/frontend/src-tauri/src/notifications/system.rs
-@@ -49,6 +49,21 @@ impl<R: Runtime> SystemNotificationHandler<R> {
+@@ -38,6 +38,7 @@ impl<R: Runtime> SystemNotificationHandler<R> {
+                 &self.app_handle,
+                 &notification.title,
+                 &notification.body,
++                notification.start_recording_payload(),
+             ) {
+                 Ok(_) => {
+                     log_info!("Showed native Windows toast: {}", notification.title);
+@@ -49,6 +50,21 @@ impl<R: Runtime> SystemNotificationHandler<R> {
              }
          }
  
@@ -1984,8 +2736,76 @@ index 62238a8..d4f0a09 100644
          // Use Tauri notification for all platforms
          log_info!("Showing Tauri notification: {}", notification.title);
  
+diff --git a/frontend/src-tauri/src/notifications/types.rs b/frontend/src-tauri/src/notifications/types.rs
+index dd46976..3acb19a 100644
+--- a/frontend/src-tauri/src/notifications/types.rs
++++ b/frontend/src-tauri/src/notifications/types.rs
+@@ -11,6 +11,10 @@ pub struct Notification {
+     pub icon: Option<String>,
+     pub sound: bool,
+     pub actions: Vec<NotificationAction>,
++    /// For a meeting prompt: the frontend's id of that prompt, sent back when
++    /// its Start recording action is pressed.
++    #[serde(default)]
++    pub prompt_id: Option<String>,
+ }
+ 
+ #[derive(Debug, Clone, Serialize, Deserialize)]
+@@ -65,6 +69,7 @@ impl Notification {
+             icon: None,
+             sound: true,
+             actions: vec![],
++            prompt_id: None,
+         }
+     }
+ 
+@@ -97,6 +102,28 @@ impl Notification {
+         self.actions.push(action);
+         self
+     }
++
++    /// The meeting prompt this notification belongs to (see `prompt_id`).
++    pub fn with_prompt_id(mut self, prompt_id: Option<String>) -> Self {
++        self.prompt_id = prompt_id;
++        self
++    }
++
++    /// What its Start recording action sends as
++    /// `start-recording-from-notification`.
++    pub fn start_recording_payload(&self) -> StartRecordingFromNotification {
++        StartRecordingFromNotification { prompt_id: self.prompt_id.clone() }
++    }
++}
++
++/// Payload of `start-recording-from-notification`: the meeting prompt whose
++/// Start recording was pressed, so the frontend starts the recording for that
++/// prompt's call (and ignores a prompt that has expired). `None` for a
++/// notification that is no meeting prompt (Windows puts the button on every
++/// toast).
++#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
++pub struct StartRecordingFromNotification {
++    pub prompt_id: Option<String>,
+ }
+ 
+ impl Default for NotificationPriority {
+diff --git a/frontend/src-tauri/src/parakeet_engine/commands.rs b/frontend/src-tauri/src/parakeet_engine/commands.rs
+index aa8f888..86fbc1a 100644
+--- a/frontend/src-tauri/src/parakeet_engine/commands.rs
++++ b/frontend/src-tauri/src/parakeet_engine/commands.rs
+@@ -278,7 +278,10 @@ pub async fn parakeet_validate_model_ready_with_config<R: tauri::Runtime>(
+                 log::info!(
+                     "Got transcript config from API - provider: {}, model: {}",
+                     config.provider,
+-                    config.model
++                    crate::audio::transcription::openai_compatible_provider::loggable_model(
++                        &config.provider,
++                        &config.model
++                    )
+                 );
+                 if config.provider == "parakeet" && !config.model.is_empty() {
+                     log::info!("Using user's configured Parakeet model: {}", config.model);
 diff --git a/frontend/src-tauri/src/whisper_engine/commands.rs b/frontend/src-tauri/src/whisper_engine/commands.rs
-index d2f566f..081c5fc 100644
+index d2f566f..0d96ee9 100644
 --- a/frontend/src-tauri/src/whisper_engine/commands.rs
 +++ b/frontend/src-tauri/src/whisper_engine/commands.rs
 @@ -319,6 +319,9 @@ fn discover_models_standalone() -> Result<Vec<ModelInfo>, String> {
@@ -1998,7 +2818,19 @@ index d2f566f..081c5fc 100644
      let downloaded_count = models
          .iter()
          .filter(|m| matches!(m.status, ModelStatus::Available))
-@@ -1016,3 +1019,23 @@ mod cuda_reconfiguration_tests {
+@@ -661,7 +664,10 @@ pub async fn whisper_validate_model_ready_with_config<R: tauri::Runtime>(
+                 log::info!(
+                     "Got transcript config from API - provider: {}, model: {}",
+                     config.provider,
+-                    config.model
++                    crate::audio::transcription::openai_compatible_provider::loggable_model(
++                        &config.provider,
++                        &config.model
++                    )
+                 );
+                 if config.provider == "localWhisper" && !config.model.is_empty() {
+                     log::info!("Using user's configured model: {}", config.model);
+@@ -1016,3 +1022,23 @@ mod cuda_reconfiguration_tests {
          assert_eq!(value["setupDownloadUrl"], "https://example.test/setup.exe");
      }
  }
@@ -2174,10 +3006,29 @@ index 0fb8f96..52a664c 100644
 +    }
 +}
 diff --git a/frontend/src/app/layout.tsx b/frontend/src/app/layout.tsx
-index 2ea5712..2878584 100644
+index 2ea5712..47eb916 100644
 --- a/frontend/src/app/layout.tsx
 +++ b/frontend/src/app/layout.tsx
-@@ -300,28 +300,35 @@ export default function RootLayout({
+@@ -31,6 +31,7 @@ import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
+ import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
+ import { loadLabsPreferences } from '@/lib/labs'
+ import { automatedRecording, endAutomatedRecording, markAutomatedStart } from '@/lib/meeting-automation'
++import { MeetingPrompts } from '@/lib/meeting-prompts'
+ import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
+ import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
+ import { RouteWarmup } from '@/components/RouteWarmup'
+@@ -46,6 +47,10 @@ if (process.env.NODE_ENV === 'development' && typeof window !== 'undefined' && !
+   require('@/dev/preview').installPreviewMocks()
+ }
+ 
++// Meeting Detection prompts shown as OS notifications, by id (see meeting-prompts).
++// Module-level so prompts outlive the listener effect re-running.
++const meetingPrompts = new MeetingPrompts()
++
+ // Dynamically import heavy dialogs and onboarding wizard so app/layout.js stays lightweight
+ // and cold-compiles quickly without timing out on slow startup or high CPU load.
+ const OnboardingFlow = dynamic(
+@@ -300,28 +305,33 @@ export default function RootLayout({
    }, [startupResolved, startupError, pendingCrashReport]);
  
    // Meeting Detection: prompt to start recording when a meeting app is detected.
@@ -2191,8 +3042,6 @@ index 2ea5712..2878584 100644
 +  // stopped. The compact bar's window never starts or stops recordings.
    useEffect(() => {
      if (!startupResolved || startupError || pendingCrashReport || isMinibar || !recordingNoticeAcknowledged) return
-+    // The call the latest prompt was for; its Start recording button carries no payload.
-+    let promptedCall: { app: string; process: string } | null = null;
 +    const startPromptedRecording = (call: { app: string; process: string } | null) => {
 +      if (showOnboarding) {
 +        toast.error('Please complete setup first', {
@@ -2226,42 +3075,52 @@ index 2ea5712..2878584 100644
            void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
              if (state.is_recording) return;
              markAutomatedStart({ app, process });
-@@ -330,12 +337,12 @@ export default function RootLayout({
+@@ -330,12 +340,13 @@ export default function RootLayout({
            return;
          }
  
 -        // OS toast with a Start recording button (Windows native path).
 +        // OS notification with a Start recording button (Windows toast; Linux
 +        // desktop notification with Start recording / Skip). Its button emits
-+        // start-recording-from-notification below; nothing starts without it.
-+        promptedCall = { app, process };
++        // start-recording-from-notification below, naming this prompt, so it
++        // starts the recording for this call; nothing starts without it.
          if (notify) {
 -          invoke('show_simple_notification', {
 -            title: `${app} meeting detected`,
 -            body: 'Start recording this meeting now?',
 -          }).catch(() => {});
-+          invoke('show_meeting_detected_notification', { app }).catch(() => {});
++          const promptId = meetingPrompts.open({ app, process });
++          invoke('show_meeting_detected_notification', { app, promptId }).catch(() => {});
          }
  
          // In-app prompt with a one-click start action.
-@@ -351,20 +358,12 @@ export default function RootLayout({
+@@ -350,21 +361,23 @@ export default function RootLayout({
+       }
      );
  
-     // OS notification button → same start path as sidebar / in-app toast.
+-    // OS notification button → same start path as sidebar / in-app toast.
 -    const unlistenStart = listen('start-recording-from-notification', () => {
 -      if (showOnboarding) {
 -        toast.error('Please complete setup first', {
 -          description: 'Finish onboarding before you can start recording.',
 -        });
--        return;
--      }
++    // OS notification button → same start path as sidebar / in-app toast, for
++    // the call that notification was shown for. A prompt whose call has ended
++    // starts nothing.
++    const unlistenStart = listen<unknown>('start-recording-from-notification', (event) => {
++      const start = meetingPrompts.resolveStart(event.payload);
++      if (start.kind === 'expired') {
++        console.log('[Layout] Ignoring Start recording from an expired meeting prompt');
+         return;
+       }
 -      startRecordingAnywhere.current();
--    });
-+    const unlistenStart = listen('start-recording-from-notification', () => startPromptedRecording(promptedCall));
++      startPromptedRecording(start.kind === 'call' ? start.call : null);
+     });
  
 -    // Only a recording that automation started for this same call is stopped.
 +    // Only a recording started for this same detected call is stopped.
      const unlistenEnd = listen<{ app: string; process: string }>('meeting-ended', (event) => {
++      meetingPrompts.callEnded(event.payload.process);
        const call = automatedRecording();
 -      if (!call || call.process !== event.payload.process || !loadLabsPreferences().meetingAutomation) return;
 +      if (!call || call.process !== event.payload.process || !loadLabsPreferences().meetingAutoStop) return;
@@ -2464,7 +3323,7 @@ index 9ebbeca..9b68e72 100644
    );
  }
 diff --git a/frontend/src/components/TranscriptSettings.tsx b/frontend/src/components/TranscriptSettings.tsx
-index 60c48a5..69f1a10 100644
+index 60c48a5..704adea 100644
 --- a/frontend/src/components/TranscriptSettings.tsx
 +++ b/frontend/src/components/TranscriptSettings.tsx
 @@ -3,10 +3,11 @@ import { Spinner } from '@/components/ui/spinner';
@@ -2480,11 +3339,12 @@ index 60c48a5..69f1a10 100644
  import { Label } from './ui/label';
  import { Switch } from './ui/switch';
  import { RecordingPreferences } from './RecordingSettings';
-@@ -15,9 +16,10 @@ import { ParakeetModelManager } from './ParakeetModelManager';
+@@ -15,9 +16,11 @@ import { ParakeetModelManager } from './ParakeetModelManager';
  import type { RawModelInfo } from '@/hooks/useTranscriptionModels';
  import { isVisibleParakeetModel } from '@/lib/parakeet';
  import { useLabs } from '@/hooks/useLabs';
 +import { DEFAULT_TRANSCRIPTION_SERVER_URL, parseTranscriptionServerUrl } from '@/lib/transcription-provider';
++import { liveRetranscriptionDetail, selectedPostCallCard } from '@/lib/post-call-choice';
  
  export interface TranscriptModelProps {
 -    provider: 'localWhisper' | 'parakeet' | 'deepgram' | 'elevenLabs' | 'groq' | 'openai';
@@ -2492,7 +3352,7 @@ index 60c48a5..69f1a10 100644
      model: string;
      apiKey?: string | null;
  }
-@@ -56,6 +58,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+@@ -56,6 +59,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
      const [whisperManagerOpen, setWhisperManagerOpen] = useState(false);
      const [installedModels, setInstalledModels] = useState<InstalledModel[]>([]);
      const [isSavingLive, setIsSavingLive] = useState(false);
@@ -2500,7 +3360,7 @@ index 60c48a5..69f1a10 100644
      const [postCallConfig, setPostCallConfig] = useState<PostCallTranscriptConfig>(DEFAULT_POST_CALL_CONFIG);
      const [isLoadingPostCall, setIsLoadingPostCall] = useState(true);
      const [isSavingPostCall, setIsSavingPostCall] = useState(false);
-@@ -131,6 +134,10 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+@@ -131,6 +135,10 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
          setUiProvider(transcriptModelConfig.provider);
      }, [transcriptModelConfig.provider]);
  
@@ -2511,7 +3371,7 @@ index 60c48a5..69f1a10 100644
      // Setup downloads can finish while this Settings page remains mounted.
      // Refresh installed choices as well as the preference-change subscription.
      useEffect(() => {
-@@ -173,7 +180,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+@@ -173,7 +181,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
              });
      }, []);
  
@@ -2520,27 +3380,45 @@ index 60c48a5..69f1a10 100644
          if (liveSaveInFlightRef.current) return false;
          liveSaveInFlightRef.current = true;
          setIsSavingLive(true);
-@@ -258,6 +265,19 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+@@ -258,6 +266,17 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
          return true;
      };
  
 +    const selectTranscriptionServer = () => {
 +        if (isSavingLive) return;
-+        const url = parseTranscriptionServerUrl(serverUrl);
-+        if (!url) {
-+            toast.error('Enter the transcription server URL', {
-+                description: `An http or https URL, for example ${DEFAULT_TRANSCRIPTION_SERVER_URL}`,
-+            });
++        const parsed = parseTranscriptionServerUrl(serverUrl);
++        if (!parsed.ok) {
++            toast.error('Transcription server URL not usable', { description: parsed.error });
 +            return;
 +        }
-+        void saveLiveConfig('openaiCompatible', url);
++        void saveLiveConfig('openaiCompatible', parsed.url);
 +    };
 +    const serverUrlSaved = uiProvider === 'openaiCompatible' && serverUrl.trim() === transcriptModelConfig.model;
 +
      const handleParakeetModelSelect = async (modelName: string) => {
          if (!modelName) return;
          const saved = await saveLiveConfig('parakeet', modelName);
-@@ -440,6 +460,58 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+@@ -291,9 +310,16 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+             ? installedWhisperModels.find((model) => model.name === postCallConfig.model)
+             : undefined)
+         || installedWhisperModels[0];
+-    const effectivePostCallProvider = postCallConfig.provider === 'live'
+-        ? (uiProvider === 'localWhisper' ? 'whisper' : 'parakeet')
+-        : postCallConfig.provider;
++    // The card shown as selected: "Same as live" is its own card, never the
++    // engine live happens to use.
++    const effectivePostCallProvider = selectedPostCallCard(postCallConfig.provider);
++    // Whether post-call runs Whisper, chosen directly or through live.
++    const postCallUsesWhisper = postCallConfig.provider === 'whisper'
++        || (postCallConfig.provider === 'live' && uiProvider === 'localWhisper');
++    const canSavePostCall = !isLoadingPostCall && !isSavingPostCall;
++    const selectLivePostCall = () => {
++        if (canSavePostCall) void savePostCallConfig(DEFAULT_POST_CALL_CONFIG);
++    };
+     const effectivePostCallModel = postCallConfig.provider === 'live'
+         ? transcriptModelConfig.model
+         : postCallConfig.model;
+@@ -440,6 +466,58 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
                      )}
                  </div>
  
@@ -2599,6 +3477,68 @@ index 60c48a5..69f1a10 100644
                  {/* Faster Transcription Toggle */}
                  <div className="flex items-center justify-between gap-3 rounded-xl border border-[var(--af-border-strong)] bg-[var(--af-panel)] p-4">
                      <div className="min-w-0 flex-1">
+@@ -473,6 +551,43 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+                     </div>
+                 </div>
+ 
++                <div
++                    className={`space-y-3 rounded-xl border p-4 transition-colors ${canSavePostCall ? 'cursor-pointer hover:border-[var(--af-accent)]' : ''} ${effectivePostCallProvider === 'live'
++                    ? 'border-[var(--af-accent)] bg-[var(--af-accent-soft)] ring-1 ring-af-accent/50'
++                    : 'border-[var(--af-border-strong)] bg-[var(--af-panel-2)]'}`}
++                    role="button"
++                    tabIndex={0}
++                    aria-pressed={effectivePostCallProvider === 'live'}
++                    onClick={selectLivePostCall}
++                    onKeyDown={(event) => {
++                        if (event.key === 'Enter' || event.key === ' ') {
++                            event.preventDefault();
++                            selectLivePostCall();
++                        }
++                    }}
++                >
++                    <div className="flex flex-wrap items-start justify-between gap-3">
++                        <div className="flex min-w-0 items-start gap-3">
++                            <Radio className="mt-0.5 h-5 w-5 shrink-0 text-af-accent" />
++                            <div>
++                                <h4 className="font-semibold">Same as live transcription</h4>
++                                <p className="mt-1 text-sm text-[var(--af-text-2)]">
++                                    {liveRetranscriptionDetail(transcriptModelConfig.provider)}
++                                </p>
++                            </div>
++                        </div>
++                        {effectivePostCallProvider === 'live' ? (
++                            <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-af-accent/40 bg-af-accent/10 px-2.5 py-1 text-xs font-medium text-af-accent">
++                                <CheckCircle2 className="h-3.5 w-3.5" /> Selected for post-call
++                            </span>
++                        ) : (
++                            <span className="rounded-full border border-[var(--af-border-strong)] px-2.5 py-1 text-xs font-medium text-[var(--af-text-2)]">
++                                Click to select
++                            </span>
++                        )}
++                    </div>
++                </div>
++
+                 <div
+                     className={`space-y-3 rounded-xl border p-4 transition-colors ${postCallWhisperModel && !isLoadingPostCall && !isSavingPostCall ? 'cursor-pointer hover:border-[var(--af-accent)]' : ''} ${effectivePostCallProvider === 'whisper'
+                     ? 'border-[var(--af-accent)] bg-[var(--af-accent-soft)] ring-1 ring-af-accent/50'
+@@ -608,7 +723,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+                     ) : postCallSaved ? (
+                         <span className="inline-flex items-center gap-1 text-af-success"><Check className="h-3.5 w-3.5" /> Post-call default saved</span>
+                     ) : postCallConfig.provider === 'live' ? (
+-                        <span className="text-[var(--af-text-3)]">This currently follows your live model. Choosing either card makes post-call selection independent.</span>
++                        <span className="text-[var(--af-text-3)]">This currently follows your live model. Choosing Whisper or Parakeet makes post-call selection independent.</span>
+                     ) : null}
+                 </div>
+ 
+@@ -623,7 +738,7 @@ export function TranscriptSettings({ transcriptModelConfig, setTranscriptModelCo
+                     </summary>
+                     <div className={`border-t border-[var(--af-border)] bg-[var(--af-panel-2)] px-4 py-4 ${isSavingPostCall ? 'pointer-events-none opacity-70' : ''}`}>
+                         <ModelManager
+-                            selectedModel={effectivePostCallProvider === 'whisper' ? effectivePostCallModel : undefined}
++                            selectedModel={postCallUsesWhisper ? effectivePostCallModel : undefined}
+                             onModelSelect={handlePostCallWhisperSelect}
+                             autoSave={false}
+                         />
 diff --git a/frontend/src/hooks/useRecordingStart.ts b/frontend/src/hooks/useRecordingStart.ts
 index 2cb9c22..07d9504 100644
 --- a/frontend/src/hooks/useRecordingStart.ts
@@ -2714,12 +3654,105 @@ index 738b3cb..249d29f 100644
   *
   * The recorder owns the start and stop sequences, so the hand-off between the
   * detection events (in the root layout) and the recorder goes through
+diff --git a/frontend/src/lib/meeting-prompts.ts b/frontend/src/lib/meeting-prompts.ts
+new file mode 100644
+index 0000000..0dd49ed
+--- /dev/null
++++ b/frontend/src/lib/meeting-prompts.ts
+@@ -0,0 +1,60 @@
++import type { AutomatedCall } from './meeting-automation';
++
++/**
++ * Meeting Detection prompts and their native notifications.
++ *
++ * Each prompt gets an id that travels with its OS notification; the
++ * notification's Start recording action sends it back as the payload of
++ * `start-recording-from-notification` (Rust `StartRecordingFromNotification`).
++ * Resolving that id ties the recording to the call the notification was shown
++ * for, not to whichever call was detected last.
++ */
++
++/** How the root layout acts on a native Start recording action. */
++export type NotificationStart =
++  /** A prompt still open: start the recording for its call. */
++  | { kind: 'call'; call: AutomatedCall }
++  /** Not a meeting prompt (Windows puts the button on every toast): start a recording tied to no call. */
++  | { kind: 'untagged' }
++  /** A prompt that is gone (its call ended, too old, or from an earlier run): ignore it. */
++  | { kind: 'expired' };
++
++/** Ids unique across app runs, so a notification left over from an earlier run never matches. */
++const RUN = Date.now().toString(36);
++
++export class MeetingPrompts {
++  private readonly prompts = new Map<string, AutomatedCall>();
++  private counter = 0;
++
++  /** At most `limit` prompts stay open; older ones expire. */
++  constructor(private readonly limit = 20) {}
++
++  /** A prompt was shown for `call`; returns the id to give its notification. */
++  open(call: AutomatedCall): string {
++    const id = `${RUN}-${++this.counter}`;
++    this.prompts.set(id, { app: call.app, process: call.process });
++    while (this.prompts.size > this.limit) {
++      const oldest = this.prompts.keys().next().value;
++      if (oldest === undefined) break;
++      this.prompts.delete(oldest);
++    }
++    return id;
++  }
++
++  /** The call `process` ended: Start on its prompts no longer starts anything. */
++  callEnded(process: string): void {
++    for (const [id, call] of this.prompts) {
++      if (call.process === process) this.prompts.delete(id);
++    }
++  }
++
++  /** What a native Start recording action with `payload` should do. */
++  resolveStart(payload: unknown): NotificationStart {
++    const promptId = payload && typeof payload === 'object'
++      ? (payload as { prompt_id?: unknown }).prompt_id
++      : undefined;
++    if (typeof promptId !== 'string') return { kind: 'untagged' };
++    const call = this.prompts.get(promptId);
++    return call ? { kind: 'call', call: { ...call } } : { kind: 'expired' };
++  }
++}
+diff --git a/frontend/src/lib/post-call-choice.ts b/frontend/src/lib/post-call-choice.ts
+new file mode 100644
+index 0000000..d915f5d
+--- /dev/null
++++ b/frontend/src/lib/post-call-choice.ts
+@@ -0,0 +1,21 @@
++import { OPENAI_COMPATIBLE_PROVIDER } from './transcription-provider';
++
++/** The cards of Settings → Post-call retranscription. */
++export type PostCallCard = 'live' | 'whisper' | 'parakeet';
++
++/**
++ * The card shown as selected for the saved post-call provider. 'live' ("Same
++ * as live transcription") selects its own card only, never the engine live
++ * currently uses: otherwise there is no way back to it once an engine card is
++ * clicked. A missing value is the 'live' default.
++ */
++export function selectedPostCallCard(provider: string | undefined): PostCallCard {
++  return provider === 'whisper' || provider === 'parakeet' ? provider : 'live';
++}
++
++/** Detail line of the "Same as live transcription" card. */
++export function liveRetranscriptionDetail(liveProvider: string | undefined): string {
++  return liveProvider === OPENAI_COMPATIBLE_PROVIDER
++    ? 'Uses your local transcription server (Swedish/English routing)'
++    : 'Uses the live transcription model';
++}
 diff --git a/frontend/src/lib/transcription-provider.ts b/frontend/src/lib/transcription-provider.ts
 new file mode 100644
-index 0000000..54f2dbb
+index 0000000..098a200
 --- /dev/null
 +++ b/frontend/src/lib/transcription-provider.ts
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,43 @@
 +/** Live transcription through an OpenAI-compatible server (the saved model is its URL). */
 +export const OPENAI_COMPATIBLE_PROVIDER = 'openaiCompatible';
 +
@@ -2730,15 +3763,38 @@ index 0000000..54f2dbb
 +  return (provider || '').toLowerCase() !== OPENAI_COMPATIBLE_PROVIDER.toLowerCase();
 +}
 +
-+/** The URL to save for a transcription server, or null when it is not an http(s) URL. */
-+export function parseTranscriptionServerUrl(input: string): string | null {
++export type TranscriptionServerUrl = { ok: true; url: string } | { ok: false; error: string };
++
++/** Whether `url` names this computer: 127.0.0.0/8, ::1 or localhost. */
++function isLoopback(url: URL): boolean {
++  // URL lower-cases host names, writes IPv4 as a dotted quad and IPv6 in brackets.
++  return url.hostname === 'localhost' || url.hostname === '[::1]' || /^127\.\d+\.\d+\.\d+$/.test(url.hostname);
++}
++
++/**
++ * The URL to save for a transcription server, or why it cannot be used.
++ * Same rule as the backend's `parse_endpoint`: https, or plain http to this
++ * computer only, since each request carries meeting audio and the vocabulary.
++ */
++export function parseTranscriptionServerUrl(input: string): TranscriptionServerUrl {
 +  const trimmed = input.trim();
++  let url: URL;
 +  try {
-+    const url = new URL(trimmed);
-+    return url.protocol === 'http:' || url.protocol === 'https:' ? trimmed : null;
++    url = new URL(trimmed);
 +  } catch {
-+    return null;
++    return { ok: false, error: `Enter an http or https URL, for example ${DEFAULT_TRANSCRIPTION_SERVER_URL}` };
 +  }
++  if (url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback(url))) {
++    return { ok: true, url: trimmed };
++  }
++  if (url.protocol === 'http:') {
++    return {
++      ok: false,
++      error: 'Use https for a server on another computer: plain http is only allowed for this computer '
++        + '(localhost, 127.0.0.1 or ::1), because meeting audio would otherwise cross the network unencrypted.',
++    };
++  }
++  return { ok: false, error: `Enter an http or https URL, for example ${DEFAULT_TRANSCRIPTION_SERVER_URL}` };
 +}
 diff --git a/frontend/tests/lib/labs-preferences.test.ts b/frontend/tests/lib/labs-preferences.test.ts
 new file mode 100644
@@ -2803,12 +3859,112 @@ index 0000000..0e29e02
 +    expect('meetingAutomation' in loadLabsPreferences()).toBe(false);
 +  });
 +});
+diff --git a/frontend/tests/lib/meeting-prompts.test.ts b/frontend/tests/lib/meeting-prompts.test.ts
+new file mode 100644
+index 0000000..6af214f
+--- /dev/null
++++ b/frontend/tests/lib/meeting-prompts.test.ts
+@@ -0,0 +1,55 @@
++import { describe, expect, test } from 'bun:test';
++import { MeetingPrompts } from '../../src/lib/meeting-prompts';
++
++const zoom = { app: 'Zoom', process: 'zoom' };
++const teams = { app: 'Microsoft Teams', process: 'teams-for-linux' };
++
++describe('MeetingPrompts.resolveStart', () => {
++  test('a native Start starts the call its own prompt was shown for', () => {
++    const prompts = new MeetingPrompts();
++    const zoomPrompt = prompts.open(zoom);
++    // Teams is detected while the Zoom notification is still on screen.
++    const teamsPrompt = prompts.open(teams);
++    expect(prompts.resolveStart({ prompt_id: zoomPrompt })).toEqual({ kind: 'call', call: zoom });
++    expect(prompts.resolveStart({ prompt_id: teamsPrompt })).toEqual({ kind: 'call', call: teams });
++  });
++
++  test('the prompt of a call that has ended is expired', () => {
++    const prompts = new MeetingPrompts();
++    const zoomPrompt = prompts.open(zoom);
++    const teamsPrompt = prompts.open(teams);
++    prompts.callEnded(zoom.process);
++    expect(prompts.resolveStart({ prompt_id: zoomPrompt })).toEqual({ kind: 'expired' });
++    expect(prompts.resolveStart({ prompt_id: teamsPrompt })).toEqual({ kind: 'call', call: teams });
++  });
++
++  test('a prompt this session never opened is expired', () => {
++    const prompts = new MeetingPrompts();
++    prompts.open(zoom);
++    expect(prompts.resolveStart({ prompt_id: 'from-an-earlier-run' })).toEqual({ kind: 'expired' });
++  });
++
++  test('a notification that is no meeting prompt starts a recording tied to no call', () => {
++    const prompts = new MeetingPrompts();
++    prompts.open(zoom);
++    for (const payload of [{ prompt_id: null }, {}, null, undefined]) {
++      expect(prompts.resolveStart(payload)).toEqual({ kind: 'untagged' });
++    }
++  });
++
++  test('only the most recent prompts stay open', () => {
++    const prompts = new MeetingPrompts(2);
++    const first = prompts.open(zoom);
++    const second = prompts.open(teams);
++    const third = prompts.open(zoom);
++    expect(prompts.resolveStart({ prompt_id: first })).toEqual({ kind: 'expired' });
++    expect(prompts.resolveStart({ prompt_id: second })).toEqual({ kind: 'call', call: teams });
++    expect(prompts.resolveStart({ prompt_id: third })).toEqual({ kind: 'call', call: zoom });
++  });
++
++  test('every prompt gets its own id', () => {
++    const prompts = new MeetingPrompts();
++    const ids = new Set([prompts.open(zoom), prompts.open(zoom), prompts.open(teams)]);
++    expect(ids.size).toBe(3);
++  });
++});
+diff --git a/frontend/tests/lib/post-call-choice.test.ts b/frontend/tests/lib/post-call-choice.test.ts
+new file mode 100644
+index 0000000..fb1d197
+--- /dev/null
++++ b/frontend/tests/lib/post-call-choice.test.ts
+@@ -0,0 +1,33 @@
++import { describe, expect, test } from 'bun:test';
++import { liveRetranscriptionDetail, selectedPostCallCard } from '../../src/lib/post-call-choice';
++
++describe('selectedPostCallCard', () => {
++  test('"same as live" highlights only its own card, whatever live uses', () => {
++    // Before this card existed, 'live' highlighted the Parakeet or Whisper
++    // card, so a click there silently replaced the live choice.
++    expect(selectedPostCallCard('live')).toBe('live');
++  });
++
++  test('an engine choice highlights that engine', () => {
++    expect(selectedPostCallCard('whisper')).toBe('whisper');
++    expect(selectedPostCallCard('parakeet')).toBe('parakeet');
++  });
++
++  test('a missing or unknown value is the live default', () => {
++    expect(selectedPostCallCard(undefined)).toBe('live');
++    expect(selectedPostCallCard('')).toBe('live');
++  });
++});
++
++describe('liveRetranscriptionDetail', () => {
++  test('names the local transcription server when live uses it', () => {
++    expect(liveRetranscriptionDetail('openaiCompatible'))
++      .toBe('Uses your local transcription server (Swedish/English routing)');
++  });
++
++  test('otherwise names the live model', () => {
++    for (const provider of ['parakeet', 'localWhisper', undefined]) {
++      expect(liveRetranscriptionDetail(provider)).toBe('Uses the live transcription model');
++    }
++  });
++});
 diff --git a/frontend/tests/lib/transcription-provider.test.ts b/frontend/tests/lib/transcription-provider.test.ts
 new file mode 100644
-index 0000000..cb1a6b0
+index 0000000..3b2decc
 --- /dev/null
 +++ b/frontend/tests/lib/transcription-provider.test.ts
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,58 @@
 +import { describe, expect, test } from 'bun:test';
 +import {
 +  DEFAULT_TRANSCRIPTION_SERVER_URL,
@@ -2831,16 +3987,39 @@ index 0000000..cb1a6b0
 +});
 +
 +describe('parseTranscriptionServerUrl', () => {
-+  test('accepts http and https URLs, trimmed', () => {
++  test('accepts https URLs and plain http to this computer, trimmed', () => {
 +    expect(parseTranscriptionServerUrl(` ${DEFAULT_TRANSCRIPTION_SERVER_URL} `))
-+      .toBe(DEFAULT_TRANSCRIPTION_SERVER_URL);
-+    expect(parseTranscriptionServerUrl('https://stt.example/v1/audio/transcriptions'))
-+      .toBe('https://stt.example/v1/audio/transcriptions');
++      .toEqual({ ok: true, url: DEFAULT_TRANSCRIPTION_SERVER_URL });
++    for (const url of [
++      'https://stt.example/v1/audio/transcriptions',
++      'https://192.168.1.10:8766/v1/audio/transcriptions',
++      'http://127.1.2.3/v1/audio/transcriptions',
++      'http://[::1]:9000/v1/audio/transcriptions',
++      'http://localhost:9000/v1/audio/transcriptions',
++      'http://LocalHost/v1/audio/transcriptions',
++    ]) {
++      expect(parseTranscriptionServerUrl(url)).toEqual({ ok: true, url });
++    }
++  });
++
++  test('plain http to another host is refused with the reason', () => {
++    for (const url of [
++      'http://192.168.1.10:8766/v1/audio/transcriptions',
++      'http://stt.example/v1/audio/transcriptions',
++      'http://localhost.stt.example/v1/audio/transcriptions',
++      'http://[2001:db8::1]/v1/audio/transcriptions',
++    ]) {
++      const result = parseTranscriptionServerUrl(url);
++      expect(result.ok).toBe(false);
++      if (result.ok) continue;
++      expect(result.error).toContain('https');
++      expect(result.error).toContain('unencrypted');
++    }
 +  });
 +
 +  test('rejects anything the backend could not POST to', () => {
-+    expect(parseTranscriptionServerUrl('')).toBeNull();
-+    expect(parseTranscriptionServerUrl('127.0.0.1:8766')).toBeNull();
-+    expect(parseTranscriptionServerUrl('ftp://127.0.0.1/x')).toBeNull();
++    for (const input of ['', '127.0.0.1:8766', 'ftp://127.0.0.1/x']) {
++      expect(parseTranscriptionServerUrl(input).ok).toBe(false);
++    }
 +  });
 +});

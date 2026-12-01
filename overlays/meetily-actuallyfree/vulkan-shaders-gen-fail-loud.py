@@ -75,13 +75,38 @@ def use_vfork(path: pathlib.Path, text: str) -> str:
     return text
 
 
+# Upstream throws without closing its pipes, so each failed launch the retry
+# loop absorbs would leak up to four descriptors until the table is full.
+CLOSE_ALL = "close(stdout_pipe[0]); close(stdout_pipe[1]); close(stderr_pipe[0]); close(stderr_pipe[1]);"
+PIPE_EDITS = [
+    ("close the first pipe when the second fails",
+     re.compile(r"([ \t]*)if \(pipe\(stdout_pipe\) != 0 \|\| pipe\(stderr_pipe\) != 0\) \{\n"
+                r"[ \t]*throw std::runtime_error\(\"Failed to create pipes\"\);\n[ \t]*\}"),
+     lambda m: (f'{m[1]}if (pipe(stdout_pipe) != 0) {{\n'
+                f'{m[1]}    throw std::runtime_error("Failed to create pipes");\n'
+                f'{m[1]}}}\n'
+                f'{m[1]}if (pipe(stderr_pipe) != 0) {{\n'
+                f'{m[1]}    close(stdout_pipe[0]); close(stdout_pipe[1]);\n'
+                f'{m[1]}    throw std::runtime_error("Failed to create pipes");\n'
+                f'{m[1]}}}')),
+    ("close the pipes when vfork fails",
+     re.compile(r"(pid_t pid = vfork\(\);\n[ \t]*if \(pid < 0\) \{\n(?:[ \t]*std::cerr[^\n]*\n)?)([ \t]*)throw"),
+     lambda m: f"{m[1]}{m[2]}{CLOSE_ALL}\n{m[2]}throw"),
+]
+
+
 def patch(path: pathlib.Path) -> str:
     text = path.read_text()
     for what, pattern, repl in EDITS:
         text, n = pattern.subn(repl, text)
         if n != 1:
             sys.exit(f"{path}: '{what}' matched {n} times, expected 1; upstream changed")
-    return HEADERS + use_vfork(path, text)
+    text = use_vfork(path, text)
+    for what, pattern, repl in PIPE_EDITS:
+        text, n = pattern.subn(repl, text)
+        if n != 1:
+            sys.exit(f"{path}: '{what}' matched {n} times, expected 1; upstream changed")
+    return HEADERS + text
 
 
 def main() -> None:

@@ -140,8 +140,9 @@ signalled=""
 trap 'signalled=1; kill -TERM "$app_pid" 2>/dev/null || true' TERM INT HUP
 status=0
 wait "$app_pid" || status=$?
-# A trapped signal interrupts the first wait; wait again for the real exit.
-if kill -0 "$app_pid" 2>/dev/null; then wait "$app_pid" || status=$?; fi
+# A trapped signal interrupts a wait; keep waiting while the app lives, so a
+# second TERM cannot run the cleanup (and stop the canceller) mid-shutdown.
+while kill -0 "$app_pid" 2>/dev/null; do wait "$app_pid" || status=$?; done
 # Asked to stop (systemd at logout, a stop): an app ended by the TERM passed
 # on to it stopped as asked, not failed.
 if [[ -n "$signalled" && "$status" == 143 ]]; then status=0; fi
