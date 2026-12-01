@@ -7,11 +7,19 @@
 #
 # The installed .desktop (Exec=meetily) puts Meetily in the menu; Meetily is
 # single-instance, so launching it from there focuses the running copy.
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
 {
-  home.packages = [ pkgs.meetily-actuallyfree ];
+  # VM test guests swap in a stub (tests/lib/workstation-vm.nix): the real
+  # package is a ~40 min source build that PR CI cannot fetch from the cache.
+  options.meetily.package = lib.mkOption {
+    type = lib.types.package;
+    default = pkgs.meetily-actuallyfree;
+    description = "The Meetily package to install and start at login.";
+  };
 
-  systemd.user.services.meetily = {
+  config.home.packages = [ config.meetily.package ];
+
+  config.systemd.user.services.meetily = {
     Unit = {
       Description = "Meetily meeting transcription";
       After = [ "graphical-session.target" "pipewire.service" "wireplumber.service" ];
@@ -22,7 +30,7 @@
     };
     Service = {
       Type = "simple";
-      ExecStart = "${pkgs.meetily-actuallyfree}/bin/meetily";
+      ExecStart = "${config.meetily.package}/bin/meetily";
       Restart = "on-failure";
       RestartSec = 5;
     };
