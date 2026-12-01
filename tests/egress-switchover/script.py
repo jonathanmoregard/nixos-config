@@ -62,14 +62,12 @@ def xfail(r):
     return (r.get("req") or "").startswith("xfail-")
 
 
-def serveout_gap(r):
-    """A dial refused while code^-1's terminal stop serves registered runs
-    out (T6b): the broker still listens, so a new-code MCP commits to it and
-    gets `503 stopping` at registration, or `io` as the broker exits.
-    Counted apart so T6b names the gap; still a failed call (downtime), so
-    the lane fails on it."""
-    return (r["step"] == "T6b-serveout" and r.get("error") == "research-broker unavailable"
-            and r.get("reason") in ("status-503", "io"))
+# The only calls that may fail closed, and why (each a driven xfail- request).
+EXPECTED_UNAVAILABLE = {
+    "xfail-t5b": "broker-absent",          # broker-only, units stopped by hand
+    "xfail-wrong-order": "broker-absent",  # broker-only, code^-1 before B^-1
+    "xfail-g2inv-t6b": "legacy-no-keys",   # legacy-ok, keyless MCP after code^-1
+}
 
 
 def failed(r):
@@ -434,10 +432,13 @@ with subtest("T2d: the scraper rolls first; an old-guest run opens a session on 
     check_no_failures("T2d")
 
 with subtest("T2r: the research VM's roll; new-mcp broker, legacy-mcp legacy guest-side"):
-    set_step("T2r")
+    # Calls that start before the roll takes its slots still run on the old
+    # guest: they are `T2roll`; `T2r` starts once the roll has released.
+    set_step("T2roll")
     host.succeed("systemctl start research-vm-roll@research-agent.service")
     wait_released("research-agent", n_agent)
     agent_phase("expand-new")
+    set_step("T2r")
     # server.log's G3 window (T3) starts here: every new-mcp dial before the
     # research roll was a designed legacy skew dial.
     MARK["log"] = now()
@@ -637,10 +638,27 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     host.wait_until_succeeds(
         f"journalctl -u research-broker.service -o cat | grep -q 'run={lrid} POST /v1/scraper/session/open 200'",
         timeout=300)
-    # The switch returns once the broker has served its runs out; dials in
-    # that window are `T6b-serveout` (see serveout_gap).
+    # The switch blocks until the broker has served its runs out, so it runs
+    # in a transient unit here: a call is driven INTO the serve-out window
+    # (registration refused `503 stopping` while the old broker still
+    # listens), and must take legacy for that attempt, not fail.
     set_step("T6b-serveout")
-    out = switch("expand-old")
+    host.succeed("systemd-run --unit=lane-switch-t6b -p RemainAfterExit=yes "
+                 "--setenv=PATH=/run/current-system/sw/bin "
+                 "/run/booted-system/specialisation/expand-old/bin/switch-to-configuration test")
+    host.wait_until_succeeds(
+        f"test $(journalctl -u research-broker.service -o cat | grep -c 'terminal stop: serving') -gt {serving0}",
+        timeout=300)
+    req("new-mcp", "t6b-stopping", {"v": "exa", "canary": False, "envcheck": False, "nonce": "t6bs"})
+    r = wait_req("t6b-stopping")
+    line = dial_line(r["id"])
+    say(f"T6b dial driven into the serve-out: {line!r}")
+    assert r["ok"] and r["mode"] == "legacy", f"T6b: a dial during the serve-out must take legacy: {r}"
+    assert "mode=legacy reason=broker-stopping era=legacy-ok" in line, f"T6b serve-out dial: {line!r}"
+    host.wait_until_succeeds("systemctl show -P SubState lane-switch-t6b.service | grep -qx exited", timeout=600)
+    out = host.succeed("journalctl -u lane-switch-t6b.service -o cat")
+    say(f"switch into expand-old:\n{out}")
+    assert host.succeed("systemctl show -P Result lane-switch-t6b.service").strip() == "success", out
     set_step("T6b")
     for u in BROKER_UNITS:
         assert u in units_in(out, STOPPING), f"T6b: the switch must stop {u}: {units_in(out, STOPPING)}"
@@ -654,10 +672,15 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     assert journal_count("research-broker.service", "DROPPING") == 0, blog
     r = wait_req("t6b-long")
     assert r["ok"] and r["mode"] == "broker", f"T6b: the broker run in flight across code^-1 failed: {r}"
-    gap = [r for r in records() if serveout_gap(r)]
-    say(f"T6b serve-out window: {len(gap)} new dial(s) refused while the broker served its runs out")
-    assert not gap, (f"T6b: zero downtime broken at code^-1: {len(gap)} dial(s) failed during the "
-                     f"broker's serve-out: {json.dumps(gap[:3])}")
+    window = [r for r in records() if r["step"] == "T6b-serveout"]
+    bad = [r for r in window if failed(r)]
+    stopping = int(host.succeed(
+        f"grep -c 'mode=legacy reason=broker-stopping era=legacy-ok' {LOG} || true").strip() or 0)
+    say(f"T6b serve-out window: {len(window)} call(s), {len(bad)} failed; "
+        f"{stopping} dial(s) took legacy reason=broker-stopping")
+    assert not bad, (f"T6b: zero downtime broken at code^-1: {len(bad)} call(s) failed during the "
+                     f"broker's serve-out: {json.dumps(bad[:3])}")
+    assert stopping >= 1, "T6b: no dial took legacy reason=broker-stopping during the serve-out"
     # T2c's stale-socket assertion, moved here (§12.5): the removed socket
     # unit leaves its file, and a surviving new-code MCP must read that as
     # no broker.
@@ -799,10 +822,22 @@ with subtest("End: aggregate"):
         lat = sorted(r["t1"] - r["t0"] for r in mine)
         waits = [r["t_lock"] - r["t0"] for r in mine if "t_lock" in r]
         say(f"{s:12} calls={len(mine):3} failed={sum(1 for r in mine if failed(r))}"
-            f" xfail={sum(1 for r in mine if xfail(r))} serveout-gap={sum(1 for r in mine if serveout_gap(r))}"
+            f" xfail={sum(1 for r in mine if xfail(r))}"
             f" latency p50={lat[len(lat) // 2]:.1f}s max={lat[-1]:.1f}s"
             f" lock-wait max={max(waits, default=0):.1f}s")
         assert max(waits, default=0) < 1800, f"{s}: a call waited past the 1800 s lock bound"
     bad = [r for r in rs if failed(r)]
-    say(f"total calls={len(rs)} failed={len(bad)} serveout-gap={sum(1 for r in rs if serveout_gap(r))}")
+    say(f"total calls={len(rs)} failed={len(bad)}")
     assert not bad, json.dumps(bad[:5])
+    # Fail-closed only where designed: every `research-broker unavailable` is
+    # one of the driven xfail- requests, for its expected reason.
+    unavailable = {r.get("req"): r.get("reason") for r in rs if r.get("error") == "research-broker unavailable"}
+    say(f"research-broker unavailable, by request: {unavailable}")
+    assert unavailable == EXPECTED_UNAVAILABLE, unavailable
+    # research() logs `research broker-unavailable`; loadgen drives _run_agent
+    # below it, so the records above are this lane's account of it.
+    n_log = host.succeed(f"grep -c 'research broker-unavailable' {LOG} || true").strip()
+    n_stop = host.succeed(f"grep -c 'reason=broker-stopping' {LOG} || true").strip()
+    n_warn = host.succeed(f"grep -c 'broker not serving id=' {LOG} || true").strip()
+    say(f"server.log: 'research broker-unavailable' {n_log}; 'reason=broker-stopping' dials {n_stop}; "
+        f"'broker not serving' warnings {n_warn}")
