@@ -86,6 +86,11 @@ let
     expand-new = { era = "expand"; code = "new"; };
     expand-new2 = { era = "expand"; code = "new2"; };
     contract-new = { era = "contract"; code = "new"; };
+    # contract-new after a key rotation: one broker credential's encrypted
+    # store file moves (agenix-rekey renames it on every rekey), its value
+    # and everything else stay. T4k switches in and back out: the broker
+    # reloads with its code unchanged.
+    contract-new-rot = { era = "contract"; code = "new"; rotated = true; };
     contract-old = { era = "contract"; code = "old"; };
   };
   # The agent node's specialisation per era, and the host phase whose guest
@@ -252,7 +257,7 @@ let
   # research-agent-mcp is built from the phase's code pin. /etc/lane/mcp
   # names the wrapper a session spawned in this phase runs, as
   # modules/nixos/claude-mcp-servers.nix registers it.
-  hostSpec = name: { era, code }: {
+  hostSpec = name: { era, code, rotated ? false }: {
     imports = [
       ../modules/nixos/research-agent-microvm.nix
       ../modules/nixos/scraper-microvm.nix
@@ -263,7 +268,8 @@ let
       rollTimings
     ]);
     nixpkgs.pkgs = lib.mkForce pkgsFor.${code};
-    environment.etc."lane/phase".text = name;
+    # The rotation phase is contract-new to the nodes (vmctl.py/nodectl.py).
+    environment.etc."lane/phase".text = if rotated then "contract-new" else name;
     environment.etc."lane/mcp".text = "${pkgsFor.${code}.research-agent-mcp}/bin/research-agent-mcp";
     environment.etc."lane/src".text = "${srcOf code}";
   } // lib.optionalAttrs (era == "base") {
@@ -273,6 +279,9 @@ let
     };
   } // lib.optionalAttrs (era != "base") {
     researchAgent.legacyPaths = era == "expand";
+  } // lib.optionalAttrs rotated {
+    age.secrets.tradera-app-key.file = lib.mkForce
+      (builtins.toFile "lane-tradera-app-key-rotated.age" "tradera-app-key rotated");
   };
 
   # The lane's half of an MCP process (sitecustomize.py + loadgen.py), on

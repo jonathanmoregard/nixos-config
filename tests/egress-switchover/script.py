@@ -211,6 +211,49 @@ def restarted_by_switch(out, unit):
     return any(unit in units_in(out, p) for p in (STOPPING, RESTARTING))
 
 
+def broker_pid():
+    return int(host.succeed("systemctl show -P MainPID research-broker.service").strip() or 0)
+
+
+HANDOVER = "signal 1: reload, handing over ({})"
+
+
+def handovers():
+    """Per reason, how many store-pinned SIGHUP handovers the broker logged."""
+    return {why: journal_count("research-broker.service", HANDOVER.format(why))
+            for why in ("code changed", "code same")}
+
+
+def assert_handover(step, out, why, pid0, before, saved0):
+    """The switch reloaded (never restarted) the broker, the broker logged a
+    `reload, handing over (<why>)` and nothing else, and a new process
+    serves: socket activation on the next connection, here an admin probe."""
+    assert "research-broker.service" in units_in(out, RELOADING), \
+        f"{step}: the switch must RELOAD research-broker.service: {units_in(out, RELOADING)}"
+    for u in BROKER_UNITS:
+        assert not restarted_by_switch(out, u), f"{step}: the switch stopped or restarted {u}"
+    other = "code same" if why == "code changed" else "code changed"
+    host.wait_until_succeeds(
+        f"test $(journalctl -u research-broker.service -o cat | grep -cF {json.dumps(HANDOVER.format(why))})"
+        f" -gt {before[why]}", timeout=300)
+    after = handovers()
+    assert after == {why: before[why] + 1, other: before[other]}, \
+        f"{step}: expected one `{HANDOVER.format(why)}`: before {before}, after {after}"
+    host.wait_until_succeeds(
+        f"test $(journalctl -u research-broker.service -o cat | grep -c 'state loaded') -gt {saved0}", timeout=300)
+    deadline = time.time() + 120
+    while True:
+        broker_health()
+        pid = broker_pid()
+        if pid not in (0, pid0) or time.time() > deadline:
+            break
+        time.sleep(2)
+    assert pid not in (0, pid0), f"{step}: no new broker process after the handover (MainPID {pid0} -> {pid})"
+    assert journal_count("research-broker.service", "DROPPING") == 0, f"{step}: the handover dropped a run"
+    say(f"{step}: `{HANDOVER.format(why)}`; MainPID {pid0} -> {pid}")
+    return pid
+
+
 def link(vm, which):
     return host.succeed(f"readlink /var/lib/microvms/{vm}/{which} || echo none").strip()
 
@@ -472,12 +515,11 @@ with subtest("T2b: code2 bump reloads the broker (never restarts it); a long bro
         f"journalctl -u research-broker.service -o cat | grep -q 'run={rid} POST /v1/scraper/session/open 200'",
         timeout=300)
     time.sleep(10)
+    pid0, ho0 = broker_pid(), handovers()
+    loaded0 = journal_count("research-broker.service", "state loaded")
     out = switch("expand-new2")
     # The §12.2 ordering (contract item 3), until now unverified.
-    assert "research-broker.service" in units_in(out, RELOADING), \
-        f"T2b: the switch must RELOAD research-broker.service: {units_in(out, RELOADING)}"
-    for u in BROKER_UNITS:
-        assert not restarted_by_switch(out, u), f"T2b: the switch stopped or restarted {u}"
+    assert_handover("T2b", out, "code changed", pid0, ho0, loaded0)
     host.wait_until_succeeds("journalctl -u research-broker.service -o cat | grep -q 'state saved'", timeout=300)
     host.wait_until_succeeds("journalctl -u research-broker.service -o cat | grep -q 'state loaded'", timeout=300)
     say(host.succeed("journalctl -u research-broker.service -o cat | grep -E 'SIGHUP|signal 1|state (saved|loaded)'"
@@ -525,15 +567,41 @@ with subtest("T4: switch into contract-new; drained roll; zero failed calls"):
     set_step("T4")
     n_agent = released("research-agent")
     n_scraper = released("scraper")
+    pid0, ho0 = broker_pid(), handovers()
+    loaded0 = journal_count("research-broker.service", "state loaded")
     out = switch("contract-new")
     assert not restarted_by_switch(out, "microvm@research-agent.service"), \
         "T4: switch-to-configuration restarted microvm@research-agent (undrained)"
+    # code2 -> new: the broker's src moves, so this handover is `code changed`;
+    # the first one the lane drives with the era broker-only.
+    assert_handover("T4", out, "code changed", pid0, ho0, loaded0)
     wait_released("research-agent", n_agent)
     agent_phase("contract-new")
     wait_released("scraper", n_scraper)  # code2 -> new: the scraper's src moves too
     wait_ok("T4", 3, mcp="new-mcp", mode="broker")
     check_no_failures("T4")
     MARK["T4done"] = now()
+
+with subtest("T4k: a key rotation alone reloads the broker; it hands over with its code unchanged"):
+    # contract-new-rot differs from contract-new in one credential's
+    # encrypted store file (a restart trigger of research-broker.service)
+    # and nothing else: no guest change, so no roll. Under broker-only every
+    # keyed call depends on the broker, so the handover must cost no call.
+    set_step("T4k")
+    links = {vm: (link(vm, "current"), link(vm, "booted")) for vm in ("research-agent", "scraper")}
+    n_rel = {vm: released(vm) for vm in ("research-agent", "scraper")}
+    for phase in ("contract-new-rot", "contract-new"):
+        pid0, ho0 = broker_pid(), handovers()
+        loaded0 = journal_count("research-broker.service", "state loaded")
+        ok0 = len([r for r in records() if r["step"] == "T4k" and r["ok"] and not r.get("req")])
+        out = switch(phase)
+        assert_handover(f"T4k {phase}", out, "code same", pid0, ho0, loaded0)
+        assert units_in(out, RELOADING) == ["research-broker.service"], \
+            f"T4k {phase}: a rotation must reload the broker and nothing else: {units_in(out, RELOADING)}"
+        wait_ok("T4k", ok0 + 3, mcp="new-mcp", mode="broker")
+        check_no_failures(f"T4k {phase}")
+    assert {vm: (link(vm, "current"), link(vm, "booted")) for vm in links} == links, "T4k: a rotation moved a guest"
+    assert {vm: released(vm) for vm in n_rel} == n_rel, "T4k: a rotation rolled a VM"
 
 # ---------------------------------------------------------------- T5
 with subtest("T5: final state"):
@@ -560,7 +628,15 @@ with subtest("T5: final state"):
                if s.startswith("canary_") and s != "canary_browse_open"), verdicts
     hits = key_hits(agent, "-r /workspace /etc")
     assert not hits, f"T5: a test key value in agent file(s): {hits}"
+    # The new MCP passes the guest its prompt by process substitution: its
+    # calls leave no $HOME/research-prompt.* (legacy-mcp's, from before T3,
+    # may remain; none may be added).
+    agent_home = agent.succeed("getent passwd agent | cut -d: -f6").strip()
+    prompts = f"find {agent_home} -maxdepth 1 -name 'research-prompt.*' | wc -l"
+    n_prompt = int(agent.succeed(prompts).strip())
     wait_ok("T5", 3, mcp="new-mcp", mode="broker")
+    assert int(agent.succeed(prompts).strip()) == n_prompt, \
+        f"T5: a new-mcp call left a research-prompt.* in {agent_home}"
     check_no_failures("T5")
     no_key_in_guest("T5")
     reqs = [json.loads(x) for x in upstream.succeed("cat /var/log/upstream/requests.jsonl").splitlines() if x]
