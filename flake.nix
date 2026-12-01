@@ -470,6 +470,13 @@
           pkgs = pkgsLinux;
           hostConfig = primaryConfig;
         };
+        # Not a VM lane: the egress-broker switchover's host units
+        # (research-broker.nix, research-vm-roll.nix) evaluated with a fake
+        # pin, key-rotation triggers asserted. Seconds.
+        research-egress-units = import ./tests/research-egress-units {
+          inherit nixpkgs;
+          pkgs = pkgsLinux;
+        };
         # Not a VM lane: runtime-invocation harness for the feature-vm
         # launcher (locked-by-default sandbox invariants). Seconds.
         feature-vm-ctl = import ./tests/feature-vm-ctl.nix { pkgs = pkgsLinux; };

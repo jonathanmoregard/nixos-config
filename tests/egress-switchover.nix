@@ -200,6 +200,13 @@ let
           type = lib.types.str;
           default = "/run/lane-secrets/${name}";
         };
+        # The encrypted store file research-broker.nix names in its
+        # restartTriggers. The lane never rotates a key: one fixed file per
+        # name, the same in every specialisation.
+        options.file = lib.mkOption {
+          type = lib.types.str;
+          default = builtins.toFile "lane-${name}.age" name;
+        };
       }));
       default = { };
     };

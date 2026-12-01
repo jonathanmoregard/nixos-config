@@ -1,0 +1,124 @@
+# Not a VM lane: the host units of the egress-broker switchover
+# (modules/nixos/research-broker.nix, research-vm-roll.nix), evaluated with
+# a fake research-agent pin that ships a broker, and checked without
+# booting anything. Seconds.
+#
+#   broker key rotation: every broker credential's encrypted store file is
+#     a restart trigger of research-broker.service, so a rotation changes
+#     the unit; the unit stays reloadIfChanged, so the switch reloads it
+#     and the broker hands over to a successor started with the new keys.
+#
+# vm-egress-switchover replays the switchover end to end; this check holds
+# the parts that lane cannot reach (a key rotation) or reaches only slowly.
+{ nixpkgs, pkgs }:
+let
+  inherit (nixpkgs) lib;
+
+  credentials = [
+    "exa-api-key"
+    "tavily-api-key"
+    "euipo-client-id"
+    "euipo-client-secret"
+    "ebay-client-id"
+    "ebay-client-secret"
+    "tradera-app-id"
+    "tradera-app-key"
+  ];
+
+  # A pin that ships broker/ and scraper/; only its paths are read.
+  fakeSrc = pkgs.runCommand "research-agent-fake-src" { } ''
+    mkdir -p $out/broker $out/scraper
+    touch $out/broker/server.py $out/scraper/server.py
+  '';
+
+  # agenix-rekey, reduced to the two attributes the modules read. `gen`
+  # stands for the rekeyed ciphertext: agenix-rekey names a secret's store
+  # file by a hash of it, so a rotation is a new file name.
+  ageStub = gens: { lib, ... }: {
+    options.age.secrets = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule ({ name, ... }: {
+        options.path = lib.mkOption {
+          type = lib.types.str;
+          default = "/run/agenix/${name}";
+        };
+        options.file = lib.mkOption {
+          type = lib.types.str;
+          default = builtins.toFile "${gens.${name} or "g0"}-${name}.age" "${name} ${gens.${name} or "g0"}";
+        };
+      }));
+      default = { };
+    };
+    config.age.secrets = lib.genAttrs (credentials ++ [ "research-agent-host-key" ]) (_: { });
+  };
+
+  # research-vm-roll.nix sets microvm.vms.<vm>.restartIfChanged.
+  microvmStub = { lib, ... }: {
+    options.microvm.vms = lib.mkOption {
+      type = lib.types.attrsOf (lib.types.submodule {
+        options.restartIfChanged = lib.mkOption { type = lib.types.bool; default = true; };
+      });
+      default = { };
+    };
+  };
+
+  host = gens: (lib.nixosSystem {
+    modules = [
+      ../../modules/nixos/research-broker.nix
+      ../../modules/nixos/research-vm-roll.nix
+      (ageStub gens)
+      microvmStub
+      {
+        nixpkgs.pkgs = pkgs.extend (_: _: {
+          research-agent-mcp = { src = fakeSrc; hasBroker = true; slots = 2; };
+        });
+        system.stateVersion = "25.05";
+        boot.loader.grub.enable = false;
+        fileSystems."/" = { device = "none"; fsType = "tmpfs"; };
+      }
+    ];
+  }).config;
+
+  base = host { };
+  rotated = host { tradera-app-key = "g1"; };
+
+  brokerOf = c: c.systemd.services.research-broker;
+  unitOf = c: c.systemd.units."research-broker.service".unit;
+
+  expectedTriggers = map (n: base.age.secrets.${n}.file) credentials;
+in
+assert lib.assertMsg ((brokerOf base).reloadIfChanged)
+  "research-broker.service must stay reloadIfChanged: a restart is the terminal stop, a reload the handover";
+assert lib.assertMsg ((brokerOf base).restartTriggers == expectedTriggers) ''
+  research-broker.service's restartTriggers must be exactly every broker
+  credential's age.secrets.<name>.file, or a rotated key never reaches the
+  running broker. Got: ${builtins.toJSON (brokerOf base).restartTriggers}'';
+assert lib.assertMsg ("${unitOf base}" != "${unitOf rotated}")
+  "rotating tradera-app-key left research-broker.service unchanged: the switch would never reload the broker";
+assert lib.assertMsg ("${unitOf base}" == "${unitOf (host { })}")
+  "research-broker.service differs between two evaluations of the same keys: restartTriggers is not deterministic";
+pkgs.runCommand "research-egress-units"
+{
+  unit = "${unitOf base}/research-broker.service";
+  rotatedUnit = "${unitOf rotated}/research-broker.service";
+  expected = lib.concatStringsSep "\n" expectedTriggers;
+  rotatedFile = rotated.age.secrets.tradera-app-key.file;
+} ''
+  fail() { echo "FAIL: $*"; exit 1; }
+  # The rendered unit, as the switch reads it.
+  grep -qx 'X-ReloadIfChanged=true' "$unit" || fail "unit lacks X-ReloadIfChanged=true"
+  trig=$(sed -n 's/^X-Restart-Triggers=//p' "$unit")
+  [ -n "$trig" ] && [ -f "$trig" ] || fail "unit has no X-Restart-Triggers file"
+  while IFS= read -r f; do
+    grep -qF "$f" "$trig" || fail "X-Restart-Triggers lacks $f"
+  done <<<"$expected"
+  rtrig=$(sed -n 's/^X-Restart-Triggers=//p' "$rotatedUnit")
+  grep -qF "$rotatedFile" "$rtrig" || fail "rotated unit's X-Restart-Triggers lacks the new file"
+  # Rotation changes only the triggers: same ExecStart, same credentials.
+  diff <(grep -v '^X-Restart-Triggers=' "$unit") <(grep -v '^X-Restart-Triggers=' "$rotatedUnit") \
+    || fail "a rotation changed more of the unit than its triggers"
+  for n in ${lib.concatStringsSep " " credentials}; do
+    grep -q "^LoadCredential=$n:/run/agenix/$n\$" "$unit" || fail "unit does not load credential $n"
+  done
+  echo "broker key-rotation triggers: ok"
+  touch $out
+''

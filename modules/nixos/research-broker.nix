@@ -113,6 +113,22 @@ lib.mkIf pkgs.research-agent-mcp.hasBroker {
     # A bump changes ROOT below, so the switch reloads (SIGHUP, handover)
     # rather than restarting (SIGTERM, the terminal stop).
     reloadIfChanged = true;
+    # Key rotation. LoadCredential copies the secrets once, at start, from
+    # /run/agenix/<name>: a path that never changes, so a rotation alone
+    # leaves the unit file as it was and the switch never touches the
+    # broker, which keeps serving the old keys. Each secret's encrypted
+    # store file (agenix-rekey names it by a hash of the rekeyed
+    # ciphertext) does change, so naming it here changes the unit: the
+    # switch decrypts the new keys (agenix activation, before units are
+    # reloaded), then reloads, and the broker hands over to a successor
+    # that socket activation starts with fresh credentials. Every other
+    # input (python, ExecStart, environment, hardening, the credential
+    # list) is in the unit file itself and reaches the broker the same way.
+    # restartTriggers, not reloadTriggers: under reloadIfChanged every
+    # change of the unit, X-Restart-Triggers included, is a reload
+    # (switch-to-configuration-ng), and nixpkgs warns on reloadTriggers
+    # combined with reloadIfChanged for exactly that reason.
+    restartTriggers = map (name: "${config.age.secrets.${name}.file}") credentials;
     environment = {
       RESEARCH_BROKER_CODE_LINK = codeLink;
       RESEARCH_BROKER_CODE_ROOT = "${src}";
