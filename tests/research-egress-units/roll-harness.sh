@@ -70,6 +70,7 @@ ws() {
   set_var "$W/roll" READY_TIMEOUT 4
   set_var "$W/roll" RESTART_BACKOFF 1
   set_var "$W/roll" RESTART_BACKOFF_MAX 2
+  set_var "$W/roll" SLOT_WAIT 2
   ln -s "$FS/store-a" "$FS/var/lib/microvms/$INST/current"
   ln -s "$FS/store-b" "$FS/var/lib/microvms/$INST/booted"
   : > "$FS/lock/agent.lock.0"
@@ -209,3 +210,73 @@ run_roll
 [ "$(calls "reset-failed microvm@scraper.service")" -ge 1 ] || fail "f6-scraper: no reset-failed"
 marker && fail "f6-scraper: marker left"
 echo "f6-scraper: rc=1 in ${ELAPSED}s: ok"
+
+# ---- F7: a scraper whose health is broken; the per-cycle slot bound -------
+
+# Unreachable for the whole cap, never busy: idleness unobservable with every
+# slot held, so it rolls anyway (once) instead of deferring forever.
+ws f7-unreachable scraper
+echo unreachable > "$W/health-pre"
+run_roll
+[ "$RC" = 0 ] || fail "f7-unreachable: rc=$RC"
+[ "$(calls "restart microvm@scraper.service")" = 1 ] || fail "f7-unreachable: expected one restart"
+[ "$(calls "restart research-vm-roll-retry")" = 0 ] || fail "f7-unreachable: deferred instead of rolling"
+logs "rolling anyway" && logs ": released" || fail "f7-unreachable: no roll-anyway / release"
+marker && fail "f7-unreachable: marker left"
+echo "f7-unreachable: rolled after the cap: ok"
+
+# Malformed counters: the same.
+ws f7-malformed scraper
+echo '{"status":"ok","open_sessions":"x","pending_artifacts":0}' > "$W/health-pre"
+run_roll
+[ "$RC" = 0 ] || fail "f7-malformed: rc=$RC"
+[ "$(calls "restart microvm@scraper.service")" = 1 ] || fail "f7-malformed: expected one restart"
+[ "$(calls "restart research-vm-roll-retry")" = 0 ] || fail "f7-malformed: deferred instead of rolling"
+logs "rolling anyway" || fail "f7-malformed: no roll-anyway"
+echo "f7-malformed: rolled after the cap: ok"
+
+# Busy keeps deferring: no restart, every slot back, retry armed, within the cap.
+ws f7-busy scraper
+echo '{"status":"ok","open_sessions":1,"pending_artifacts":0}' > "$W/health-pre"
+run_roll
+[ "$RC" = 0 ] || fail "f7-busy: rc=$RC"
+[ "$(calls "restart microvm@scraper.service")" = 0 ] || fail "f7-busy: restarted a busy scraper"
+[ "$(calls "restart research-vm-roll-retry-scraper.timer")" = 1 ] || fail "f7-busy: retry timer not armed"
+logs "not idle after 2s (busy 1 0)" && logs "deferred; every slot released" || fail "f7-busy: no deferral"
+held 0 || held 1 && fail "f7-busy: a slot is still held"
+[ "$ELAPSED" -le 8 ] || fail "f7-busy: held the slots ${ELAPSED}s against a 2 s cap"
+echo "f7-busy: deferred in ${ELAPSED}s: ok"
+
+# Busy once, then unreachable: a scraper that reported work in the window
+# is not restarted on the strength of later failed probes.
+ws f7-busy-then-bad scraper
+cat > "$W/stubs/curl" <<STUB
+#!$BASH_BIN
+echo "curl \$*" >> "$W/calls.log"
+if [ "\$(grep -c '^curl' "$W/calls.log")" = 1 ]; then
+  echo '{"status":"ok","open_sessions":0,"pending_artifacts":2}'; exit 0
+fi
+exit 7
+STUB
+run_roll
+[ "$RC" = 0 ] || fail "f7-busy-then-bad: rc=$RC"
+[ "$(calls "restart microvm@scraper.service")" = 0 ] || fail "f7-busy-then-bad: restarted over pending artifacts"
+logs "(busy 0 2)" || fail "f7-busy-then-bad: deferral does not name the busy verdict"
+echo "f7-busy-then-bad: deferred: ok"
+
+# A run holds slot 1 past SLOT_WAIT: slot 0 is not kept behind it; the roll
+# gives it back and defers, for either VM.
+ws slot-wait research-agent
+flock "$FS/lock/agent.lock.1" "$REALSLEEP" 30 &
+holder=$!
+for _ in $(seq 100); do held 1 && break; "$REALSLEEP" 0.05; done
+run_roll
+kill "$holder" 2>/dev/null; wait "$holder" 2>/dev/null
+[ "$RC" = 0 ] || fail "slot-wait: rc=$RC"
+[ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "slot-wait: restarted without every slot"
+[ "$(calls "restart research-vm-roll-retry-research-agent.timer")" = 1 ] || fail "slot-wait: retry timer not armed"
+logs "slot 1 still held by a run after 2s" || fail "slot-wait: no bounded-wait notice"
+held 0 && fail "slot-wait: slot 0 still held"
+[ "$ELAPSED" -le 8 ] || fail "slot-wait: took ${ELAPSED}s against a 2 s slot wait"
+[ -s "$FS/var/lib/research-vm-roll/research-agent.pending-since" ] || fail "slot-wait: pending-since not recorded"
+echo "slot-wait: deferred in ${ELAPSED}s: ok"

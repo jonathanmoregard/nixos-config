@@ -17,12 +17,16 @@
 #               only trigger, for both VMs;
 #   2. drain:   flock every research slot, keeping each one won while it
 #               waits for the next (research() callers poll their slot for
-#               up to 1800 s, so held slots delay calls, never fail them);
-#               the scraper additionally waits for its /health to report
-#               0 open sessions and 0 un-pulled artifacts, for at most
-#               scraperQuietSeconds; past that it releases every slot,
-#               exits 0 and arms research-vm-roll-retry-scraper.timer
-#               (calls must never wait past their 1800 s slot budget);
+#               up to 1800 s, so held slots delay calls, never fail them),
+#               for at most slotWaitSeconds; the scraper additionally waits
+#               for its /health to report 0 open sessions and 0 un-pulled
+#               artifacts, for at most scraperQuietSeconds, and restarts
+#               anyway when no probe in that window said busy (its
+#               idleness unobservable: no counters, /health unreachable or
+#               malformed). Past either cap it releases every slot, exits 0
+#               and arms research-vm-roll-retry-<vm>.timer (calls must never
+#               wait past their 1800 s slot budget; the three caps together
+#               stay under it, asserted below);
 #   3. mark:    /run/research-agent/rolling — the watchdogs skip their
 #               probe while it exists AND this unit is running;
 #   4. restart: systemctl restart microvm@<vm> (its own graceful ExecStop);
@@ -66,6 +70,7 @@ let
       NOTIFY=/run/microvm-healthcheck-notify/roll-$inst
       QUIET=${toString cfg.roll.scraperQuietSeconds}
       READY_TIMEOUT=${toString cfg.roll.readyTimeoutSeconds}
+      SLOT_WAIT=${toString cfg.roll.slotWaitSeconds}
       PENDING_NOTIFY_S=86400
       RESEARCH_VM_KEY=${config.age.secrets.research-agent-host-key.path}
       HOST_PUB=/var/lib/research-agent/vm-ssh/ssh_host_ed25519_key.pub
@@ -109,9 +114,13 @@ let
         exit 1
       }
 
+      # Every slot, in order, keeping each one won while waiting for the
+      # next. Bounded: 1 when a run still holds a slot SLOT_WAIT s after the
+      # wait began (the caller gives every slot back and defers), so queued
+      # calls never wait behind a long run AND the roll.
       acquire_all() {
-        local i f fd real owner started notified=0
-        started=$(date +%s)
+        local i f fd real owner deadline left
+        deadline=$(( $(date +%s) + SLOT_WAIT ))
         for ((i = 0; i < SLOTS; i++)); do
           f=$LOCK_DIR/agent.lock.$i
           # Never create a slot file: whoever creates it owns it, and the
@@ -133,12 +142,14 @@ let
           fi
           if ! flock -n -x "$fd"; then
             log "waiting for slot $i (a run holds it; keeping slots 0..$((i - 1)))"
-            while ! flock -x -w 60 "$fd"; do
-              log "still waiting for slot $i"
-              if [ "$notified" = 0 ] && [ $(( $(date +%s) - started )) -ge "$PENDING_NOTIFY_S" ]; then
-                notify "roll pending for over 24 h: slot $i never became free"
-                notified=1
+            while :; do
+              left=$(( deadline - $(date +%s) ))
+              if [ "$left" -le 0 ]; then
+                log "slot $i still held by a run after ''${SLOT_WAIT}s"
+                return 1
               fi
+              flock -x -w "$(( left < 60 ? left : 60 ))" "$fd" && break
+              log "still waiting for slot $i"
             done
           fi
           log "holding slot $i"
@@ -184,10 +195,21 @@ let
         return 1
       }
 
-      # Scraper: idle by its own account. 0 = idle (or legacy, after the
-      # cap), 1 = not idle within the cap.
+      # Scraper: may it restart now? 0 = roll, 1 = defer. Every slot is
+      # held, so no run can open a session meanwhile. Per probe:
+      #   idle    0 open sessions and 0 pending artifacts: roll at once;
+      #   busy    it reports work: past the cap, defer (its artifacts may
+      #           still be pulled; they expire after 1800 s, so a defer
+      #           loop ends by itself);
+      #   legacy  no counters (pre-broker scraper), or
+      #   bad     /health unreachable or its counters malformed: idleness
+      #           cannot be observed. If no probe in the whole cap said
+      #           busy, roll anyway: every slot held for the cap is the
+      #           same evidence the legacy case rests on, and a scraper
+      #           that cannot answer /health is broken, which the restart
+      #           may fix and deferring never will.
       scraper_idle() {
-        local start now verdict
+        local start now verdict busy=""
         start=$(date +%s)
         while :; do
           verdict=bad
@@ -203,18 +225,19 @@ let
             idle)
               log "scraper idle: 0 open sessions, 0 pending artifacts"
               return 0 ;;
-            legacy)
-              # Today's scraper reports no counters, so its idleness cannot
-              # be observed. Every slot is held (no run, so no session can
-              # open); restart after holding them for the cap.
-              if [ $((now - start)) -ge "$QUIET" ]; then
-                log "legacy scraper (no idle counters): every slot held for ''${QUIET}s, treating as idle"
-                return 0
-              fi ;;
+            busy*) busy=$verdict ;;
           esac
           if [ $((now - start)) -ge "$QUIET" ]; then
-            log "scraper not idle after ''${QUIET}s ($verdict); releasing every slot and deferring the roll"
-            return 1
+            if [ -n "$busy" ]; then
+              log "scraper not idle after ''${QUIET}s ($busy); releasing every slot and deferring the roll"
+              return 1
+            fi
+            if [ "$verdict" = legacy ]; then
+              log "legacy scraper (no idle counters): every slot held for ''${QUIET}s, treating as idle"
+            else
+              log "scraper idleness unobservable for ''${QUIET}s (/health unreachable or malformed), never busy, every slot held: rolling anyway"
+            fi
+            return 0
           fi
           sleep 2
         done
@@ -292,12 +315,13 @@ let
 
       # A roll is deferrable, a research call is not: callers wait up to
       # 1800 s for a slot, exactly the scraper's artifact TTL, so holding
-      # every slot until a crashed run's artifacts expire would turn queued
-      # calls into "research backend busy" errors. The idle wait is
-      # therefore capped at scraperQuietSeconds; past it every slot is
-      # released and the roll ends, to be retried by the retry timer (or
-      # the next path trigger). Pending for over 24 h across such retries
-      # notifies once.
+      # every slot until a crashed run's artifacts expire (or until a long
+      # run frees its slot) would turn queued calls into "research backend
+      # busy" errors. The slot wait (slotWaitSeconds) and the scraper's idle
+      # wait (scraperQuietSeconds) are therefore capped; past either, every
+      # slot is released and the roll ends, to be retried by the retry
+      # timer (or the next path trigger). Pending for over 24 h across such
+      # retries notifies once.
       PENDING_SINCE=/var/lib/research-vm-roll/$inst.pending-since
       PENDING_NOTIFIED=/var/lib/research-vm-roll/$inst.pending-notified
       defer() {
@@ -306,12 +330,12 @@ let
         [ -s "$PENDING_SINCE" ] || date +%s > "$PENDING_SINCE"
         since=$(cat "$PENDING_SINCE" 2>/dev/null || date +%s)
         if [ ! -e "$PENDING_NOTIFIED" ] && [ $(( $(date +%s) - since )) -ge "$PENDING_NOTIFY_S" ]; then
-          notify "roll of microvm@$inst pending for over 24 h: the scraper has not been idle for ''${QUIET}s at any attempt"
+          notify "roll of microvm@$inst pending for over 24 h; latest deferral: $1"
           : > "$PENDING_NOTIFIED"
         fi
         systemctl restart "research-vm-roll-retry-$inst.timer" \
           || log "could not arm research-vm-roll-retry-$inst.timer; the next path trigger retries"
-        log "deferred; every slot released; retrying in ''${QUIET}s"
+        log "deferred; every slot released; retrying in ''${QUIET}s ($1)"
         exit 0
       }
 
@@ -320,8 +344,8 @@ let
       while need; do
         rolls=$((rolls + 1))
         log "roll needed: $REASON"
-        acquire_all
-        if [ "$inst" = scraper ] && ! scraper_idle; then defer; fi
+        if ! acquire_all; then defer "a run held a slot for ''${SLOT_WAIT}s"; fi
+        if [ "$inst" = scraper ] && ! scraper_idle; then defer "the scraper reported work for ''${QUIET}s"; fi
         roll
         # Re-check only for a change that landed during this roll (its
         # trigger was swallowed while this unit ran).
@@ -509,11 +533,20 @@ in
         description = ''
           Safety cap, not the criterion: how long the scraper roll holds
           every slot waiting for /health to report 0 open_sessions and 0
-          pending_artifacts before it gives every slot back and defers
-          (exit 0; research-vm-roll-retry-scraper.timer retries after as
-          long again). Must stay well under the MCP's 1800 s slot wait.
-          Also how long it holds them before
-          restarting a scraper that reports no counters (today's code).
+          pending_artifacts. A scraper that reported busy in that window
+          gets every slot back and the roll defers (exit 0); one whose
+          idleness could not be observed (no counters, /health unreachable
+          or malformed) is restarted anyway. Also the retry interval of a
+          deferred roll of either VM (research-vm-roll-retry-<vm>.timer).
+        '';
+      };
+      slotWaitSeconds = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = 600;
+        description = ''
+          How long the roll waits for a slot a run still holds, keeping
+          the slots it already won. Past it every slot goes back and the
+          roll defers (exit 0, retried after scraperQuietSeconds).
         '';
       };
       readyTimeoutSeconds = lib.mkOption {
@@ -537,6 +570,12 @@ in
     assertions = [{
       assertion = pkgs.research-agent-mcp.slots == config.researchAgent.slots;
       message = "researchAgent.slots (${toString config.researchAgent.slots}) != research-agent-mcp's slots (${toString pkgs.research-agent-mcp.slots}): set both, in overlays/source-mcp-servers.nix and here";
+    } {
+      # The longest a call queued behind a roll waits: the slot wait, the
+      # scraper's idle wait, the restart's ceiling, plus a minute for the
+      # last readiness probe and the restart job. Under the MCP's 1800 s.
+      assertion = cfg.roll.slotWaitSeconds + cfg.roll.scraperQuietSeconds + cfg.roll.readyTimeoutSeconds + 60 < 1800;
+      message = "researchAgent.roll: slotWaitSeconds + scraperQuietSeconds + readyTimeoutSeconds (${toString (cfg.roll.slotWaitSeconds + cfg.roll.scraperQuietSeconds + cfg.roll.readyTimeoutSeconds)} s) + 60 must stay under the MCP's 1800 s slot wait";
     }];
 
     # Read first by the dual-mode MCP server (§12.4): `legacy-ok` admits
@@ -611,17 +650,19 @@ in
         };
       });
 
-    # Retry for a deferred scraper roll (not idle within the cap). Not
-    # wanted by anything: only the roll arms it (`systemctl restart`
-    # re-arms OnActiveSec), so an idle host runs no periodic checks.
-    systemd.timers.research-vm-roll-retry-scraper = {
-      description = "Retry a deferred drained roll of microVM scraper";
-      timerConfig = {
-        OnActiveSec = "${toString cfg.roll.scraperQuietSeconds}s";
-        AccuracySec = "1s";
-        Unit = "research-vm-roll@scraper.service";
-      };
-    };
+    # Retry for a deferred roll (a slot held past slotWaitSeconds, or the
+    # scraper busy for the whole cap). Not wanted by anything: only the
+    # roll arms it (`systemctl restart` re-arms OnActiveSec), so an idle
+    # host runs no periodic checks.
+    systemd.timers = lib.genAttrs (map (vm: "research-vm-roll-retry-${vm}") vms) (name:
+      let vm = lib.removePrefix "research-vm-roll-retry-" name; in {
+        description = "Retry a deferred drained roll of microVM ${vm}";
+        timerConfig = {
+          OnActiveSec = "${toString cfg.roll.scraperQuietSeconds}s";
+          AccuracySec = "1s";
+          Unit = "research-vm-roll@${vm}.service";
+        };
+      });
 
     # Notifications: root writes a timestamp, the user session shows it
     # (same channel as the watchdogs' give-up notice).

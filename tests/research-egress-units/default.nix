@@ -12,7 +12,10 @@
 #     start that fails is reset-failed and retried with back-off; past
 #     readyTimeoutSeconds the roll releases every slot and the marker,
 #     notifies and exits 1, and the watchdog (skipping while the roll
-#     ran) restarts the VM.
+#     ran) restarts the VM. A scraper whose /health is unreachable or
+#     malformed for the whole quiet cap (never busy) is rolled anyway; a
+#     busy one defers; a slot a run holds past slotWaitSeconds makes the
+#     roll give every slot back and defer.
 #
 # vm-egress-switchover replays the switchover end to end; this check holds
 # the parts that lane cannot reach (a key rotation) or reaches only slowly.
