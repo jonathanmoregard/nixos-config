@@ -1,27 +1,36 @@
-# testScript of vm-egress-switchover (tests/egress-switchover.nix). `LANE` is
-# prepended by the .nix file: {"old": <research-agent-old>, "keyValues": [8 test
-# key values], "keyedHosts": [...], "agentGlobal": <agent's address towards the
-# internet>}.
+# testScript of vm-egress-switchover (tests/egress-switchover.nix). The .nix
+# file prepends `LANE_SRCS` ({"old"|"new"|"new2": <the pin's research-agent
+# src>}) and `LANE` ({"keyValues": [8 test key values], "keyedHosts": [...],
+# "agentGlobal": <agent's address towards the internet>}).
+#
+# Code moves as in production (§12.5, store-pinned lane spec): every code
+# step is a switch into the host specialisation <era>-<code>, and a guest
+# sees the new src only at its roll.
 import json
 import time
 
 C = LANE  # noqa: F821 (defined by the prelude)
+SRC = LANE_SRCS  # noqa: F821
 KEYED = set(C["keyedHosts"])
 # The 8 exact test key values. Never grep for the bare `LANEKEY-` prefix:
-# fake_agent.py carries it as KEY_MARK and sits in the checkout the agent
+# fake_agent.py carries it as KEY_MARK and sits in the src the agent
 # mounts as /workspace, so a prefix grep matched the marker's own
 # definition (b10 T5). -a: /proc/*/environ is NUL-separated.
 KEYS = C["keyValues"]
 assert len(KEYS) == 8, KEYS
 KEYGREP = "grep -lsaF " + " ".join(f"-e {k}" for k in KEYS)
+REPORTS = "/home/jonathan/Repos/research-agent/reports"
+LOG = "/home/jonathan/.cache/research-agent/server.log"
+ADMIN = "/run/research-broker/admin.sock"
+CODE_LINK = "/etc/research-broker/code"
+SLOT0 = "/home/jonathan/.cache/research-agent/agent.lock.0"
+BROKER_UNITS = ("research-broker.socket", "research-broker-admin.socket", "research-broker.service")
+MARK = {}
 
 
 def key_hits(node, where):
     """Files under `where` holding any of the 8 key values, by name."""
     return node.succeed(f"{KEYGREP} {where} || true").strip()
-CO = "/home/jonathan/Repos/research-agent"
-LOG = "/home/jonathan/.cache/research-agent/server.log"
-MARK = {}
 
 
 def say(msg):
@@ -53,13 +62,27 @@ def xfail(r):
     return (r.get("req") or "").startswith("xfail-")
 
 
+def serveout_gap(r):
+    """A dial refused while code^-1's terminal stop serves registered runs
+    out (T6b): the broker still listens, so a new-code MCP commits to it and
+    gets `503 stopping` at registration, or `io` as the broker exits.
+    Counted apart so T6b names the gap; still a failed call (downtime), so
+    the lane fails on it."""
+    return (r["step"] == "T6b-serveout" and r.get("error") == "research-broker unavailable"
+            and r.get("reason") in ("status-503", "io"))
+
+
+def failed(r):
+    return not r["ok"] and not xfail(r)
+
+
 def check_no_failures(where):
-    bad = [r for r in records() if not r["ok"] and not xfail(r)]
+    bad = [r for r in records() if failed(r)]
     if bad:
         rid = bad[0]["id"]
         agent.execute(f"ls -la /out | tail -n 5 >&2; cat /out/{rid}.md >&2; "
                       f"journalctl -t research-agent -n 20 -o cat >&2")
-        host.execute(f"ls -la {CO}/reports | tail -n 5 >&2; tail -n 30 {LOG} >&2")
+        host.execute(f"ls -la {REPORTS} | tail -n 5 >&2; tail -n 30 {LOG} >&2")
     assert not bad, f"{where}: {len(bad)} failed call(s): " + json.dumps(bad[:4], indent=1)
 
 
@@ -112,6 +135,24 @@ def inflight_of(mcp):
     return int(out or 0)
 
 
+def spawn(mcp, *extra):
+    """A session's MCP process, through the wrapper of the specialisation
+    the host is in now (lane-mcp), as a pane spawns it."""
+    host.succeed(f"rm -f /var/log/switchover/{mcp}.env.json")
+    host.succeed(" ".join(["lane-mcp", mcp, *extra]))
+    host.wait_until_succeeds(f"test -s /var/log/switchover/{mcp}.env.json", timeout=120)
+    env = mcp_env(mcp)
+    say(f"{mcp} spawned from {host.succeed('cat /etc/lane/mcp').strip()}: {env}")
+    return env
+
+
+def mcp_env(mcp):
+    """Which of the 8 keys the MCP process holds (loadgen.py's report: the
+    bootstrap sets them after exec in a non-dumpable process, so
+    /proc/<pid>/environ never shows them)."""
+    return json.loads(host.succeed(f"cat /var/log/switchover/{mcp}.env.json"))
+
+
 def req(mcp, name, plan):
     tmp = f"/run/lane-ctl/{mcp}.req/.{name}"
     host.succeed(f"echo {json.dumps(json.dumps(plan))} > {tmp} && mv {tmp} /run/lane-ctl/{mcp}.req/{name}")
@@ -160,9 +201,25 @@ def units_in(out, prefix):
     return names
 
 
+STOPPING = "stopping the following units: "
+RESTARTING = "restarting the following units: "
+RELOADING = "reloading the following units: "
+STARTING = "starting the following units: "
+# Units the new configuration adds are reported apart from STARTING.
+NEW_STARTED = "the following new units were started: "
+
+
 def restarted_by_switch(out, unit):
-    return any(unit in units_in(out, p) for p in (
-        "stopping the following units: ", "restarting the following units: "))
+    return any(unit in units_in(out, p) for p in (STOPPING, RESTARTING))
+
+
+def link(vm, which):
+    return host.succeed(f"readlink /var/lib/microvms/{vm}/{which} || echo none").strip()
+
+
+def journal_count(unit, pattern):
+    return int(host.succeed(
+        f"journalctl -u {unit} -o cat | grep -c -- {json.dumps(pattern)} || true").strip() or 0)
 
 
 def released(vm):
@@ -193,6 +250,25 @@ def scraper_health():
     return json.loads(host.succeed("curl -fsS -m 10 http://127.0.0.1:8123/health"))
 
 
+def broker_health():
+    return json.loads(host.succeed(
+        f"runuser -u jonathan -- curl -fsS -m 30 --unix-socket {ADMIN} http://broker/admin/health"))
+
+
+GCROOT = "/nix/var/nix/gcroots/research-vm-{}-booted-src"
+
+
+def gcroot(vm):
+    return host.succeed(f"readlink {GCROOT.format(vm)} || echo none").strip()
+
+
+def booted_src(vm):
+    """The workspace source microvm@<vm> last booted its node with (vmctl.py
+    reads it off the runner and logs it)."""
+    return host.succeed(f"journalctl -u microvm@{vm}.service -o cat | grep 'boots with workspace source' "
+                        "| tail -n 1 | sed 's/.* source //'").strip()
+
+
 def no_key_in_guest(where):
     hits = key_hits(agent, "/proc/[0-9]*/environ")
     assert not hits, f"{where}: a test key value in agent process environ(s): {hits}"
@@ -202,7 +278,7 @@ def no_key_in_guest(where):
 
 # ---------------------------------------------------------------- boot
 lane = host.shared_dir / "lane"
-for d in ("research-agent", "bearer", "ctl-agent", "ctl-scraper"):
+for d in ("reports", "bearer", "ctl-agent", "ctl-scraper"):
     (lane / d).mkdir(parents=True, exist_ok=True)
     (lane / d).chmod(0o777)
 
@@ -214,18 +290,13 @@ host.wait_for_unit("multi-user.target")
 host.wait_for_unit("lane-secrets.service")
 UID = host.succeed("id -u jonathan").strip()
 
-with subtest("checkout: commit 1 checked out, commit 2 waiting on origin"):
-    host.succeed("runuser -u jonathan -- lane-git setup")
-    host.succeed(f"test -f {CO}/scraper/server.py && test ! -e {CO}/broker/server.py")
-    host.succeed(f"runuser -u jonathan -- git -C {CO} log --oneline >&2")
-
 scraper.start()
 agent.start()
 for node in (agent, scraper):
     node.wait_for_unit("multi-user.target")
     node.wait_for_unit("lane-nodectl.service")
 
-with subtest("T0 setup: host into base (pre-nixos-A); both microVMs boot"):
+with subtest("T0 setup: host into base (pre-nixos-A, old pin); both microVMs boot it"):
     host.succeed("echo T0 > /run/lane-ctl/step")
     switch("base")
     for vm in ("research-agent", "scraper"):
@@ -235,6 +306,9 @@ with subtest("T0 setup: host into base (pre-nixos-A); both microVMs boot"):
                                  timeout=600)
     agent_phase("base")
     host.succeed("test ! -e /etc/research-agent/egress-era")
+    host.succeed(f"grep -qxF {SRC['old']} /etc/lane/src")
+    assert booted_src("research-agent") == SRC["old"], booted_src("research-agent")
+    assert booted_src("scraper") == SRC["old"] + "/scraper", booted_src("scraper")
 
 with subtest("SLIRP emulation: hostfwds, gateway DNAT, guest egress"):
     host.succeed("ssh-keyscan -t ed25519 -p 2223 127.0.0.1 | grep -q ssh-ed25519")
@@ -249,53 +323,126 @@ with subtest("SLIRP emulation: hostfwds, gateway DNAT, guest egress"):
     agent.succeed("test -r /etc/scraper/token")
     agent.fail("getent ahostsv4 evil.test")
 
-with subtest("T0: base config, old code, legacy-mcp: calls succeed"):
+with subtest("T0: base config, old code, legacy-mcp from the base wrapper: calls succeed"):
     set_step("T0")
-    host.succeed(f"lane-mcp legacy-mcp {C['old']}")
+    env = spawn("legacy-mcp")
+    assert env["keys"] == 8 and env["provider_token"], f"T0: the wrapper must export all 8 keys: {env}"
     wait_ok("T0", 3, mcp="legacy-mcp")
     check_no_failures("T0")
 
 # ---------------------------------------------------------------- T1
-with subtest("T1: switch into expand; the switch leaves microvm@research-agent running; drained roll"):
+with subtest("T1: switch into expand-old; the switch leaves microvm@research-agent running; drained roll"):
     set_step("T1")
     n_agent = released("research-agent")
-    out = switch("expand")
+    out = switch("expand-old")
     assert not restarted_by_switch(out, "microvm@research-agent.service"), \
         "T1: switch-to-configuration restarted microvm@research-agent (undrained)"
     assert "microvm@research-agent.service" in units_in(out, "NOT restarting the following changed units: "), \
         "T1 positive control: the switch must see microvm@research-agent as changed"
     wait_released("research-agent", n_agent)
-    agent_phase("expand")
+    agent_phase("expand-old")
     wait_roll_done("scraper")
     say(host.succeed("journalctl -u research-vm-roll@scraper.service -o cat | tail -n 25"))
     wait_ok("T1", 3)
     check_no_failures("T1")
     host.succeed("grep -qx legacy-ok /etc/research-agent/egress-era")
     rc = agent.execute("curl -sS -m 5 -o /dev/null http://10.0.2.2:8124/")[0]
-    assert rc == 7, f"expand: :8124 must be open and refused by the inert broker (curl rc {rc}, want 7)"
+    assert rc == 7, f"expand: :8124 must be open and refused (no broker on the old pin) (curl rc {rc}, want 7)"
     agent.succeed("curl -sS -m 10 -o /dev/null http://10.0.2.2:8123/health")
     agent.succeed("getent ahostsv4 api.exa.ai | grep -q 11.0.0.10")
-    for s in ("research-broker.socket", "research-broker-admin.socket"):
-        assert host.succeed(f"systemctl show -P ActiveState {s}").strip() == "inactive", s
-        assert host.succeed(f"systemctl show -P ConditionResult {s}").strip() == "no", s
+    # The old pin ships no broker/: research-broker.nix declares nothing.
+    for u in BROKER_UNITS + ("research-broker-code.path",):
+        assert host.succeed(f"systemctl show -P LoadState {u}").strip() == "not-found", u
+    host.succeed(f"test ! -e {CODE_LINK}")
+    assert gcroot("research-agent") == SRC["old"], f"T1: booted-src GC root: {gcroot('research-agent')}"
 
 # ---------------------------------------------------------------- T2
-with subtest("T2: pull; broker sockets start; scraper roll; new-mcp broker, legacy-mcp legacy guest-side"):
+with subtest("T2: pin bump (expand-old -> expand-new): sockets start, `current` moves, rolls held"):
     n_scraper = released("scraper")
-    host.succeed("runuser -u jonathan -- lane-git pull")
+    n_agent = released("research-agent")
+    before = {vm: (link(vm, "current"), link(vm, "booted")) for vm in ("research-agent", "scraper")}
+    # Hold slot 0 (both rolls flock every slot from 0 up), so the rolls the
+    # bump triggers wait, holding nothing, while slot 1 keeps serving.
+    # A transient unit gets systemd's minimal PATH (no coreutils on NixOS).
+    host.succeed("systemd-run --unit=lane-slot-hold --setenv=PATH=/run/current-system/sw/bin "
+                 f"flock -x {SLOT0} sh -c 'touch /run/lane-ctl/slot-held; exec sleep infinity'")
+    host.wait_until_succeeds("test -e /run/lane-ctl/slot-held", timeout=600)
     set_step("T2")
-    host.wait_until_succeeds("systemctl is-active research-broker.socket research-broker-admin.socket",
-                             timeout=120)
-    host.succeed(f"lane-mcp new-mcp {CO}")
+    out = switch("expand-new")
+    for s in ("research-broker.socket", "research-broker-admin.socket"):
+        started = units_in(out, STARTING) + units_in(out, NEW_STARTED)
+        assert s in started, f"T2: the switch must start {s}: {started}"
+        host.succeed(f"systemctl is-active --quiet {s}")
+    assert host.succeed("systemctl show -P LoadState research-broker-code.path").strip() == "not-found"
+    assert not restarted_by_switch(out, "microvm@research-agent.service"), "T2: undrained restart"
+    host.succeed(f"test \"$(realpath {CODE_LINK})\" = {SRC['new']}")
+    after = {vm: (link(vm, "current"), link(vm, "booted")) for vm in ("research-agent", "scraper")}
+    say(f"T2 runner links (current, booted): before {before}; after {after}")
+    for vm in ("research-agent", "scraper"):
+        # §12.0's unverified row (contract open risk 1): a pure pin bump
+        # must move `current`, the only roll trigger left.
+        assert after[vm][0] != before[vm][0], \
+            f"T2 DESIGN HOLE: a pure pin bump left /var/lib/microvms/{vm}/current at {after[vm][0]}"
+        assert after[vm][1] == before[vm][1], f"T2: {vm} was booted again by the switch"
+        host.wait_until_succeeds(
+            f"journalctl -u research-vm-roll@{vm}.service -o cat | grep -q 'waiting for slot 0'", timeout=120)
+    # Hold the research VM's roll (§12.5): it would otherwise win slot 0
+    # next and roll the guest before any skew call. It holds no slot yet.
+    host.succeed("systemctl stop research-vm-roll@research-agent.service")
+    agent_phase("expand-old")
+    env = spawn("new-mcp")
+    assert env["keys"] == 8, f"T2: new-mcp must hold all 8 keys: {env}"
+    # The skew call: new MCP, not-yet-rolled guest. Requests, so the hold
+    # (#52 scaffold) gets them the one free slot past every worker.
+    for v in ("exa", "browse"):
+        req("new-mcp", f"t2-skew-{v}", {"v": v, "canary": True, "envcheck": False, "nonce": f"t2s{v}"})
+        r = wait_req(f"t2-skew-{v}")
+        line = dial_line(r["id"])
+        say(f"T2 skew dial ({v}): {line!r}")
+        assert r["ok"] and r["mode"] == "legacy", f"T2 skew call on the old guest: {r}"
+        assert "mode=legacy reason=guest-pre-broker era=legacy-ok" in line, f"T2 skew dial: {line!r}"
+    check_no_failures("T2")
+
+with subtest("T2 GC: collect garbage with the research VM's roll deferred; the old guest still serves"):
+    set_step("T2gc")
+    assert gcroot("research-agent") == SRC["old"], f"T2 GC: {gcroot('research-agent')}"
+    roots = host.succeed(f"nix-store -q --roots {SRC['old']}")
+    assert GCROOT.format("research-agent") in roots, f"T2 GC: the old src is not rooted by the roll: {roots}"
+    say(f"T2 GC: roots of the booted (old) src:\n{roots}")
+    host.succeed("nix-collect-garbage >&2", timeout=900)
+    host.succeed(f"test -e {SRC['old']}/scripts && test -e {SRC['old']}/scraper/server.py")
+    req("legacy-mcp", "t2gc-call", {"v": "exa", "canary": False, "envcheck": False, "nonce": "t2gc"})
+    r = wait_req("t2gc-call")
+    assert r["ok"] and r["mode"] == "legacy", f"T2 GC: the old guest after a GC: {r}"
+    check_no_failures("T2gc")
+
+with subtest("T2d: the scraper rolls first; an old-guest run opens a session on the new scraper"):
+    host.succeed("systemctl stop lane-slot-hold.service")
     wait_released("scraper", n_scraper)
     h = scraper_health()
-    assert "stale" in h and h["stale"] is False, f"T2: the scraper must run the pulled code: {h}"
-    new = wait_ok("T2", 3, mcp="new-mcp", mode="broker")
-    # server.log begins with new-mcp's first dial; T3's G3 window must not
-    # reach back before it (b10: a window opened 120 s before T2 failed the
-    # log-coverage check on its own).
+    assert h.get("stale") is False and "open_sessions" in h, f"T2d: the scraper must run the new pin: {h}"
+    assert released("research-agent") == n_agent, "T2d: the research VM rolled while held"
+    agent_phase("expand-old")
+    set_step("T2d")
+    req("legacy-mcp", "t2d-browse", {"v": "browse", "canary": False, "envcheck": False, "nonce": "t2d"})
+    r = wait_req("t2d-browse")
+    # The run used the OLD guest code: only the new run-agent.sh logs a
+    # protocol line.
+    agent.fail(f"journalctl -t research-agent -o cat | grep -q 'run-agent: protocol=.* run={r['id']}$'")
+    assert r["ok"] and r.get("mode") == "legacy", f"T2d: an old-guest run on the new scraper: {r}"
+    assert r.get("artifacts", 0) >= 1, f"T2d: the run's screenshot artifact did not reach the host: {r}"
+    check_no_failures("T2d")
+
+with subtest("T2r: the research VM's roll; new-mcp broker, legacy-mcp legacy guest-side"):
+    set_step("T2r")
+    host.succeed("systemctl start research-vm-roll@research-agent.service")
+    wait_released("research-agent", n_agent)
+    agent_phase("expand-new")
+    # server.log's G3 window (T3) starts here: every new-mcp dial before the
+    # research roll was a designed legacy skew dial.
     MARK["log"] = now()
-    old = wait_ok("T2", 3, mcp="legacy-mcp")
+    new = wait_ok("T2r", 3, mcp="new-mcp", mode="broker")
+    old = wait_ok("T2r", 3, mcp="legacy-mcp")
     for r in new[:3]:
         line = dial_line(r["id"])
         assert "mode=broker reason=broker-present era=legacy-ok" in line, f"new-mcp dial: {line!r}"
@@ -306,10 +453,14 @@ with subtest("T2: pull; broker sockets start; scraper roll; new-mcp broker, lega
     browse = [r for r in records() if r["variant"] == "browse" and r["ok"] and not r.get("req")]
     assert browse and all(r.get("artifacts", 0) >= 1 for r in browse), \
         "every browse call's screenshot artifact must reach the host: " + json.dumps(browse)
-    check_no_failures("T2")
+    assert gcroot("research-agent") == SRC["new"], f"T2r: booted-src GC root: {gcroot('research-agent')}"
+    assert gcroot("scraper") == SRC["new"], f"T2r: scraper booted-src GC root: {gcroot('scraper')}"
+    check_no_failures("T2r")
 
-with subtest("T2b: no-op change under broker/ reloads the broker; a long browse run spans it"):
+with subtest("T2b: code2 bump reloads the broker (never restarts it); a long browse run spans it"):
     set_step("T2b")
+    n_scraper = released("scraper")
+    n_agent = released("research-agent")
     req("new-mcp", "t2b-long", {"v": "long", "long_s": 60, "canary": False, "envcheck": False, "nonce": "t2b"})
     # THIS run's session, not any earlier one: T2's browse calls have
     # already logged `session/open`, so a bare grep matched at once (b8).
@@ -319,27 +470,47 @@ with subtest("T2b: no-op change under broker/ reloads the broker; a long browse 
         f"journalctl -u research-broker.service -o cat | grep -q 'run={rid} POST /v1/scraper/session/open 200'",
         timeout=300)
     time.sleep(10)
-    host.succeed("runuser -u jonathan -- lane-git noop && runuser -u jonathan -- lane-git pull")
+    out = switch("expand-new2")
+    # The §12.2 ordering (contract item 3), until now unverified.
+    assert "research-broker.service" in units_in(out, RELOADING), \
+        f"T2b: the switch must RELOAD research-broker.service: {units_in(out, RELOADING)}"
+    for u in BROKER_UNITS:
+        assert not restarted_by_switch(out, u), f"T2b: the switch stopped or restarted {u}"
     host.wait_until_succeeds("journalctl -u research-broker.service -o cat | grep -q 'state saved'", timeout=300)
     host.wait_until_succeeds("journalctl -u research-broker.service -o cat | grep -q 'state loaded'", timeout=300)
-    say(host.succeed("journalctl -u research-broker.service -o cat | grep -E 'state (saved|loaded)'"))
+    say(host.succeed("journalctl -u research-broker.service -o cat | grep -E 'SIGHUP|signal 1|state (saved|loaded)'"
+                     " || true"))
+    link_root = host.succeed(f"realpath {CODE_LINK}").strip()
+    deadline = time.time() + 300
+    while True:
+        h = broker_health()
+        if h.get("code_root") == SRC["new2"] or time.time() > deadline:
+            break
+        time.sleep(3)
+    say(f"T2b broker /admin/health: {h}; realpath {CODE_LINK} = {link_root}")
+    assert h.get("code_root") == link_root == SRC["new2"], \
+        f"T2b: code_root {h.get('code_root')} / link {link_root} / code2 src {SRC['new2']}"
     r = wait_req("t2b-long")
-    assert r["ok"], f"T2b: the long run spanning the reload failed: {r}"
+    assert r["ok"] and r["mode"] == "broker", f"T2b: the long run spanning the reload failed: {r}"
+    wait_released("research-agent", n_agent)
+    wait_released("scraper", n_scraper)
+    agent_phase("expand-new2")
     wait_ok("T2b", 3)
     check_no_failures("T2b")
 
 # ---------------------------------------------------------------- T3
 with subtest("T3: G3 gate fails while legacy-mcp lives, passes once it has stopped"):
     set_step("T3")
-    # From just after server.log's first lines (MARK["log"], +5 s for the
-    # 4-decimal hours rounding), never before them: the log-coverage check
-    # must pass on its own, so rc=1 below can only come from a marker.
+    # From just after the research roll (MARK["log"], +5 s for the 4-decimal
+    # hours rounding): the window holds no designed legacy dial, and
+    # server.log reaches back over it, so rc=1 below can only come from a
+    # marker.
     hours = (now() - MARK["log"] - 5) / 3600
     gate = (f"runuser -u jonathan -- env XDG_RUNTIME_DIR=/run/user/{UID} "
             f"research-mcp-protocheck --window-hours {hours:.4f}")
     rc, out = host.execute(gate)
     say(f"G3 with legacy-mcp alive: rc={rc}\n{out}")
-    assert rc == 1 and "no protocol marker" in out, "T3: G3 must fail while a pre-pull MCP process lives"
+    assert rc == 1 and "no protocol marker" in out, "T3: G3 must fail while a pre-bump MCP process lives"
     assert "not the whole" not in out, "T3: the G3 window reaches back before server.log (lane bug)"
     pause("legacy-mcp")
     host.succeed("systemctl stop lane-legacy-mcp.service")
@@ -348,14 +519,16 @@ with subtest("T3: G3 gate fails while legacy-mcp lives, passes once it has stopp
     assert rc == 0, "T3: G3 must pass once every MCP process runs new code"
 
 # ---------------------------------------------------------------- T4
-with subtest("T4: switch into contract; drained roll; zero failed calls"):
+with subtest("T4: switch into contract-new; drained roll; zero failed calls"):
     set_step("T4")
     n_agent = released("research-agent")
-    out = switch("contract")
+    n_scraper = released("scraper")
+    out = switch("contract-new")
     assert not restarted_by_switch(out, "microvm@research-agent.service"), \
         "T4: switch-to-configuration restarted microvm@research-agent (undrained)"
     wait_released("research-agent", n_agent)
-    agent_phase("contract")
+    agent_phase("contract-new")
+    wait_released("scraper", n_scraper)  # code2 -> new: the scraper's src moves too
     wait_ok("T4", 3, mcp="new-mcp", mode="broker")
     check_no_failures("T4")
     MARK["T4done"] = now()
@@ -398,18 +571,14 @@ with subtest("T5: final state"):
 
 # G2^-1 (§12.6 step 2 rollback, §12.7): an MCP spawned while nixos-B's wrapper
 # exports no keys keeps an empty key environment for life. It is fine in
-# broker mode; at code^-1 it goes legacy/no-protocol-marker with no keys and
-# fails closed until its session reconnects, even in the right B^-1 -> code^-1
-# order. A SECOND MCP: T5b's 8-key precondition covers new-mcp and stays.
+# broker mode; at code^-1 it goes legacy with no keys and fails closed until
+# its session reconnects, even in the right B^-1 -> code^-1 order. A SECOND
+# MCP: T5b's 8-key precondition covers new-mcp and stays.
 with subtest("G2^-1 setup: a keyless MCP spawned under broker-only serves in broker mode"):
     host.succeed("touch /run/lane-ctl/g2inv-mcp.pause")  # requests only
-    host.succeed(f"lane-mcp g2inv-mcp {CO} keyless")
-    host.wait_until_succeeds("systemctl is-active --quiet lane-g2inv-mcp.service", timeout=60)
-    kpid = host.succeed("systemctl show -P MainPID lane-g2inv-mcp.service").strip()
-    kenv = host.succeed(f"tr '\\0' '\\n' < /proc/{kpid}/environ")
-    assert "CLAUDE_CODE_OAUTH_TOKEN=" in kenv, "G2^-1: read the wrong environ (no provider token in it)"
-    k_keys = sum(1 for v in C["keyValues"] if v in kenv)
-    assert k_keys == 0, f"G2^-1 precondition: g2inv-mcp must hold no key ({k_keys} of 8)"
+    env = spawn("g2inv-mcp", "keyless")
+    assert env["provider_token"], f"G2^-1: read the wrong environment (no provider token in it): {env}"
+    assert env["keys"] == 0, f"G2^-1 precondition: g2inv-mcp must hold no key: {env}"
     req("g2inv-mcp", "t5-keyless", {"v": "exa", "canary": True, "envcheck": True, "nonce": "t5k"})
     r = wait_req("t5-keyless")
     assert r["ok"] and r["mode"] == "broker", f"G2^-1: a keyless MCP under broker-only must serve in broker mode: {r}"
@@ -417,28 +586,20 @@ with subtest("G2^-1 setup: a keyless MCP spawned under broker-only serves in bro
 with subtest("T5b: broker gone under contract; the T2 MCP holding all 8 keys fails closed"):
     set_step("T5b")
     pause("new-mcp")
-    host.succeed("systemctl stop research-broker.socket research-broker-admin.socket research-broker.service")
-    left = host.execute("test -e /run/research-broker/admin.sock")[0] == 0
+    host.succeed("systemctl stop " + " ".join(BROKER_UNITS))
+    left = host.execute(f"test -e {ADMIN}")[0] == 0
     say(f"admin socket path after the stop: {'still on disk' if left else 'gone'}")
-    pid = host.succeed("systemctl show -P MainPID lane-new-mcp.service").strip()
-    n_keys = int(host.succeed(f"tr '\\0' '\\n' < /proc/{pid}/environ | grep -c '=LANEKEY-'").strip())
-    assert n_keys == 8, f"T5b precondition: new-mcp must hold all 8 keys in its environment ({n_keys})"
+    env = mcp_env("new-mcp")
+    assert env["keys"] == 8, f"T5b precondition: new-mcp must hold all 8 keys in its environment: {env}"
     req("new-mcp", "xfail-t5b", {"v": "exa", "canary": True, "envcheck": True, "nonce": "t5b"})
     r = wait_req("xfail-t5b")
     assert not r["ok"] and r.get("error") == "research-broker unavailable", f"T5b: {r}"
     line = dial_line(r["id"])
-    say(f"T5b dial line: {line!r}")
-    assert line and "mode=legacy" not in line and "era=broker-only" in line, f"T5b dial: {line!r}"
-    # §12.5 T5b: record the observed mode, never demand one the mechanism
-    # cannot produce. `_egress_mode` tests the socket PATH, which a stopped
-    # socket unit leaves on disk (RemoveOnStop=no), so a stopped broker can
-    # read as `mode=broker reason=broker-present` and fail closed at the
-    # connect; the predicate's fix is research-agent's (PR 4). What must hold
-    # is a designed mode: anything outside this set fails loudly.
-    fields = dict(kv.split("=", 1) for kv in line.split() if "=" in kv)
-    say(f"T5b observed: mode={fields.get('mode')} reason={fields.get('reason')} "
-        f"(admin socket path left on disk: {left})")
-    assert fields.get("mode") in ("broker", "closed"), f"T5b: an undesigned dial mode: {line!r}"
+    say(f"T5b dial line: {line!r} (admin socket path left on disk: {left})")
+    # `_egress_mode` connects (never stats) since a18528a, so the corpse the
+    # stopped socket unit leaves (RemoveOnStop=no) reads as absent: the
+    # era's verdict after the unit-restart grace, never legacy.
+    assert "mode=closed reason=broker-absent era=broker-only" in line, f"T5b dial: {line!r}"
     agent.fail(f"journalctl -t research-agent -o cat | grep -q 'run={r['id']}'")
     no_key_in_guest("T5b")
     host.succeed("systemctl start research-broker.socket research-broker-admin.socket")
@@ -447,13 +608,13 @@ with subtest("T5b: broker gone under contract; the T2 MCP holding all 8 keys fai
     check_no_failures("T5b")
 
 # ---------------------------------------------------------------- T6
-with subtest("T6a: B^-1 first: back into expand"):
+with subtest("T6a: B^-1 first: back into expand-new"):
     set_step("T6a")
     n_agent = released("research-agent")
-    out = switch("expand")
+    out = switch("expand-new")
     assert not restarted_by_switch(out, "microvm@research-agent.service"), "T6a: undrained restart"
     wait_released("research-agent", n_agent)
-    agent_phase("expand")
+    agent_phase("expand-new")
     host.succeed("grep -qx legacy-ok /etc/research-agent/egress-era")
     wait_ok("T6a", 3, mcp="new-mcp")
     check_no_failures("T6a")
@@ -461,8 +622,12 @@ with subtest("T6a: B^-1 first: back into expand"):
     r = wait_req("t6a-keyless")
     assert r["ok"] and r["mode"] == "broker", f"G2^-1: after B^-1 the keyless MCP is still broker-mode and fine: {r}"
 
-with subtest("T6b: then code^-1: revert pushed and pulled"):
+with subtest("T6b: then code^-1: switch into expand-old with a broker run in flight"):
     n_scraper = released("scraper")
+    n_agent = released("research-agent")
+    drained0 = journal_count("research-broker.service", "terminal stop: runs drained")
+    serving0 = journal_count("research-broker.service", "terminal stop: serving")
+    idle0 = journal_count("research-vm-roll@scraper.service", "scraper idle: 0 open sessions, 0 pending artifacts")
     set_step("T6b")
     # §12.4's backwards mixing, driven: a broker-token run deliberately in
     # flight, its session open, when code^-1 lands and stops the broker.
@@ -472,17 +637,36 @@ with subtest("T6b: then code^-1: revert pushed and pulled"):
     host.wait_until_succeeds(
         f"journalctl -u research-broker.service -o cat | grep -q 'run={lrid} POST /v1/scraper/session/open 200'",
         timeout=300)
-    host.succeed("runuser -u jonathan -- lane-git revert && runuser -u jonathan -- lane-git pull")
-    host.succeed(f"test ! -e {CO}/broker/server.py")
-    host.wait_until_succeeds(
-        "! systemctl is-active --quiet research-broker.socket"
-        " && ! systemctl is-active --quiet research-broker-admin.socket"
-        " && ! systemctl is-active --quiet research-broker.service", timeout=300)
+    # The switch returns once the broker has served its runs out; dials in
+    # that window are `T6b-serveout` (see serveout_gap).
+    set_step("T6b-serveout")
+    out = switch("expand-old")
+    set_step("T6b")
+    for u in BROKER_UNITS:
+        assert u in units_in(out, STOPPING), f"T6b: the switch must stop {u}: {units_in(out, STOPPING)}"
+        assert host.succeed(f"systemctl show -P LoadState {u}").strip() == "not-found", u
+    host.succeed(f"test ! -e {CODE_LINK}")
+    blog = host.succeed("journalctl -u research-broker.service -o cat | grep 'terminal stop' || true")
+    say(f"T6b broker terminal stop:\n{blog}")
+    assert journal_count("research-broker.service", "terminal stop: serving") == serving0 + 1, \
+        f"T6b: the stop found no registered run to serve out (the driven run was not in flight): {blog}"
+    assert journal_count("research-broker.service", "terminal stop: runs drained") == drained0 + 1, blog
+    assert journal_count("research-broker.service", "DROPPING") == 0, blog
     r = wait_req("t6b-long")
     assert r["ok"] and r["mode"] == "broker", f"T6b: the broker run in flight across code^-1 failed: {r}"
+    gap = [r for r in records() if serveout_gap(r)]
+    say(f"T6b serve-out window: {len(gap)} new dial(s) refused while the broker served its runs out")
+    assert not gap, (f"T6b: zero downtime broken at code^-1: {len(gap)} dial(s) failed during the "
+                     f"broker's serve-out: {json.dumps(gap[:3])}")
+    # T2c's stale-socket assertion, moved here (§12.5): the removed socket
+    # unit leaves its file, and a surviving new-code MCP must read that as
+    # no broker.
+    host.succeed(f"test -S {ADMIN}")
+    host.fail("systemctl is-active --quiet research-broker-admin.socket")
     rs = wait_ok("T6b", 3, mcp="new-mcp", mode="legacy")
-    say(f"T6b dial line: {dial_line(rs[0]['id'])!r}")
-    assert "mode=legacy" in dial_line(rs[0]["id"]) and "era=legacy-ok" in dial_line(rs[0]["id"])
+    line = dial_line(rs[0]["id"])
+    say(f"T6b dial line: {line!r}")
+    assert "mode=legacy reason=no-broker era=legacy-ok" in line, f"T6b: {line!r}"
     check_no_failures("T6b")
     # G3's positive control for its log half: T3's rc=0 proved only the
     # marker half (server.log had no mode=legacy line yet). Here every live
@@ -495,6 +679,10 @@ with subtest("T6b: then code^-1: revert pushed and pulled"):
     assert rc == 1 and "mode=legacy dial inside the window" in out, "T6b: G3 must fail on the legacy dials"
     assert "no protocol marker" not in out and "not the whole" not in out, \
         f"T6b: G3 failed for a reason other than the legacy dials: {out}"
+    # Both guests roll back to the old pin.
+    wait_released("research-agent", n_agent)
+    agent_phase("expand-old")
+    wait_released("scraper", n_scraper)
     # G2^-1: the keyless MCP, spawned under broker-only, fails closed at
     # code^-1 even in the right order (downtime, not a leak) ...
     req("g2inv-mcp", "xfail-g2inv-t6b", {"v": "exa", "canary": False, "envcheck": False, "nonce": "t6bk"})
@@ -506,57 +694,65 @@ with subtest("T6b: then code^-1: revert pushed and pulled"):
     assert "mode=closed reason=legacy-no-keys era=legacy-ok" in line, f"G2^-1 dial: {line!r}"
     agent.fail(f"journalctl -t research-agent -o cat | grep -q 'run={r['id']}'")
     # ... and recovers once its session reconnects: a fresh spawn after B^-1
-    # has the wrapper's key exports again.
+    # (here from the code^-1 wrapper) has the wrapper's key exports again.
     host.succeed("systemctl stop lane-g2inv-mcp.service")
     host.succeed("touch /run/lane-ctl/reconnect-mcp.pause")
-    host.succeed(f"lane-mcp reconnect-mcp {CO}")
+    env = spawn("reconnect-mcp")
+    assert env["keys"] == 8, f"G2^-1: the reconnected session must hold the 8 keys: {env}"
     req("reconnect-mcp", "t6b-reconnect", {"v": "exa", "canary": False, "envcheck": False, "nonce": "t6br"})
     r = wait_req("t6b-reconnect")
     assert r["ok"] and r["mode"] == "legacy", f"G2^-1: the reconnected session must serve legacy: {r}"
     host.succeed("systemctl stop lane-reconnect-mcp.service")
-    # The reverted scraper code must be loaded too: a drained roll of the
-    # NEW scraper, the first roll in this timeline whose idleness the roll
-    # reads from the real /health counters (at T2 the old scraper reports
-    # none, so the roll takes its legacy branch). This is the end-to-end pin
-    # of the roll's field names against the real scraper.
-    deadline = time.time() + 300
-    while time.time() < deadline and "stale" in scraper_health():
-        time.sleep(5)
+    # The scraper's roll back to the old pin read the NEW scraper's real
+    # /health counters: the end-to-end pin of the roll's field names.
     h = scraper_health()
     roll_log = host.succeed("journalctl -u research-vm-roll@scraper.service -o cat | tail -n 30")
     say(roll_log)
-    assert "stale" not in h, f"T6b: the scraper still runs the reverted-away code 300 s after code^-1: {h}"
-    assert "scraper idle: 0 open sessions, 0 pending artifacts" in roll_log, roll_log
+    assert "stale" not in h, f"T6b: the scraper still runs the new pin after its roll: {h}"
+    assert journal_count("research-vm-roll@scraper.service",
+                         "scraper idle: 0 open sessions, 0 pending artifacts") > idle0, roll_log
 
 # ------------------------------------------- T6, wrong order (§12.5 sub-run)
 with subtest("T6 wrong order: code^-1 without B^-1 fails closed, never legacy"):
     set_step("W1")
-    host.succeed("runuser -u jonathan -- lane-git reapply && runuser -u jonathan -- lane-git pull")
-    host.wait_until_succeeds("systemctl is-active research-broker.socket research-broker-admin.socket",
-                             timeout=120)
+    n_agent = released("research-agent")
+    n_scraper = released("scraper")
+    switch("expand-new")
+    host.succeed("systemctl is-active research-broker.socket research-broker-admin.socket")
+    wait_released("research-agent", n_agent)
+    wait_released("scraper", n_scraper)
+    agent_phase("expand-new")
     wait_ok("W1", 2, mcp="new-mcp", mode="broker")
     set_step("W2")
     n_agent = released("research-agent")
-    switch("contract")
+    switch("contract-new")
     wait_released("research-agent", n_agent)
-    agent_phase("contract")
+    agent_phase("contract-new")
     wait_ok("W2", 2, mcp="new-mcp", mode="broker")
     set_step("W3")
     pause("new-mcp")
-    host.succeed("runuser -u jonathan -- lane-git revert && runuser -u jonathan -- lane-git pull")
-    host.wait_until_succeeds("! systemctl is-active --quiet research-broker.socket", timeout=300)
+    n_agent = released("research-agent")
+    n_scraper = released("scraper")
+    switch("contract-old")
+    host.fail("systemctl is-active --quiet research-broker.socket")
+    wait_released("research-agent", n_agent)
+    wait_released("scraper", n_scraper)
+    agent_phase("contract-old")
     req("new-mcp", "xfail-wrong-order", {"v": "exa", "canary": True, "envcheck": True, "nonce": "w3"})
     r = wait_req("xfail-wrong-order")
     line = dial_line(r["id"])
     say(f"wrong-order dial line: {line!r}")
     assert not r["ok"] and r.get("error") == "research-broker unavailable", f"wrong order: {r}"
-    assert "mode=closed reason=no-protocol-marker era=broker-only" in line, f"wrong order: {line!r}"
+    # The host check runs first (era broker-only, no listener: closed after
+    # the 15 s grace), so the guest probe that would say guest-pre-broker
+    # is never reached. §12.5 names guest-pre-broker; the code wins.
+    assert "mode=closed reason=broker-absent era=broker-only" in line, f"wrong order: {line!r}"
     no_key_in_guest("wrong order")
     set_step("W4")
     n_agent = released("research-agent")
-    switch("expand")
+    switch("expand-old")
     wait_released("research-agent", n_agent)
-    agent_phase("expand")
+    agent_phase("expand-old")
     resume("new-mcp")
     wait_ok("W4", 2, mcp="new-mcp", mode="legacy")
     check_no_failures("W4")
@@ -581,100 +777,15 @@ with subtest("T6c: back to base (nixos-A reverted), drained by hand first (§12.
     agent_phase("base")
     host.succeed("test ! -e /etc/research-agent/egress-era")
     resume("new-mcp")
-    wait_ok("T6c", 3, mcp="new-mcp", mode="legacy")
-    bad = [r for r in records() if r["step"] == "T6c" and not r["ok"] and not xfail(r)]
+    rs = wait_ok("T6c", 3, mcp="new-mcp", mode="legacy")
+    # What the retired T2c asserted (new code on a pre-nixos-A host), reached
+    # by the only path left to it: A^-1.
+    line = dial_line(rs[0]["id"])
+    say(f"T6c dial line: {line!r}")
+    assert "mode=legacy reason=no-broker era=absent" in line, f"T6c: {line!r}"
+    bad = [r for r in records() if r["step"] == "T6c" and failed(r)]
     say(f"T6c downtime check (the zero-downtime claim): {len(bad)} failed call(s) after the hand drain")
     check_no_failures("T6c")
-
-# --------------------------------------------- T2c, wrong-order deploy (sub-run)
-with subtest("T2c: new code on a base (pre-nixos-A) host: mode=legacy reason=no-broker"):
-    set_step("T2c")
-    host.succeed("runuser -u jonathan -- lane-git reapply && runuser -u jonathan -- lane-git pull")
-    # The post-A^-1 host as it really is: the admin socket FILE outlives its
-    # unit (RemoveOnStop=no, /run kept until reboot), so new code must not
-    # read the corpse as a broker (a18528a: connect, never stat). An earlier
-    # version removed it here, as on a fresh host, and hid exactly that.
-    host.succeed("test -S /run/research-broker/admin.sock")
-    host.fail("systemctl is-active --quiet research-broker-admin.socket")
-    # b12 T2c: new-mcp2 had 0 ok calls in 900 s while ~560 legacy runs went
-    # through, the shape of the slot-lock starvation of b8 T2b and b10 T3
-    # (a fresh MCP's pollers back off to 5 s in `_vm_lock`; new-mcp's two
-    # workers re-enter at 0.5 s and keep both slots). Measured here first,
-    # with new-mcp still running, then new-mcp (not under test) is paused
-    # to the end.
-    host.succeed(f"lane-mcp new-mcp2 {CO}")
-    time.sleep(60)
-    mine = [r for r in records() if r["step"] == "T2c"]
-    by = {}
-    for r in mine:
-        k = (r["mcp"], r.get("mode"), r["ok"])
-        by[k] = by.get(k, 0) + 1
-    say(f"T2c contention, 60 s with new-mcp running: new-mcp2 progress {progress('new-mcp2')} "
-        f"in flight {inflight_of('new-mcp2')}; T2c calls by (mcp, mode, ok): {sorted(by.items(), key=str)}")
-    # The probe above stays for good (the only measurement of admission
-    # order); this pause is TEMPORARY, remove when research-agent#52 lands.
-    pause("new-mcp")
-    rs = wait_ok("T2c", 3, mcp="new-mcp2", mode="legacy")
-    line = dial_line(rs[0]["id"])
-    say(f"T2c dial line: {line!r}")
-    assert "mode=legacy reason=no-broker era=absent" in line, f"T2c: {line!r}"
-    bad = [r for r in records() if r["step"] == "T2c" and not r["ok"] and not xfail(r)]
-    assert not bad, f"T2c: {json.dumps(bad[:3])}"
-
-# ------------------------------- T2d, undrained scraper restart (sub-run)
-# §12.4's real window for unbound sessions: between the pull and the drained
-# roll, any undrained scraper restart (Restart=always after a crash or a
-# MemoryMax kill, or the watchdog) loads the pulled scraper/server.py off the
-# live share while a pre-pull run's OLD shim, which names no run_id on
-# open/act/screenshot/close, is still alive. On base (no roll to compete for
-# slots); the restart mechanism does not depend on the phase.
-with subtest("T2d: a pre-pull run's old shim opens a NEW session on a scraper restarted undrained"):
-    set_step("T2d")
-    pause("new-mcp2")  # new-mcp is paused since T2c: nothing else is in flight
-    host.succeed("runuser -u jonathan -- lane-git revert && runuser -u jonathan -- lane-git pull")
-    host.succeed(f"test ! -e {CO}/broker/server.py")
-    scraper.succeed("systemctl restart scraper-http.service")  # 0 in flight
-    host.wait_until_succeeds("curl -fsS -m 5 http://127.0.0.1:8123/health", timeout=120)
-    h = scraper_health()
-    assert "stale" not in h, f"T2d: the scraper must run the old code before the pull: {h}"
-    CLOSES = ("journalctl -u scraper-http.service -o cat | "
-              "grep -c '\"POST /session/[0-9a-f]*/close HTTP/1.1\" 200' || true")
-    closes0 = int(scraper.succeed(CLOSES).strip() or 0)
-    host.succeed("touch /run/lane-ctl/legacy-mcp2.pause")  # its workers stay idle
-    host.succeed(f"lane-mcp legacy-mcp2 {C['old']}")
-    long_s = 45
-    req("legacy-mcp2", "t2d-reopen",
-        {"v": "reopen", "long_s": long_s, "canary": False, "envcheck": False, "nonce": "t2d"})
-    host.wait_until_succeeds("test -s /var/log/switchover/req.t2d-reopen.rid", timeout=60)
-    rid = host.succeed("cat /var/log/switchover/req.t2d-reopen.rid").strip()
-    # Its first session closed: the old shim is running, and the run sleeps.
-    scraper.wait_until_succeeds(f"test $({CLOSES}) -gt {closes0}", timeout=300)
-    t_close = now()
-    host.succeed("runuser -u jonathan -- lane-git reapply && runuser -u jonathan -- lane-git pull")
-    host.succeed(f"test -e {CO}/broker/server.py")
-    n0 = int(scraper.succeed("systemctl show -P NRestarts scraper-http.service").strip())
-    # A crash, not a stop: the unit's own Restart=always brings it back.
-    scraper.succeed("systemctl kill -s KILL scraper-http.service")
-    host.wait_until_succeeds("curl -fsS -m 5 http://127.0.0.1:8123/health | grep -q '\"stale\": false'",
-                             timeout=60)
-    t_new = now()
-    n1 = int(scraper.succeed("systemctl show -P NRestarts scraper-http.service").strip())
-    say(f"T2d: scraper-http restarted by Restart= (NRestarts {n0} -> {n1}), on the pulled code "
-        f"{t_new - t_close:.1f}s after the run's first session closed (it sleeps {long_s}s)")
-    assert n1 == n0 + 1, f"T2d: scraper-http must come back through its own Restart= ({n0} -> {n1})"
-    assert t_new - t_close < long_s - 5, \
-        f"T2d: the new scraper was up only {t_new - t_close:.1f}s in; the run's second open may predate it"
-    host.succeed("test \"$(cat /var/log/switchover/legacy-mcp2.inflight)\" = 1")
-    r = wait_req("t2d-reopen")
-    # The run used the OLD guest code: only the new run-agent.sh logs a
-    # protocol line, and new code would also have sent a run_id.
-    agent.fail(f"journalctl -t research-agent -o cat | grep -q 'run-agent: protocol=.* run={rid}$'")
-    assert r.get("mode") == "legacy", f"T2d: {r}"
-    assert r["ok"], f"T2d: the old shim's new session on the restarted scraper failed: {r}"
-    # The failure that would otherwise read as success: a 200 on the open
-    # with the artifact lost. It must be pullable via /artifacts/<run id>.
-    assert r.get("artifacts", 0) >= 1, f"T2d: the run's screenshot artifact did not reach the host: {r}"
-    host.succeed("systemctl stop lane-legacy-mcp2.service")
 
 # ---------------------------------------------------------------- End
 with subtest("End: aggregate"):
@@ -687,11 +798,11 @@ with subtest("End: aggregate"):
         mine = [r for r in rs if r["step"] == s]
         lat = sorted(r["t1"] - r["t0"] for r in mine)
         waits = [r["t_lock"] - r["t0"] for r in mine if "t_lock" in r]
-        say(f"{s:5} calls={len(mine):3} failed={sum(1 for r in mine if not r['ok'] and not xfail(r))}"
-            f" xfail={sum(1 for r in mine if xfail(r))}"
+        say(f"{s:12} calls={len(mine):3} failed={sum(1 for r in mine if failed(r))}"
+            f" xfail={sum(1 for r in mine if xfail(r))} serveout-gap={sum(1 for r in mine if serveout_gap(r))}"
             f" latency p50={lat[len(lat) // 2]:.1f}s max={lat[-1]:.1f}s"
             f" lock-wait max={max(waits, default=0):.1f}s")
         assert max(waits, default=0) < 1800, f"{s}: a call waited past the 1800 s lock bound"
-    failed = [r for r in rs if not r["ok"] and not xfail(r)]
-    say(f"total calls={len(rs)} failed={len(failed)}")
-    assert not failed, json.dumps(failed[:5])
+    bad = [r for r in rs if failed(r)]
+    say(f"total calls={len(rs)} failed={len(bad)} serveout-gap={sum(1 for r in rs if serveout_gap(r))}")
+    assert not bad, json.dumps(bad[:5])

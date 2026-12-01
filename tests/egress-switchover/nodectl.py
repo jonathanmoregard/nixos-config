@@ -5,11 +5,19 @@ to the shared 9p directory /var/lib/lane-nodectl; this daemon carries it out:
 
   agent    stop:  sshd down, every `agent` process killed (a power-off: an
                   undrained restart kills in-flight calls, as in prod);
-           start: switch into the specialisation the host asked for (the
-                  guest the host's `current` runner would boot), then sshd.
+           start: mount the source the host's `current` runner shares
+                  at /workspace, switch into the specialisation of the
+                  host phase's era (the guest that runner would boot),
+                  then sshd.
   scraper  stop:  scraper-http and sshd down;
-           start: both up again, so scraper-http loads the code on its share
-                  (the scraper guest is the same in every phase).
+           start: mount the scraper/ source the host's `current` runner
+                  shares at /workspace/scraper (the scraper guest is
+                  otherwise the same in every phase), then both up again,
+                  so scraper-http loads it.
+
+The source comes with the request (vmctl.py reads it off the runner being
+started), so a guest sees new code only when it "boots", i.e. at its roll,
+and exactly the store path microvm.nix would hand virtiofsd.
 """
 from __future__ import annotations
 
@@ -21,6 +29,7 @@ import time
 
 D = "/var/lib/lane-nodectl"
 PHASE = "/run/lane-node/phase"
+ERA = "/run/lane-node/era"
 
 
 def log(msg: str) -> None:
@@ -35,26 +44,50 @@ def sh(*argv: str, check: bool = True) -> int:
     return rc
 
 
-def phase() -> str:
+def read(path: str) -> str:
     try:
-        with open(PHASE) as f:
+        with open(path) as f:
             return f.read().strip()
     except OSError:
         return "parent"
 
 
-def converge(role: str, op: str, want: str) -> None:
+def phase() -> str:
+    return read(PHASE)
+
+
+def write(path: str, value: str) -> None:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(value + "\n")
+
+
+def mount_src(src: str, target: str) -> None:
+    """Bind `src` read-only at `target`, replacing whatever was there."""
+    os.makedirs(target, exist_ok=True)
+    for _ in range(8):  # an earlier boot's bind, possibly stacked
+        if not os.path.ismount(target):
+            break
+        sh("umount", "-l", target, check=False)
+    sh("mount", "--bind", src, target)
+    sh("mount", "-o", "remount,bind,ro", target)
+
+
+def converge(role: str, op: str, want: str, src: str | None) -> None:
     if role == "agent":
         if op == "stop":
             sh("systemctl", "stop", "sshd.service", check=False)
             sh("pkill", "-KILL", "-u", "agent", check=False)
             sh("loginctl", "terminate-user", "agent", check=False)
             return
-        if phase() != want:
-            sh(f"/run/booted-system/specialisation/{want}/bin/switch-to-configuration", "test")
-            os.makedirs(os.path.dirname(PHASE), exist_ok=True)
-            with open(PHASE, "w") as f:
-                f.write(want + "\n")
+        if not src:
+            raise RuntimeError("start without a workspace source")
+        mount_src(src, "/workspace")
+        era = want.split("-")[0]  # <era>-<code>, or base
+        if read(ERA) != era:
+            sh(f"/run/booted-system/specialisation/{era}/bin/switch-to-configuration", "test")
+            write(ERA, era)
+        write(PHASE, want)
         # A booted guest without the scraper-token share has no /etc/scraper
         # at all; the switch leaves the unmounted mount point behind.
         if os.path.isdir("/etc/scraper") and not os.path.ismount("/etc/scraper"):
@@ -67,6 +100,10 @@ def converge(role: str, op: str, want: str) -> None:
         if op == "stop":
             sh("systemctl", "stop", "scraper-http.service", "sshd.service", check=False)
             return
+        if not src:
+            raise RuntimeError("start without a workspace source")
+        mount_src(src, "/workspace/scraper")
+        write(PHASE, want)
         sh("systemctl", "start", "scraper-http.service", "sshd.service")
 
 
@@ -84,7 +121,7 @@ def main() -> None:
             log(f"request {want}")
             state = "up" if want["op"] == "start" else "down"
             try:
-                converge(role, want["op"], want["phase"])
+                converge(role, want["op"], want["phase"], want.get("src"))
             except Exception as e:
                 state = f"failed {type(e).__name__}: {e}"
             have = {"seq": last, "state": state, "phase": phase()}

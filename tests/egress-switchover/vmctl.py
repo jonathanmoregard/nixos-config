@@ -8,7 +8,9 @@ of booting a microVM, they drive the test node that plays it over a shared
 node):
 
   start  ask the node to come up in the specialisation matching the host's
-         current one (/etc/lane/phase), wait for it, wait for what the roll
+         current one (/etc/lane/phase) with the source the runner it would
+         boot shares (`current`'s virtiofs `workspace` source, i.e. the
+         store path microvm.nix hands virtiofsd), wait for it, wait for what the roll
          and the MCP see of a booted VM (sshd banner on the hostfwd port, or
          the scraper's /health), send READY=1 and stay as the main process;
   stop   ask the node to go down (sshd and every agent process gone, as on
@@ -33,11 +35,11 @@ def log(msg: str) -> None:
     print(f"lane-vmctl: {msg}", flush=True)
 
 
-def request(d: str, op: str, phase: str, timeout: float) -> None:
+def request(d: str, op: str, phase: str, timeout: float, src: str | None = None) -> None:
     seq = time.time_ns()
     tmp = os.path.join(d, ".want.tmp")
     with open(tmp, "w") as f:
-        json.dump({"seq": seq, "op": op, "phase": phase}, f)
+        json.dump({"seq": seq, "op": op, "phase": phase, "src": src}, f)
     os.replace(tmp, os.path.join(d, "want"))
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -91,7 +93,12 @@ def main() -> None:
     if op == "stop":
         request(d, "stop", phase, 120)
         return
-    request(d, "start", phase, 240)
+    # What the runner being started shares as /workspace (agent) or
+    # /workspace/scraper (scraper): the code that VM boots with.
+    with open(f"/var/lib/microvms/{vm}/current/share/microvm/virtiofs/workspace/source") as f:
+        src = f.read().strip()
+    log(f"{vm} boots with workspace source {src}")
+    request(d, "start", phase, 240, src)
     while not probe(vm):
         time.sleep(1)
     log(f"{vm} reachable; READY")

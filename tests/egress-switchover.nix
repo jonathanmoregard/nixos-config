@@ -1,18 +1,30 @@
 # vm-egress-switchover: the egress-broker switchover, end to end
 # (research-agent docs/egress-broker.md §12.5, research-agent#41).
 #
+# Code arrives as in production since #432: research-agent is a pinned store
+# path (pkgs.research-agent-mcp.src), and a code step is a SWITCH into a
+# configuration built from another pin (§12.5, store-pinned lane spec). The
+# host's specialisations are named <era>-<code>: era base (pre-nixos-A) /
+# expand / contract, code old (research-agent-old) / new (research-agent-new)
+# / new2 (new plus one line outside broker/ and scraper/). Each one is the
+# same modules with `nixpkgs.pkgs` extended by the production overlay
+# (overlays/source-mcp-servers.nix) fed that pin, so the specialisations
+# differ in the src pin only.
+#
 # Four nodes, no external network:
 #   host      plays dellan: the real research-agent-microvm.nix, scraper-microvm.nix,
-#             research-broker.nix and research-vm-roll.nix in specialisations
-#             base (pre-nixos-A) / expand / contract, the real microvm@ units
-#             (only their ExecStart/ExecStop replaced), the research-agent
-#             checkout as a git repo with a bare origin, and two load generators
-#             that call the real mcp_server.server _run_agent inside _vm_lock.
+#             research-broker.nix and research-vm-roll.nix, the real microvm@ units
+#             (only their ExecStart/ExecStop replaced), and MCP processes spawned
+#             through the specialisation's real research-agent-mcp wrapper, each
+#             calling the packaged mcp_server.server _run_agent inside _vm_lock
+#             (loadgen.py, via sitecustomize.py).
 #   agent     plays the research VM: the guest's own egress module per phase,
 #             sshd, user agent, bubblewrap, the real run-agent.sh and shims from
-#             the checkout; `claude` is research-agent's tests/e2e/fake_agent.py.
-#   scraper   plays the scraper VM: the real scraper/server.py from the checkout
-#             with Playwright + chromium and the real scraper-egress.nix.
+#             the phase's pinned source at /workspace; `claude` is research-agent's
+#             tests/e2e/fake_agent.py.
+#   scraper   plays the scraper VM: the real scraper/server.py from the phase's
+#             pinned source with Playwright + chromium and the real
+#             scraper-egress.nix.
 #   upstream  plays the internet: dnsmasq + one HTTPS stub (test CA) for Exa,
 #             Tavily, eBay, Tradera, IKEA, shop.test and canary.test.
 #
@@ -23,13 +35,14 @@
 #
 # A microVM restart is emulated: microvm@<vm>'s ExecStop/ExecStart (vmctl.py)
 # ask the matching node (nodectl.py) to power off (sshd down, agent processes
-# killed) or to come up in the specialisation matching the host's own. Every
-# other line of those units is microvm.nix's, so T1 tests the real
-# restartTriggers / X-RestartIfChanged.
+# killed) or to come up in the specialisation matching the host's own, with
+# that specialisation's pinned source mounted. Every other line of those units
+# is microvm.nix's, so T1 tests the real restartTriggers / X-RestartIfChanged.
 #
 # Shared state between nodes uses virtiofs directories under the driver's
-# $SHARED_DIR/lane (one virtiofsd per VM over the same build-host directory): the checkout (host rw, agent /workspace ro and /out rw,
-# scraper /workspace/scraper ro), the scraper bearer, and the two control dirs.
+# $SHARED_DIR/lane (one virtiofsd per VM over the same build-host directory):
+# the reports dir (host rw, agent /out rw), the scraper bearer, and the two
+# control dirs.
 #
 # The research-agent-new pin carries tests/e2e/fake_agent.py (since
 # 1975ae0), so the lane builds from the pins alone. Only a local run
@@ -40,6 +53,45 @@
 let
   lib = pkgs.lib;
   inherit (inputs) microvm researchAgentOld researchAgentNew;
+
+  # research-agent-mcp (wrapper, venv, src, hasBroker) built from a pin by
+  # the production overlay itself.
+  withPin = pin: pkgs.extend (final: prev: {
+    inherit ((import ../overlays/source-mcp-servers.nix {
+      inherit (inputs) pyproject-nix uv2nix pyproject-build-systems gdocs-review-mcp-src claude-config-src;
+      research-agent-src = pin;
+    }) final prev) research-agent-mcp;
+  });
+  pkgsOld = withPin researchAgentOld;
+  pkgsNew = withPin researchAgentNew;
+  # code2: the new pin plus one line outside broker/ and scraper/. Its
+  # wrapper and venv are new's; only the source the broker and both guests
+  # load differs, which is all a bump changes for them.
+  pkgsNew2 = pkgsNew.extend (final: prev: {
+    research-agent-mcp = prev.research-agent-mcp.override {
+      src = prev.runCommand "research-agent-src" { } ''
+        cp -r ${prev.research-agent-mcp.src} "$out"
+        chmod -R u+w "$out"
+        printf '\n<!-- vm-egress-switchover code2 -->\n' >> "$out/README.md"
+      '';
+    };
+  });
+  pkgsFor = { old = pkgsOld; new = pkgsNew; new2 = pkgsNew2; };
+  srcOf = code: pkgsFor.${code}.research-agent-mcp.src;
+
+  # The (era x code) configurations the timeline visits.
+  phases = {
+    base = { era = "base"; code = "old"; };
+    expand-old = { era = "expand"; code = "old"; };
+    expand-new = { era = "expand"; code = "new"; };
+    expand-new2 = { era = "expand"; code = "new2"; };
+    contract-new = { era = "contract"; code = "new"; };
+    contract-old = { era = "contract"; code = "old"; };
+  };
+  # The agent node's specialisation per era, and the host phase whose guest
+  # config it copies (the guest is the same for every code of an era: code
+  # reaches the VM as its /workspace share, not in its toplevel).
+  eraPhase = { base = "base"; expand = "expand-old"; contract = "contract-new"; };
 
   # jonathan on the lane host; the agent and scraper guests take theirs from it.
   uid = 1000;
@@ -184,140 +236,76 @@ let
       });
   };
 
-  phaseModule = phase: {
-    environment.etc."lane/phase".text = phase;
-  };
-
   rollTimings = {
     researchAgent.roll.scraperQuietSeconds = 20;
     researchAgent.roll.readyTimeoutSeconds = 120;
   };
 
-  hostSpecs = {
-    base = {
-      imports = [
-        ../modules/nixos/research-agent-microvm.nix
-        ../modules/nixos/scraper-microvm.nix
-        preALegacyOption
-        laneVmUnits
-        (phaseModule "base")
-      ];
-      microvm.vms.research-agent.config = {
-        disabledModules = [ realEgress ];
-        imports = [ preAEgress ];
-      };
+  # One host specialisation per phase: the era's modules, and pkgs whose
+  # research-agent-mcp is built from the phase's code pin. /etc/lane/mcp
+  # names the wrapper a session spawned in this phase runs, as
+  # modules/nixos/claude-mcp-servers.nix registers it.
+  hostSpec = name: { era, code }: {
+    imports = [
+      ../modules/nixos/research-agent-microvm.nix
+      ../modules/nixos/scraper-microvm.nix
+      laneVmUnits
+    ] ++ (if era == "base" then [ preALegacyOption ] else [
+      ../modules/nixos/research-broker.nix
+      ../modules/nixos/research-vm-roll.nix
+      rollTimings
+    ]);
+    nixpkgs.pkgs = lib.mkForce pkgsFor.${code};
+    environment.etc."lane/phase".text = name;
+    environment.etc."lane/mcp".text = "${pkgsFor.${code}.research-agent-mcp}/bin/research-agent-mcp";
+    environment.etc."lane/src".text = "${srcOf code}";
+  } // lib.optionalAttrs (era == "base") {
+    microvm.vms.research-agent.config = {
+      disabledModules = [ realEgress ];
+      imports = [ preAEgress ];
     };
-    expand = {
-      imports = [
-        ../modules/nixos/research-agent-microvm.nix
-        ../modules/nixos/scraper-microvm.nix
-        ../modules/nixos/research-broker.nix
-        ../modules/nixos/research-vm-roll.nix
-        laneVmUnits
-        rollTimings
-        (phaseModule "expand")
-      ];
-      researchAgent.legacyPaths = true;
-    };
-    contract = {
-      imports = [
-        ../modules/nixos/research-agent-microvm.nix
-        ../modules/nixos/scraper-microvm.nix
-        ../modules/nixos/research-broker.nix
-        ../modules/nixos/research-vm-roll.nix
-        laneVmUnits
-        rollTimings
-        (phaseModule "contract")
-      ];
-      researchAgent.legacyPaths = false;
-    };
+  } // lib.optionalAttrs (era != "base") {
+    researchAgent.legacyPaths = era == "expand";
   };
 
-  # The load generator, under the file name protocheck recognises.
-  bootstrap = pkgs.writeText "research-agent-mcp-bootstrap.py"
-    (builtins.readFile ./egress-switchover/loadgen.py);
-  harnessPython = pkgs.python3.withPackages (ps: [ ps.curl-cffi ]);
-  # server.py imports FastMCP at module level only to register its tools;
-  # the load generator calls _run_agent directly, so the MCP transport is
-  # never used. nixpkgs ships mcp 2.x (FastMCP renamed), research-agent pins
-  # mcp 1.x through uv: a stand-in that registers nothing and cannot run.
-  mcpStub = pkgs.writeTextDir "mcp/server/fastmcp.py" ''
-    class FastMCP:
-        def __init__(self, *args, **kwargs):
-            pass
-
-        def tool(self, *args, **kwargs):
-            return lambda fn: fn
-
-        def run(self, *args, **kwargs):
-            raise RuntimeError("vm-egress-switchover: no MCP transport in the load generator")
-  '';
+  # The lane's half of an MCP process (sitecustomize.py + loadgen.py), on
+  # PYTHONPATH of the wrapper's final process.
+  laneHook = pkgs.linkFarm "lane-mcp-hook" [
+    { name = "sitecustomize.py"; path = ./egress-switchover/sitecustomize.py; }
+    { name = "lane_loadgen.py"; path = ./egress-switchover/loadgen.py; }
+  ];
+  # lane-mcp <name> [keyless]: a session's MCP process, spawned through
+  # the wrapper of the specialisation the host is in NOW, as a pane does.
+  # It keeps that wrapper (and its code) for life, across later switches.
+  # The wrapper's own exports and the bootstrap's /run/agenix reads supply
+  # everything; only HOME/USER/PATH and the hook come from here.
+  # `keyless`: the stand-in for an MCP spawned while nixos-B's wrapper
+  # exports no keys (loadgen.py drops the 8 keyed values).
   laneMcp = pkgs.writeShellScriptBin "lane-mcp" ''
     set -eu
-    name=$1 root=$2
-    # `keyless`: an MCP spawned while nixos-B's wrapper exports no keys
-    # (the lane has no wrapper; this is its stand-in for that spawn).
-    keys=(${lib.concatMapStringsSep " " (n: "--setenv=${keyEnv.${n}}=${keyValue n}") keyNames})
-    if [ "''${3:-}" = keyless ]; then keys=(); fi
+    name=$1
+    mcp=$(cat /etc/lane/mcp)
     install -d -m 0755 /run/lane-ctl "/run/lane-ctl/$name.req"
     exec systemd-run --unit="lane-$name" --uid=jonathan --gid=users \
       -p WorkingDirectory=/home/jonathan \
       --setenv=HOME=/home/jonathan --setenv=USER=jonathan \
       --setenv=XDG_RUNTIME_DIR=/run/user/${toString uid} \
       --setenv=PATH=${lib.makeBinPath [ pkgs.openssh pkgs.coreutils pkgs.util-linux ]} \
-      "''${keys[@]}" \
-      --setenv=CLAUDE_CODE_OAUTH_TOKEN=lane-oauth-token \
-      --setenv=RESEARCH_SSH_KEY=/home/jonathan/.ssh/lane_key \
-      --setenv=RESEARCH_ACTIVITY_FILE=/run/research-agent/active \
-      --setenv=RESEARCH_SLOTS=2 \
-      --setenv=RESEARCH_REPORTS_DIR=/home/jonathan/Repos/research-agent/reports \
-      --setenv=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
-      --setenv=PYTHONPATH=${mcpStub} \
-      ${harnessPython}/bin/python3 ${bootstrap} --name "$name" --root "$root"
+      --setenv=PYTHONPATH=${laneHook} \
+      --setenv=LANE_LOADGEN="$name" \
+      --setenv=LANE_KEYLESS="''${2:-}" \
+      "$mcp"
   '';
 
-  # The checkout as a git repo: commit 1 = research-agent-old pushed and
-  # cloned; commit 2 = research-agent-new pushed to origin, pulled at T2.
-  laneGit = pkgs.writeShellApplication {
-    name = "lane-git";
-    runtimeInputs = [ pkgs.git pkgs.coreutils pkgs.findutils ];
-    text = ''
-      export HOME=/home/jonathan
-      CO=/home/jonathan/Repos/research-agent
-      WORK=/var/lib/lane-git/work
-      ORIGIN=/var/lib/lane-git/origin.git
-      commit_tree() {  # replace the work tree's content with $1, commit as $2
-        (cd "$WORK" && git rm -rq --ignore-unmatch . && find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +)
-        cp -r "$1"/. "$WORK"/
-        chmod -R u+w "$WORK"
-        (cd "$WORK" && git add -A && git commit -qm "$2" && git push -q origin HEAD:main)
-      }
-      case "$1" in
-        setup)
-          git config --global user.name lane
-          git config --global user.email lane@lane.test
-          git config --global init.defaultBranch main
-          git init -q --bare "$ORIGIN"
-          git clone -q "$ORIGIN" "$WORK"
-          commit_tree ${researchAgentOld} "commit 1 (research-agent-old)"
-          git clone -q "$ORIGIN" "$CO"
-          commit_tree ${researchAgentNew} "commit 2 (research-agent-new)"
-          ;;
-        noop)
-          (cd "$WORK" && printf '\n# lane no-op change\n' >> broker/server.py \
-            && git commit -qam "no-op under broker/" && git push -q origin HEAD:main)
-          ;;
-        revert)
-          (cd "$WORK" && git revert --no-edit HEAD~2..HEAD >/dev/null && git push -q origin HEAD:main)
-          ;;
-        reapply)
-          (cd "$WORK" && git revert --no-edit HEAD~2..HEAD >/dev/null && git push -q origin HEAD:main)
-          ;;
-        pull)
-          git -C "$CO" pull -q --ff-only
-          ;;
-      esac
-    '';
+  # What agenix decrypts on dellan for the wrapper (overlays/research-agent-mcp.nix
+  # `secretPaths`, plus the host-to-VM key it points RESEARCH_SSH_KEY at),
+  # owned by jonathan as there. The 8 keyed values are the test keys; the
+  # rest only have to be readable.
+  wrapperSecrets = (lib.genAttrs keyNames keyValue) // {
+    "anthropic-api-key" = "lane-anthropic";
+    "openai-api-key" = "lane-openai";
+    "lakera-api-key" = "lane-lakera";
+    "claude-token" = "lane-oauth-token";
   };
 
   # The fake LLM: research-agent's own e2e stand-in, on PATH as `claude`.
@@ -394,7 +382,7 @@ pkgs.testers.runNixOSTest {
     };
 
     virtualisation.sharedDirectories = {
-      checkout = share true ''"$SHARED_DIR"/lane/research-agent'' "/home/jonathan/Repos/research-agent";
+      reports = share true ''"$SHARED_DIR"/lane/reports'' "/home/jonathan/Repos/research-agent/reports";
       bearer = share true ''"$SHARED_DIR"/lane/bearer'' "/var/lib/scraper-bearer";
       ctlagent = share true ''"$SHARED_DIR"/lane/ctl-agent'' "/var/lib/lane-vmctl/research-agent";
       ctlscraper = share true ''"$SHARED_DIR"/lane/ctl-scraper'' "/var/lib/lane-vmctl/scraper";
@@ -430,8 +418,10 @@ pkgs.testers.runNixOSTest {
       scraper-ssh = { port = 2225; to = "${ip.scraperSlirp}:22"; };
       scraper-api = { port = 8123; to = "${ip.scraperSlirp}:8000"; };
     } // {
-      # Test credentials where agenix would decrypt them; the persisted VM
-      # host key where research-agent-microvm.nix's share expects it.
+      # Test credentials where agenix would decrypt them (/run/lane-secrets
+      # for the modules' age.secrets.*.path, /run/agenix for the wrapper's
+      # bootstrap, which reads fixed paths); the persisted VM host key where
+      # research-agent-microvm.nix's share expects it.
       lane-secrets = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
@@ -440,35 +430,39 @@ pkgs.testers.runNixOSTest {
           ${lib.concatMapStringsSep "\n" (n: "printf %s '${keyValue n}' > /run/lane-secrets/${n}") keyNames}
           install -m 0400 ${fixtures}/client /run/lane-secrets/research-agent-host-key
           chmod 0400 /run/lane-secrets/*
+          install -d -m 0755 /run/agenix
+          ${lib.concatStringsSep "\n" (lib.mapAttrsToList (n: v:
+            "printf %s '${v}' > /run/agenix/${n}") wrapperSecrets)}
+          install -m 0400 ${fixtures}/client /run/agenix/research-agent-host-key
+          chown jonathan:users /run/agenix/*
+          chmod 0400 /run/agenix/*
           install -d -m 0700 /var/lib/research-agent/vm-ssh
           install -m 0600 ${fixtures}/agent_host /var/lib/research-agent/vm-ssh/ssh_host_ed25519_key
           install -m 0644 ${fixtures}/agent_host.pub /var/lib/research-agent/vm-ssh/ssh_host_ed25519_key.pub
-          install -d -o jonathan -g users -m 0700 /home/jonathan/.ssh
-          install -o jonathan -g users -m 0600 ${fixtures}/client /home/jonathan/.ssh/lane_key
         '';
       };
     };
     systemd.tmpfiles.rules = [
       "d /home/jonathan/Repos 0755 jonathan users -"
+      "d /home/jonathan/Repos/research-agent 0755 jonathan users -"
       "d /home/jonathan/.cache 0755 jonathan users -"
       "d /home/jonathan/.cache/research-agent 0700 jonathan users -"
       "d /run/research-agent 0755 jonathan users -"
       "d /var/lib/research-agent/tool-cache 0777 jonathan users -"
-      "d /var/lib/lane-git 0755 jonathan users -"
       "d /var/log/switchover 0755 jonathan users -"
       "d /run/lane-ctl 0755 root root -"
     ];
     environment.systemPackages = [
-      laneMcp laneGit pkgs.git pkgs.jq pkgs.curl pkgs.openssh harnessPython
+      laneMcp pkgs.jq pkgs.curl pkgs.openssh
     ];
     environment.etc."lane/phase".text = lib.mkDefault "parent";
 
-    specialisation = lib.mapAttrs (_: c: { configuration = c; }) hostSpecs;
+    specialisation = lib.mapAttrs (n: p: { configuration = hostSpec n p; }) phases;
   };
 
   nodes.agent = { nodes, pkgs, ... }:
     let
-      guestOf = p: nodes.host.specialisation.${p}.configuration.microvm.vms.research-agent.config.config;
+      guestOf = era: nodes.host.specialisation.${eraPhase.${era}}.configuration.microvm.vms.research-agent.config.config;
       g = guestOf "base";
       hasTokenShare = p: lib.any (s: s.tag == "scraper-token") (guestOf p).microvm.shares;
       laneSpec = p: {
@@ -499,10 +493,11 @@ pkgs.testers.runNixOSTest {
       # phase switch never swaps firewall backends at runtime.
       networking.nftables.enable = true;
 
-      # The research VM's shares, over virtiofs from the same host directories.
+      # The research VM's shares, over virtiofs from the same host
+      # directories. /workspace is not one: nodectl bind-mounts the store
+      # path the booting runner shares (the test VMs see the build store).
       virtualisation.sharedDirectories = {
-        workspace = share false ''"$SHARED_DIR"/lane/research-agent'' "/workspace";
-        out = share true ''"$SHARED_DIR"/lane/research-agent/reports'' "/out";
+        out = share true ''"$SHARED_DIR"/lane/reports'' "/out";
         nodectl = share true ''"$SHARED_DIR"/lane/ctl-agent'' "/var/lib/lane-nodectl";
       };
       # The bearer share exists on the "hypervisor" in every phase; a phase
@@ -543,7 +538,7 @@ pkgs.testers.runNixOSTest {
         lib.filter (p: !(lib.elem (lib.getName p) [ "claude-code" "codex" ])) g.environment.systemPackages
         ++ [ fakeClaude pkgs.curl pkgs.dig pkgs.procps ];
 
-      specialisation = lib.genAttrs [ "base" "expand" "contract" ] (p: { configuration = laneSpec p; });
+      specialisation = lib.mapAttrs (era: _: { configuration = laneSpec era; }) eraPhase;
     };
 
   nodes.scraper = { nodes, pkgs, ... }:
@@ -563,7 +558,6 @@ pkgs.testers.runNixOSTest {
       networking.firewall.allowedTCPPorts = gs.networking.firewall.allowedTCPPorts;
 
       virtualisation.sharedDirectories = {
-        scrapercode = share false ''"$SHARED_DIR"/lane/research-agent/scraper'' "/workspace/scraper";
         bearer = share false ''"$SHARED_DIR"/lane/bearer'' "/etc/scraper";
         nodectl = share true ''"$SHARED_DIR"/lane/ctl-scraper'' "/var/lib/lane-nodectl";
       };
@@ -615,8 +609,9 @@ pkgs.testers.runNixOSTest {
     };
 
   testScript = ''
+    # The research-agent source of each code pin (pkgs.research-agent-mcp.src).
+    LANE_SRCS = ${builtins.toJSON (lib.mapAttrs (code: _: "${srcOf code}") pkgsFor)}
     LANE = ${builtins.toJSON {
-      old = "${researchAgentOld}";
       # The 8 exact values: T5/T5b grep for these, never for the bare
       # LANEKEY- prefix, which fake_agent.py itself carries as KEY_MARK
       # and so sits in the checkout the agent mounts as /workspace (b10).

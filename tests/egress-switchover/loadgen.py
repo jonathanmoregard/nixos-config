@@ -1,24 +1,36 @@
 """vm-egress-switchover load generator: a research-agent MCP process, minus MCP.
 
-Installed under the file name `research-agent-mcp-bootstrap.py`, so the
-host's research-mcp-protocheck (gate G3) counts it as an MCP process exactly
-like the real wrapper's bootstrap. It imports the REAL `mcp_server.server`
-from --root (commit 1's copy for legacy-mcp, the live checkout for new-mcp),
-writes the G3 protocol marker the way server.main() does when the code has
-it, and loops N workers, each doing what research() does for one call:
+Runs INSIDE the real wrapper's process. lane-mcp spawns the current
+specialisation's research-agent-mcp wrapper (its exports, its bootstrap's
+dumpability and /run/agenix reads, its packaged venv), and the lane's
+sitecustomize.py hands the bootstrap's runpy.run_module("mcp_server.server")
+to main() here instead, so `mcp_server.server` is that pin's packaged module,
+imported as a module, never a copy; G3's research-mcp-protocheck sees the
+real bootstrap in argv. main() writes the G3 protocol marker the way
+server.main() does when the code has it, and loops N workers, each doing
+what research() does for one call:
 
     report.touch(); with _vm_lock(...): _run_agent(prompt, id, "normal")
 
-so the slot lock, broker registration, the ssh dial, its retries and the
-egress-mode choice are all the real code. The injection scanner is not run
-(out of scope; it needs external APIs). Results: one JSON line per call to
-/var/log/switchover/<name>.jsonl, closed fields only.
+so the slot lock, broker registration, the guest probe, the ssh dial, its
+retries and the egress-mode choice are all the real code. Not run: the MCP
+stdio layer and the injection scanner (it needs external vendors, so every
+research() here would end in a scanner reject). Results: one JSON line per
+call to /var/log/switchover/<name>.jsonl, closed fields only.
 
+Configuration (environment, set by lane-mcp):
+  LANE_LOADGEN   this MCP's name
+  LANE_KEYLESS   `keyless`: drop the 8 keyed values the wrapper exported, the
+                 stand-in for an MCP spawned while nixos-B's wrapper exports
+                 none
 Control files (written by the testScript, root-owned, readable by all):
   /run/lane-ctl/step            current timeline step label, stamped per call
   /run/lane-ctl/<name>.pause    present: workers finish their call and idle
   /run/lane-ctl/<name>.req/*    one-shot extra calls: a JSON plan per file;
                                 result lines carry `"req": <file name>`
+Report: /var/log/switchover/<name>.env.json, which of the 8 keys this process
+holds. Read here, not from /proc/<pid>/environ: the bootstrap sets them after
+exec in a non-dumpable process, so that file never shows them.
 """
 from __future__ import annotations
 
@@ -37,6 +49,9 @@ import uuid
 from pathlib import Path
 
 CTL = Path("/run/lane-ctl")
+# The legacy protocol's 8 keys, by the wrapper's variable names.
+KEY_VARS = ("EXA_API_KEY", "TAVILY_API_KEY", "EUIPO_CLIENT_ID", "EUIPO_CLIENT_SECRET",
+            "EBAY_CLIENT_ID", "EBAY_CLIENT_SECRET", "TRADERA_APP_ID", "TRADERA_APP_KEY")
 VARIANTS = ["exa", "ikea", "ebay", "browse", "intercept"]
 RESULT_RE = re.compile(r"^RESULT (\S+) (\S+)(?: (\S+))?$", re.M)
 MODE_RE = re.compile(r"^MODE (\S+)$", re.M)
@@ -51,14 +66,17 @@ def plan_prompt(plan: dict) -> str:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--name", required=True)
-    ap.add_argument("--root", required=True)
-    ap.add_argument("--workers", type=int, default=2)
-    args = ap.parse_args()
+    args = argparse.Namespace(name=os.environ["LANE_LOADGEN"], workers=2)
+    if os.environ.get("LANE_KEYLESS") == "keyless":
+        for var in KEY_VARS:
+            os.environ.pop(var, None)
+    keyed = sorted(v for v in KEY_VARS if os.environ.get(v, "").startswith("LANEKEY-"))
+    Path(f"/var/log/switchover/{args.name}.env.json").write_text(json.dumps(
+        {"keys": len(keyed), "keyed": keyed,
+         "provider_token": bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))},
+        sort_keys=True) + "\n")
 
-    sys.path.insert(0, args.root)
-    from mcp_server import server  # the real module under test
+    from mcp_server import server  # the packaged module under test
     try:
         from mcp_server import mcp_marker  # new code only (G3 marker)
     except ImportError:
