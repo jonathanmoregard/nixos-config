@@ -241,6 +241,7 @@
       overlays = [
         (import ./overlays/beeper.nix)
         (import ./overlays/auphonic-cli.nix)
+        (import ./overlays/lumo.nix)
         (import ./overlays/signal-expiry.nix)
         (import ./overlays/sandbox-runtime.nix)
         # `pkgs.dcg` — the destructive-command guard the Claude Code hook
