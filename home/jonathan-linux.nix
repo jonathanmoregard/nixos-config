@@ -409,6 +409,7 @@ in
     ./worktree-sweep.nix
     ./cargo-target-sweep.nix
     ./router-services.nix
+    ./meetily.nix
     ./claude-services.nix
     ./ai-client-config-sync.nix
     ./research-agent-mcp.nix
