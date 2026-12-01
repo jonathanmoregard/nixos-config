@@ -24,81 +24,36 @@
 #   - keys arrive as files in $CREDENTIALS_DIRECTORY, one per agenix secret
 #     below, under the secret's own name. Never env, never argv, never the
 #     store: PID 1 reads /run/agenix/* as root at start;
-#   - code is the live checkout (same deploy path as the MCP server and the
-#     scraper: the 30-min `git pull --ff-only`), bind-mounted read-only at
-#     /run/rb/{broker,scraper}. Only those two dirs; never reports/, the one
-#     dir the research VM can write into the checkout;
+#   - code is `${src}`, the pinned research-agent source the MCP wrapper is
+#     built from (pkgs.research-agent-mcp.src), bind-mounted read-only at
+#     /run/rb/{broker,scraper}. Only those two dirs; never the rest of the
+#     tree;
 #   - the scraper bearer is re-read from /var/lib/scraper-bearer/token per
 #     request (readable under ProtectSystem=strict).
 #
-# Inert until the code exists: every unit carries ConditionPathExists on
-# broker/server.py, so a switch that lands before the research-agent PR
-# leaves the sockets unstarted instead of trigger-looping a service that
-# is skipped on every connection. (A socket whose service is skipped by a
-# condition re-triggers on the still-queued connection until it hits
-# TriggerLimitBurst and the socket itself fails.)
-#
-# Code lifecycle (§12.2), driven by research-broker-code.{path,service}:
-#   - first arrival: the pull creates broker/; the code-watch starts both
-#     sockets (ConditionPathExists alone would never re-evaluate);
-#   - change: the code-watch sends `systemctl reload` on every (debounced)
-#     change event and never judges the code itself. The broker's SIGHUP
-#     handler compares the digest of the code it loaded with the code on
-#     disk — one implementation, the broker's own (research-agent
-#     broker/digest.py) — and if they match keeps serving (a spurious
-#     event costs nothing). If they differ it persists its run registry to
-#     $STATE_DIRECTORY, stops accepting (new connections queue in the
-#     systemd-owned backlog), finishes in-flight requests and exits 0; the
-#     next connection starts the new code, which loads the registry.
-#     Root never executes or hashes checkout content here: the checkout is
-#     updated by an unattended pull, so anything root ran from it would be
-#     repo content running as root;
-#   - removal (a revert): the code-watch STOPS the sockets and the service.
-#     ConditionPathExists is evaluated only on start, so nothing else
-#     would take down sockets that are already listening with no code
-#     behind them.
+# Code lifecycle (research-agent docs/egress-broker.md §12.2). The code is
+# an immutable store path that changes only with a switch, so the switch
+# is the only event, and systemd already has a verb for each case:
+#   - presence: the units exist only when src ships broker/server.py
+#     (decided at evaluation, `hasBroker`); the switch that first ships it
+#     starts the sockets, a switch to a src without it (a pin revert, code⁻¹)
+#     stops and removes them. The service stop is a SIGTERM, which the
+#     broker always treats as a terminal stop: it serves its registered
+#     runs out (≤150 s), then drains;
+#   - change: a bump changes RESEARCH_BROKER_CODE_ROOT, so the unit changes
+#     and, with reloadIfChanged, the switch RELOADS it (SIGHUP) instead of
+#     restarting it. The broker compares realpath(RESEARCH_BROKER_CODE_LINK),
+#     which the activation script re-points at the new src, with the ROOT
+#     the running process was started with: equal is a no-op; different
+#     persists the run registry to $STATE_DIRECTORY, stops accepting (new
+#     connections queue in the systemd-owned backlog), finishes in-flight
+#     requests and exits 0; the next connection starts the new ExecStart,
+#     which loads the registry. ROOT comes from the unit, never from the
+#     link at start: a connection that socket-activates the old unit after
+#     the link moved would otherwise record the new src as its own.
 let
-  checkout = "/home/jonathan/Repos/research-agent";
-  entry = "${checkout}/broker/server.py";
-
-  # The code-watch (§12.2). Debounce first: a pull lands many files, and
-  # events that arrive while this runs are dropped, so it must look at
-  # the tree only once the pull has settled.
-  codeWatch = pkgs.writeShellApplication {
-    name = "research-broker-code";
-    runtimeInputs = with pkgs; [ coreutils systemd ];
-    text = ''
-      sleep 5
-      state() { systemctl show -P ActiveState "$1"; }
-      sockets=(research-broker.socket research-broker-admin.socket)
-
-      if [ ! -f ${entry} ]; then
-        for u in "''${sockets[@]}" research-broker.service; do
-          if [ "$(state "$u")" != inactive ]; then
-            echo "research-broker-code: ${entry} is gone; stopping the sockets and draining the service"
-            systemctl stop "''${sockets[@]}" research-broker.service
-            break
-          fi
-        done
-        exit 0
-      fi
-
-      for s in "''${sockets[@]}"; do
-        if [ "$(state "$s")" != active ]; then
-          echo "research-broker-code: code present; starting $s"
-          systemctl start "$s"
-        fi
-      done
-
-      # Only a running broker can be stale; an idle one starts on the new
-      # code at its next connection. Whether this change is a code change
-      # is the broker's call (its SIGHUP handler), not ours.
-      if [ "$(state research-broker.service)" = active ]; then
-        echo "research-broker-code: change under the code dirs; asking the broker to reload"
-        systemctl reload research-broker.service
-      fi
-    '';
-  };
+  src = pkgs.research-agent-mcp.src;
+  codeLink = "/etc/research-broker/code";
 
   # Stdlib server + curl_cffi for upstream HTTPS (Exa's WAF rejects stdlib
   # TLS fingerprints). Same package the research VM already ships.
@@ -117,14 +72,15 @@ let
     "tradera-app-id"
     "tradera-app-key"
   ];
-
-  inertWithoutCode = { ConditionPathExists = entry; };
 in
-{
+lib.mkIf pkgs.research-agent-mcp.hasBroker {
+  # What RESEARCH_BROKER_CODE_LINK names; re-pointed by every switch's
+  # activation, before the switch reloads the service.
+  environment.etc."research-broker/code".source = src;
+
   systemd.sockets.research-broker = {
     description = "research-broker VM listener (research VM reaches it as 10.0.2.2:8124)";
     wantedBy = [ "sockets.target" ];
-    unitConfig = inertWithoutCode;
     # Host loopback only. SLIRP turns the research VM's 10.0.2.2:8124 into
     # a connection to host 127.0.0.1:8124; nothing off-host can reach it.
     listenStreams = [ "127.0.0.1:8124" ];
@@ -137,7 +93,6 @@ in
   systemd.sockets.research-broker-admin = {
     description = "research-broker admin socket (run registration; host MCP server only)";
     wantedBy = [ "sockets.target" ];
-    unitConfig = inertWithoutCode;
     listenStreams = [ "/run/research-broker/admin.sock" ];
     socketConfig = {
       FileDescriptorName = "admin";
@@ -151,25 +106,31 @@ in
 
   systemd.services.research-broker = {
     description = "research-agent egress broker (keyed APIs + scraper proxy, per-run URL ledger)";
-    unitConfig = inertWithoutCode;
     # Inherit both listeners. Without Sockets=, a service only gets the fds
     # of the socket that shares its name.
     requires = [ "research-broker.socket" "research-broker-admin.socket" ];
     after = [ "research-broker.socket" "research-broker-admin.socket" ];
+    # A bump changes ROOT below, so the switch reloads (SIGHUP, handover)
+    # rather than restarting (SIGTERM, the terminal stop).
+    reloadIfChanged = true;
+    environment = {
+      RESEARCH_BROKER_CODE_LINK = codeLink;
+      RESEARCH_BROKER_CODE_ROOT = "${src}";
+    };
     serviceConfig = {
       Sockets = [ "research-broker.socket" "research-broker-admin.socket" ];
       # -I: isolated (no PYTHON* env, no user site, no script dir on
       # sys.path); the broker sets sys.path to exactly /run/rb/{broker,scraper}.
       # -B: no bytecode written (the code dirs are read-only anyway).
       ExecStart = "${python}/bin/python3 -I -B /run/rb/broker/server.py";
-      # Graceful reload (§12.2): the broker drains and exits 0, socket
-      # activation starts the new code on the next connection. Restart
-      # covers crashes only.
+      # Graceful reload (§12.2): on a code change the broker drains and
+      # exits 0, socket activation starts the new code on the next
+      # connection. Restart covers crashes only.
       ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
       Restart = "on-failure";
       RestartSec = "2s";
-      # The drain's bound: the longest upstream route (session/act, 165 s
-      # broker-side) plus margin. SIGTERM drains the same way.
+      # Above the terminal stop's run budget (150 s) plus the drain's grace
+      # and joins.
       TimeoutStopSec = 210;
       # runs.json, the run registry handed from the old process to the new
       # one across a reload (private to the dynamic user).
@@ -183,8 +144,8 @@ in
 
       ProtectHome = "tmpfs";
       BindReadOnlyPaths = [
-        "${checkout}/broker:/run/rb/broker"
-        "${checkout}/scraper:/run/rb/scraper"
+        "${src}/broker:/run/rb/broker"
+        "${src}/scraper:/run/rb/scraper"
       ];
 
       # Hardening (doc §2.2, plus what systemd-analyze still flagged).
@@ -223,31 +184,6 @@ in
       # with headroom (§2.5).
       MemoryMax = "1G";
       TasksMax = 64;
-    };
-  };
-
-  # Watch the two code dirs the broker loads from (broker/ and, for
-  # urlpolicy.py, scraper/). PathChanged on a directory also fires when it
-  # is created or renamed away. No PathExists=: with a oneshot it would
-  # re-trigger every time the oneshot exits, for as long as the file
-  # exists.
-  systemd.paths.research-broker-code = {
-    wantedBy = [ "paths.target" ];
-    pathConfig = {
-      PathChanged = [ "${checkout}/broker" "${checkout}/scraper" ];
-      Unit = "research-broker-code.service";
-    };
-  };
-
-  systemd.services.research-broker-code = {
-    description = "research-broker code-watch: start on first code, reload on change, stop on removal";
-    unitConfig.StartLimitIntervalSec = 0;
-    serviceConfig = {
-      Type = "oneshot";
-      User = "root";
-      ExecStart = "${codeWatch}/bin/research-broker-code";
-      # The stop branch waits for the service's own drain.
-      TimeoutStartSec = 300;
     };
   };
 }

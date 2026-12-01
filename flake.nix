@@ -207,13 +207,13 @@
 
     # research-agent code read by checks ONLY: the vm-egress-switchover
     # lane (both pins) and vm-microvm's /health field pin (new). The hosts run
-    # whatever ~/Repos/research-agent holds (pulled every 30 min); these
-    # pins only let the lane replay the switchover from the old code to the
-    # new. Referencing either from nixosConfigurations would make the host
+    # research-agent-src above (a pin bump is the deploy); these pins only
+    # let the lane replay the switchover from the old code to the new.
+    # Referencing either from nixosConfigurations would make the host
     # depend on a test pin. Verify with: the tuxedo toplevel drvPath is
     # identical with and without `--override-input research-agent-new`.
     # old: research-agent main HEAD, i.e. what the hosts run and what
-    # code^-1 rolls back to. It decays whenever main moves: re-pin to main
+    # code^-1 (a revert of the bump) rolls back to. It decays whenever main moves: re-pin to main
     # HEAD and re-run the lane before the merge it gates (§12.6 step 0).
     # new: the egress-broker branch head (research-agent#41), the exact
     # merge candidate at that same run; bump to the merge commit in
@@ -227,7 +227,7 @@
       flake = false;
     };
     research-agent-new = {
-      url = "github:jonathanmoregard/research-agent/4d64306ca2e594352f1af5ed87931f63110ee51a";
+      url = "github:jonathanmoregard/research-agent/14b8edcfa638cb5451cb4b54ab3e31d2167af325";
       flake = false;
     };
   };
@@ -423,6 +423,10 @@
             inherit microvm;
             researchAgentOld = flakeInputs.research-agent-old;
             researchAgentNew = flakeInputs.research-agent-new;
+            # The production overlay's inputs: the lane builds each code
+            # pin's research-agent-mcp with overlays/source-mcp-servers.nix.
+            inherit (flakeInputs) pyproject-nix uv2nix pyproject-build-systems gdocs-review-mcp-src
+              claude-config-src;
           };
         };
         vm-listen-tools = mkLane ./tests/listen-tools.nix;

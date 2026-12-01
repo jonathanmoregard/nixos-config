@@ -1,4 +1,4 @@
-{ pkgs, venv, src, slots ? 2 }:
+{ pkgs, venv, src, slots ? 2, hasBroker ? false }:
 # research-agent-mcp wrapper.
 #
 # Claude Code spawns `research-agent-mcp` as a stdio MCP subprocess
@@ -186,7 +186,9 @@ let
 in
     pkgs.writeShellApplication {
       name = "research-agent-mcp";
-      passthru = { inherit venv src slots; };
+      # hasBroker: whether src ships broker/server.py; decides whether
+      # modules/nixos/research-broker.nix declares any unit at all.
+      passthru = { inherit venv src slots hasBroker; };
       # tesseract: the post-run artifact gate OCRs browser screenshots
       # (mcp_server/artifact_gate.py) before they reach reports/.
       runtimeInputs = [ pkgs.tesseract ];

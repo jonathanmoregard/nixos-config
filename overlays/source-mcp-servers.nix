@@ -62,6 +62,9 @@ in
     # (Determinate Nix) a flake input's path without context is an unrealised
     # placeholder; a derivation's output path is real under any evaluator.
     src = prev.runCommand "research-agent-src" { } "cp -r ${research-agent-src} $out";
+    # Read from the input, not from `src`: a path inside a derivation output
+    # would make evaluation build it first (import-from-derivation).
+    hasBroker = builtins.pathExists "${research-agent-src}/broker/server.py";
   };
 
   # Tools are fixed here so the registered argv is the bare store path.

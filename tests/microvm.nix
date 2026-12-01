@@ -32,99 +32,57 @@
 let
   lib = pkgs.lib;
 
-  # The real scraper's /health fields that the roll reads: `status`,
-  # `stale` and the two idle counters (research-agent
-  # scraper/server.py, read from the pinned source at eval time). The fake
-  # scraper below reports exactly these names, so the drained-roll subtests
-  # hold the roll to the real contract. Root cause this pins: the fake once
-  # said `sessions`, agreeing with a roll that read `.sessions` while the
-  # real scraper says `open_sessions` — vm-microvm stayed green while the
-  # real scraper could never be rolled.
+  # The real scraper's /health fields that the roll reads: `status` and
+  # the two idle counters (research-agent scraper/server.py, read from the
+  # pinned source at eval time). The fake scraper below reports exactly
+  # these names, so the drained-roll subtests hold the roll to the real
+  # contract. Root cause this pins: the fake once said `sessions`,
+  # agreeing with a roll that read `.sessions` while the real scraper
+  # says `open_sessions` — vm-microvm stayed green while the real scraper
+  # could never be rolled. (`stale` is no longer read: a guest's code is
+  # its pinned share source, so `current != booted` is the only trigger.)
   scraperHealthSrc = builtins.readFile "${inputs.researchAgentNew}/scraper/server.py";
-  # EVERY /health field the roll reads (research-vm-roll.nix: need() reads
-  # `stale`, the idle verdict the two counters, ready() `.status == "ok"`),
-  # searched in the /health handler's own block only: `"status": ` occurs
-  # in every handler, so a whole-file search would pin nothing for it.
+  # EVERY /health field the roll reads (research-vm-roll.nix: the idle
+  # verdict reads the two counters, ready() `.status == "ok"`), searched
+  # in the /health handler's own block only: `"status": ` occurs in every
+  # handler, so a whole-file search would pin nothing for it.
   healthBlock =
     let parts = lib.splitString "self.path == \"/health\":" scraperHealthSrc;
     in if lib.length parts < 2 then "" else lib.head (lib.splitString "return" (lib.elemAt parts 1));
   statusKey = "status";
-  staleKey = "stale";
   openSessionsKey = "open_sessions";
   pendingArtifactsKey = "pending_artifacts";
   healthPins = [
     "\"${statusKey}\": \"ok\""
-    "\"${staleKey}\": "
     "\"${openSessionsKey}\": "
     "\"${pendingArtifactsKey}\": "
   ];
   healthMissing = lib.filter (p: !lib.hasInfix p healthBlock) healthPins;
 
-  # The fakes' own code digest. Internal to the stand-ins below, the way
-  # research-agent's broker/scraper compute theirs: the nixos side never
-  # hashes checkout content (it only reloads the broker and reads the
-  # scraper's `stale`), so nothing here is compared with a nixos-side
-  # value. sha256 over "<sha256(file)>  <relpath>\n" for every regular,
-  # non-symlink file under the roots, minus __pycache__ and *.pyc.
-  treeHashPy = pkgs.writeText "treehash.py" ''
-    import hashlib, os, sys
-
-
-    def tree_hash(pairs):
-        items = []
-        for base, rel in pairs:
-            if os.path.isfile(base) and not os.path.islink(base):
-                items.append((rel, base))
-                continue
-            for dirpath, dirnames, filenames in os.walk(base):
-                dirnames[:] = [d for d in dirnames if d != "__pycache__"]
-                for n in filenames:
-                    p = os.path.join(dirpath, n)
-                    if n.endswith(".pyc") or os.path.islink(p) or not os.path.isfile(p):
-                        continue
-                    items.append((rel + p[len(base):], p))
-        items.sort(key=lambda t: t[0].encode())
-        out = "".join(
-            hashlib.sha256(open(p, "rb").read()).hexdigest() + "  " + r + "\n" for r, p in items
-        )
-        return hashlib.sha256(out.encode()).hexdigest()
-
-
-    if __name__ == "__main__":
-        root = sys.argv[1]
-        print(tree_hash([(os.path.join(root, r), r) for r in sys.argv[2:]]))
-  '';
-
   # Stand-in for research-agent's broker/server.py (that code lives in the
-  # research-agent repo and has its own hermetic suite). It exercises the
-  # UNIT, not the broker: serves both inherited sockets and reports what
-  # the sandboxed process can see and reach, so the lane proves the
-  # sandbox does not break what the real broker needs (credentials,
-  # code dirs, scraper bearer, curl_cffi upstream calls, host :8123,
-  # a persistent state dir) and does hide what it must not see. Like the
-  # real broker (the contract research-agent implements) it answers GET
-  # /admin/health with its code digest, and on SIGHUP recomputes the
-  # digest of the code on disk: unchanged → keeps serving (a no-op,
-  # recorded in $STATE_DIRECTORY/reloads); changed → exits 0 (graceful
-  # reload: the next connection re-activates it on the new code). Every
-  # start is appended to $STATE_DIRECTORY/starts.
+  # research-agent repo and has its own hermetic suite; the real one runs
+  # in vm-egress-switchover). It exercises the UNIT, not the broker:
+  # serves both inherited sockets and reports what the sandboxed process
+  # can see and reach, so the lane proves the sandbox does not break what
+  # the real broker needs (credentials, code dirs, scraper bearer,
+  # curl_cffi upstream calls, host :8123, a persistent state dir) and does
+  # hide what it must not see. It follows the real broker's reload
+  # contract (§12.2): GET /admin/health reports `code_root`, the
+  # realpath of $RESEARCH_BROKER_CODE_ROOT it was started with; on SIGHUP
+  # it compares realpath($RESEARCH_BROKER_CODE_LINK) with it: equal →
+  # keeps serving (a no-op, recorded in $STATE_DIRECTORY/reloads);
+  # different → exits 0 (handover: the next connection re-activates the
+  # unit). Every start is appended to $STATE_DIRECTORY/starts.
   stubBroker = pkgs.writeText "stub-broker-server.py" ''
     import json, os, signal, socket, sys, threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from urllib.parse import parse_qs, urlparse
 
-    from importlib.machinery import SourceFileLoader
-    treehash = SourceFileLoader("treehash", "${treeHashPy}").load_module()
-
-    def digest():
-        return treehash.tree_hash([("/run/rb/broker", "broker"),
-                                   ("/run/rb/scraper/urlpolicy.py", "scraper/urlpolicy.py")])
-
-
-    CODE = digest()
+    ROOT = os.path.realpath(os.environ["RESEARCH_BROKER_CODE_ROOT"])
+    LINK = os.environ["RESEARCH_BROKER_CODE_LINK"]
     STATE = os.environ["STATE_DIRECTORY"]
     with open(os.path.join(STATE, "starts"), "a") as f:
-        f.write(CODE + "\n")
+        f.write(ROOT + "\n")
 
 
     def attempt(fn):
@@ -173,7 +131,7 @@ let
             if url.path == "/v1/health":
                 body = b"ok"
             elif url.path == "/admin/health" and self.server.fdname == "admin":
-                body = json.dumps({"code": CODE}).encode()
+                body = json.dumps({"code_root": ROOT}).encode()
             elif url.path == "/probe":
                 body = json.dumps(probe(self.server.fdname, parse_qs(url.query))).encode()
             else:
@@ -186,10 +144,13 @@ let
 
 
     def on_hup(*_):
-        now = digest()
+        try:
+            now = os.path.realpath(LINK, strict=True)
+        except OSError:
+            now = "unresolvable"
         with open(os.path.join(STATE, "reloads"), "a") as f:
-            f.write(("noop " if now == CODE else "exit ") + now + "\n")
-        if now != CODE:
+            f.write(("noop " if now == ROOT else "exit ") + now + "\n")
+        if now != ROOT:
             os._exit(0)
 
 
@@ -210,32 +171,36 @@ let
         signal.pause()
   '';
 
+  # This node's research-agent source: the pinned one plus the stub as
+  # broker/server.py, so research-broker.nix declares its units (it does
+  # only for a source that ships the broker). Everything else reads the
+  # same tree: both microVMs' share source, the MCP wrapper.
+  stubSrc = pkgs.runCommand "research-agent-src" { } ''
+    cp -r ${pkgs.research-agent-mcp.src} "$out"
+    chmod -R u+w "$out"
+    mkdir -p "$out/broker"
+    cp ${stubBroker} "$out/broker/server.py"
+  '';
+  nodePkgs = pkgs.extend (final: prev: {
+    research-agent-mcp = prev.research-agent-mcp.override { src = stubSrc; hasBroker = true; };
+  });
+
   # The scraper microVM, faked for the drained-roll subtests: runs as
   # microvm@scraper's ExecStart (through a runtime drop-in, so the unit
   # stays the real microvm.nix one) and serves GET /health on the hostfwd
-  # address. Like the new scraper (the contract research-agent implements)
-  # it reports the digest it booted with (`code`), the digest on its share
-  # now (`disk_code`), `stale` when they differ, and the two idle
-  # counters; with ./legacy present it
-  # answers like today's scraper ({"status": "ok"} only), and an instance
+  # address with the two idle counters; with ./legacy present it answers
+  # like the pre-broker scraper ({"status": "ok"} only), and an instance
   # booted while ./broken exists never answers ok (a guest that does not
   # come back).
   fakeScraperVm = pkgs.writeScript "fake-scraper-vm" ''
     #!${pkgs.python3}/bin/python3
     import json, os, time
     from http.server import BaseHTTPRequestHandler, HTTPServer
-    from importlib.machinery import SourceFileLoader
-    treehash = SourceFileLoader("treehash", "${treeHashPy}").load_module()
 
     D = "/run/fake-scraper"
     BROKEN = os.path.exists(f"{D}/broken")
-    def digest():
-        return treehash.tree_hash([("/home/jonathan/Repos/research-agent/scraper", "scraper")])
-
-
-    CODE = digest()
     with open(f"{D}/boots", "a") as f:
-        f.write(f"{time.time()} {CODE}\n")
+        f.write(f"{time.time()}\n")
 
 
     class H(BaseHTTPRequestHandler):
@@ -246,9 +211,7 @@ let
             if os.path.exists(f"{D}/legacy"):
                 body = {"${statusKey}": "ok"}
             else:
-                disk = digest()
-                body = {"${statusKey}": "ok", "code": CODE, "disk_code": disk, "${staleKey}": disk != CODE,
-                        **json.load(open(f"{D}/counters.json"))}
+                body = {"${statusKey}": "ok", **json.load(open(f"{D}/counters.json"))}
             raw = json.dumps(body).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(raw)))
@@ -344,6 +307,9 @@ pkgs.testers.runNixOSTest {
     systemd.services."microvm@scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm-virtiofsd@scraper".wantedBy = lib.mkForce [ ];
 
+    # The stub broker's source (see `stubSrc`) in place of the pinned one.
+    nixpkgs.pkgs = lib.mkForce nodePkgs;
+
     # Drained-roll subtests: the fake research VM's sshd admits `agent`,
     # as the real guest does. And the roll's two clocks, shortened (prod:
     # 300 s scraper cap, 600 s readiness bound) — inputs, not criteria.
@@ -352,7 +318,7 @@ pkgs.testers.runNixOSTest {
     # its own system closure (virtualisation.additionalPaths did not make
     # them visible), so pull them into it.
     environment.etc."vm-microvm-fixtures".source = pkgs.linkFarmFromDrvs "vm-microvm-fixtures" [
-      treeHashPy stubBroker fakeScraperVm fakeResearchVm
+      stubBroker fakeScraperVm fakeResearchVm
       (fakeVmDropin "FAKE") noopDropin pkgs.python3 pkgs.curl
     ];
     researchAgent.roll.scraperQuietSeconds = 10;
@@ -479,16 +445,18 @@ pkgs.testers.runNixOSTest {
             f"sed -n 's/.*--shared-dir=\\([^ ]*\\).*/\\1/p' {launcher}"
         ).strip()
 
-    pinned = "${pkgs.research-agent-mcp.src}"
-    for vm, needed in (("research-agent", ["scripts/run-agent.sh", "scripts/lib/memguard.sh",
-                                          "agent/CLAUDE.md", "agent/.mcp.json"]),
-                       ("scraper", ["scraper/server.py"])):
+    pinned = "${nodePkgs.research-agent-mcp.src}"
+    # The scraper (chromium, open egress) gets only the scraper/ subdir
+    # (scraper-microvm.nix, security review B1).
+    for vm, share, needed in (("research-agent", pinned, ["scripts/run-agent.sh", "scripts/lib/memguard.sh",
+                                                          "agent/CLAUDE.md", "agent/.mcp.json"]),
+                              ("scraper", f"{pinned}/scraper", ["server.py"])):
         if vm == "scraper":
             workstation.succeed("systemctl start install-microvm-scraper.service")
         src = workspace_source(vm)
         print(f"[diag] {vm} /workspace source: {src}")
-        assert src == pinned, f"{vm}: /workspace served from {src!r}, expected pinned {pinned!r}"
-        workstation.succeed(f"nix-store -q --requisites /run/current-system | grep -qFx {src}")
+        assert src == share, f"{vm}: /workspace served from {src!r}, expected {share!r}"
+        workstation.succeed(f"nix-store -q --requisites /run/current-system | grep -qFx {pinned}")
         for f in needed:
             workstation.succeed(f"test -f {src}/{f}")
         # microvm.nix triggers a restart on the guest toplevel only, which a
@@ -964,7 +932,6 @@ pkgs.testers.runNixOSTest {
     # ===============================================================
     import json, re, shlex
 
-    CHECKOUT = "/home/jonathan/Repos/research-agent"
     LOCKS = "/home/jonathan/.cache/research-agent"
     SLOTS = 2  # researchAgent.slots default; tmpfiles and the roll read the same option
 
@@ -1023,8 +990,6 @@ pkgs.testers.runNixOSTest {
         "mkdir -p /run/fake-scraper /run/fake-vm",
         "chmod 0777 /run/fake-scraper /run/fake-vm",
         "echo '{\"${openSessionsKey}\": 0, \"${pendingArtifactsKey}\": 0}' > /run/fake-scraper/counters.json",
-        f"install -d -m 0755 -o jonathan -g users {CHECKOUT}/scraper",
-        as_jonathan(f"sh -c 'echo v1 > {CHECKOUT}/scraper/server.py'"),
     )
     for vm, fake in (("scraper", "${fakeScraperVm}"), ("research-agent", "${fakeResearchVm}")):
         workstation.succeed(
@@ -1053,8 +1018,16 @@ pkgs.testers.runNixOSTest {
             f"echo '{{\"${openSessionsKey}\": {sessions}, \"${pendingArtifactsKey}\": {pending}}}' > /run/fake-scraper/counters.json"
         )
 
-    def bump_scraper_code(tag):
-        workstation.succeed(as_jonathan(f"sh -c 'echo {tag} > {CHECKOUT}/scraper/server.py'"))
+    def pend(vm):
+        # What a bump's switch leaves behind: a `current` the guest has not
+        # booted. `booted` re-pointed away; the change to the state
+        # directory is what the path unit watches.
+        workstation.succeed(f"ln -sfn /var/empty /var/lib/microvms/{vm}/booted")
+
+    GCROOT = "/nix/var/nix/gcroots/research-vm-{}-booted-src"
+
+    def gcroot(vm):
+        return workstation.succeed(f"readlink {GCROOT.format(vm)} || true").strip()
 
     def scraper_health():
         return json.loads(workstation.succeed("${pkgs.curl}/bin/curl -sf -m 5 http://127.0.0.1:8123/health"))
@@ -1063,24 +1036,20 @@ pkgs.testers.runNixOSTest {
     workstation.wait_until_succeeds("${pkgs.curl}/bin/curl -sf -m 2 http://127.0.0.1:8123/health")
     assert boots("scraper") == 1
 
-    # 1. Nothing to do: booted == current and /health says stale=false.
+    # 1. Nothing to do: booted == current.
     run_roll("scraper")
     assert boots("scraper") == 1, "roll restarted a scraper that runs current code"
-    assert "not needed: scraper reports it runs the code on disk" in roll_journal("scraper"), roll_journal("scraper")
-    # A change under scraper/ that the scraper says is not a code change
-    # (here: bytecode) is not rolled for: the scraper's verdict decides.
-    workstation.succeed(as_jonathan(
-        f"sh -c 'mkdir -p {CHECKOUT}/scraper/__pycache__ && echo x > {CHECKOUT}/scraper/__pycache__/a.pyc'"
-    ))
-    assert scraper_health()["stale"] is False
-    run_roll("scraper")
-    assert boots("scraper") == 1, "roll restarted a scraper that reported stale=false"
+    assert "not needed: booted == current" in roll_journal("scraper"), roll_journal("scraper")
+    # Every run pins the source the booted guest mounts (its share is
+    # <src>/scraper; the root names the store path, src).
+    assert gcroot("scraper") == pinned, f"scraper booted-src GC root: {gcroot('scraper')!r}, want {pinned!r}"
+    workstation.succeed(f"nix-store -q --roots {pinned} | grep -qF {GCROOT.format('scraper')}")
 
     # 2. A slot file root cannot use as jonathan's: the roll reports a
     #    configuration error and never creates the file (a root-owned
     #    0600 slot file would EACCES every MCP open).
     workstation.succeed(f"mv {LOCKS}/agent.lock.1 {LOCKS}/aside")
-    bump_scraper_code("v2")
+    pend("scraper")
     workstation.succeed("rm -f /run/microvm-healthcheck-notify/roll-scraper")
     workstation.execute("systemctl start research-vm-roll@scraper.service")
     workstation.wait_until_succeeds(
@@ -1140,7 +1109,9 @@ pkgs.testers.runNixOSTest {
     assert boots("scraper") == 2, f"expected exactly one restart, boots={boots('scraper')}"
     workstation.succeed("test ! -e /run/research-agent/rolling")
     assert slot_free(0) and slot_free(1)
-    assert scraper_health()["stale"] is False, "restarted scraper does not run the checkout's code"
+    assert workstation.succeed("readlink /var/lib/microvms/scraper/current") == \
+        workstation.succeed("readlink /var/lib/microvms/scraper/booted"), "the restart must boot current"
+    assert gcroot("scraper") == pinned, f"GC root not re-pinned at the roll: {gcroot('scraper')!r}"
 
     # 4. Pending artifacts alone also keep it from restarting — and the
     #    roll never holds the slots past the cap waiting for them (a
@@ -1149,7 +1120,7 @@ pkgs.testers.runNixOSTest {
     #    twice in a row (the retry timer re-runs it), slots free between.
     set_counters(0, 1)
     before = deferrals()
-    bump_scraper_code("v3")
+    pend("scraper")
     assert_deferred(before, "pending artifact")
     assert_deferred(before + 1, "pending artifact, retry")
     assert boots("scraper") == 2, "scraper restarted over un-pulled artifacts"
@@ -1159,21 +1130,21 @@ pkgs.testers.runNixOSTest {
     assert boots("scraper") == 3
     workstation.succeed("test ! -e /var/lib/research-vm-roll/scraper.pending-since")
 
-    # 5. Today's scraper (no counters, no `stale`): restarted after every
-    #    slot has been held for scraperQuietSeconds, once — a re-run with
-    #    scraper/ unchanged since that restart does not roll it again.
+    # 5. The pre-broker scraper (no counters): restarted after every slot
+    #    has been held for scraperQuietSeconds, once — a re-run with
+    #    booted == current does not roll it again.
     workstation.succeed("touch /run/fake-scraper/legacy")
-    bump_scraper_code("v4")
+    pend("scraper")
     run_roll("scraper")
     assert boots("scraper") == 4, f"legacy scraper not rolled, boots={boots('scraper')}"
     assert "legacy" in roll_journal("scraper")
     run_roll("scraper")
-    assert boots("scraper") == 4, "legacy scraper rolled twice for one code change"
+    assert boots("scraper") == 4, "legacy scraper rolled twice for one change"
     workstation.succeed("rm /run/fake-scraper/legacy")
 
-    # 6. The path unit: a pull that changes scraper/ starts the roll by
-    #    itself.
-    bump_scraper_code("v5")
+    # 6. The path unit: a re-link in the state directory starts the roll
+    #    by itself.
+    pend("scraper")
     workstation.wait_until_succeeds("test $(cat /run/fake-scraper/boots | wc -l) -eq 5", timeout=120)
     wait_state("research-vm-roll@scraper.service", "inactive", 60)
 
@@ -1182,7 +1153,7 @@ pkgs.testers.runNixOSTest {
     #    notifies, and the scraper watchdog does not count the dead probe
     #    as a strike meanwhile. When the guest answers, it releases.
     workstation.succeed("touch /run/fake-scraper/broken", "rm -f /run/microvm-healthcheck-notify/roll-scraper")
-    bump_scraper_code("v6")
+    pend("scraper")
     workstation.wait_until_succeeds("test -s /run/microvm-healthcheck-notify/roll-scraper", timeout=120)
     assert unit_state("research-vm-roll@scraper.service") == "active"
     workstation.succeed("test -e /run/research-agent/rolling")
@@ -1273,6 +1244,10 @@ pkgs.testers.runNixOSTest {
     j = roll_journal("research-agent")
     assert "ready" in j and "released" in j, j
     assert slot_free(0) and slot_free(1)
+    # The source the booted research VM mounts, pinned (the runner names it
+    # with its store context dropped).
+    assert gcroot("research-agent") == pinned, f"research VM booted-src GC root: {gcroot('research-agent')!r}"
+    workstation.succeed(f"nix-store -q --roots {pinned} | grep -qF {GCROOT.format('research-agent')}")
 
     # The same trigger without the path unit: a switch starts
     # microvms.target, which runs the roll after install-microvm re-links
@@ -1336,17 +1311,38 @@ pkgs.testers.runNixOSTest {
 
     # ---------------------------------------------------------------
     # research-broker on the host, at runtime, with the stub server.py
-    # (see `stubBroker`) in place of the research-agent code. The unit,
-    # its sockets, its sandbox and its code-watch are what is tested.
+    # (see `stubBroker`) in this node's research-agent source. The unit,
+    # its sockets, its sandbox and the reload wiring are what is tested.
     # ---------------------------------------------------------------
-    # Inert until the code lands: no listener, nothing trigger-looping.
+    # Present because the source ships broker/server.py: the sockets are
+    # up from boot, and nothing watches a checkout any more.
     for unit in ("research-broker.socket", "research-broker-admin.socket"):
-        state = unit_state(unit)
-        assert state == "inactive", f"{unit} must stay inert without broker/server.py, got {state}"
-    workstation.fail("ss -ltnH 'sport = :8124' | grep -q .")
+        wait_state(unit, "active", 60)
+    for unit in ("research-broker-code.path", "research-broker-code.service"):
+        lf = workstation.succeed(f"systemctl show -P LoadState {unit}").strip()
+        assert lf == "not-found", f"{unit}: the switch owns the code lifecycle now, got {lf}"
+    unit_text = workstation.succeed("systemctl cat research-broker.service")
+    assert "ConditionPathExists" not in unit_text, unit_text
+    # A bump changes ROOT, so the switch reloads the unit, never restarts it.
+    assert "X-ReloadIfChanged=true" in unit_text, unit_text
+    # The reload contract (§12.2): ROOT is the source this generation was
+    # built with; LINK is the /etc path the activation re-points to it.
+    env = workstation.succeed("systemctl show -P Environment research-broker.service")
+    m_root = re.search(r"RESEARCH_BROKER_CODE_ROOT=(\S+)", env)
+    m_link = re.search(r"RESEARCH_BROKER_CODE_LINK=(\S+)", env)
+    assert m_root and m_link, env
+    code_root, code_link = m_root.group(1), m_link.group(1)
+    assert code_link == "/etc/research-broker/code", code_link
+    assert code_root == pinned, f"RESEARCH_BROKER_CODE_ROOT {code_root!r} != the pinned source {pinned!r}"
+    assert workstation.succeed(f"realpath {code_link}").strip() == code_root
+    binds = workstation.succeed("systemctl show -P BindReadOnlyPaths research-broker.service")
+    for d in ("broker", "scraper"):
+        assert f"{pinned}/{d}:/run/rb/{d}" in binds, binds
 
     # No secret decrypts in a test VM (no host key): plant fake values at
     # the exact paths the unit loads, taken from its own LoadCredential.
+    # Before the first connection, which is what starts the service.
+    assert unit_state("research-broker.service") == "inactive"
     creds = workstation.succeed(
         "systemctl cat research-broker.service | sed -n 's/^LoadCredential=//p'"
     ).split()
@@ -1357,15 +1353,6 @@ pkgs.testers.runNixOSTest {
             f"d=$(readlink -m $(dirname {path})) && mkdir -p \"$d\" && "
             f"printf 'FAKE-%s' {name} > \"$d/$(basename {path})\" && chmod 0400 \"$d/$(basename {path})\""
         )
-    # First arrival of the code, the way a pull lands it: the code-watch
-    # path unit starts both sockets; nobody runs systemctl by hand.
-    workstation.succeed(
-        as_jonathan(f"sh -c 'echo urlpolicy-v1 > {CHECKOUT}/scraper/urlpolicy.py'"),
-        f"install -d -m 0755 -o jonathan -g users {CHECKOUT}/broker",
-        f"install -m 0644 -o jonathan ${stubBroker} {CHECKOUT}/broker/server.py",
-    )
-    wait_state("research-broker.socket", "active", 60)
-    wait_state("research-broker-admin.socket", "active", 60)
 
     # The VM listener is host loopback :8124 and nothing else.
     listen = workstation.succeed("ss -ltnH 'sport = :8124' | awk '{print $4}'").split()
@@ -1411,7 +1398,7 @@ pkgs.testers.runNixOSTest {
     ]), f"credentials: {sorted(probe['creds'])}"
     assert probe["creds"] == {n: f"FAKE-{n}" for n, _ in broker_creds}, probe["creds"]
     assert probe["env_has_fake"] is False, "a key reached the broker's environment"
-    # Sees only its two code dirs of the checkout, read-only; no /home.
+    # Sees only its two code dirs of the source, read-only; no /home.
     assert probe["home"] == ["ok", []], f"/home must be an empty tmpfs: {probe['home']}"
     assert probe["write_code"][0] == "err", f"code dir must be read-only: {probe['write_code']}"
     assert probe["scraper_code"] == ["ok", True], probe["scraper_code"]
@@ -1429,7 +1416,9 @@ pkgs.testers.runNixOSTest {
     print(f"[diag] research-broker exposure: {m.group(1)}")
     assert float(m.group(1)) <= 2.5, f"research-broker exposure {m.group(1)} > 2.5:\n{sec}"
 
-    # --- Code-watch: graceful reload when the code changes, and only then.
+    # --- Reload: a no-op while the link names the source the process was
+    # started with; a handover once it names another (what a bump's
+    # activation does before the switch reloads the unit).
     def starts():
         return workstation.succeed(
             "cat /var/lib/research-broker/starts"
@@ -1440,57 +1429,31 @@ pkgs.testers.runNixOSTest {
             "cat /var/lib/research-broker/reloads 2>/dev/null || true"
         ).split("\n")[:-1]
 
-    def admin_code():
+    def admin_root():
         return json.loads(workstation.succeed(as_jonathan(
             "${pkgs.curl}/bin/curl -sS -m 30 --unix-socket /run/research-broker/admin.sock http://admin/admin/health"
-        )))["code"]
+        )))["code_root"]
 
-    def reload_requests():
-        return int(workstation.succeed(
-            "journalctl -u research-broker-code.service -o cat | grep -c 'asking the broker to reload' || true"
-        ).strip())
-
-    assert len(starts()) == 1, starts()
+    assert starts() == [code_root], starts()
     assert reloads() == [], reloads()
-    first_code = admin_code()
-    # A change event that is not a code change (mtime, bytecode): the
-    # code-watch does not judge it, it asks the broker; the broker's own
-    # digest says nothing changed and it keeps serving, same process.
+    assert admin_root() == code_root
     pid = workstation.succeed("systemctl show -P MainPID research-broker.service").strip()
-    asked = reload_requests()
-    workstation.succeed(as_jonathan(f"touch {CHECKOUT}/broker/server.py"))
-    workstation.succeed(as_jonathan(f"sh -c 'mkdir -p {CHECKOUT}/broker/__pycache__ && echo x > {CHECKOUT}/broker/__pycache__/a.pyc'"))
+    workstation.succeed("systemctl reload research-broker.service")
     workstation.wait_until_succeeds("grep -q '^noop ' /var/lib/research-broker/reloads", timeout=60)
-    assert reload_requests() > asked, "code-watch did not ask the broker to reload on a change event"
-    wait_state("research-broker-code.service", "inactive", 60)
     assert unit_state("research-broker.service") == "active"
     assert workstation.succeed("systemctl show -P MainPID research-broker.service").strip() == pid
-    assert len(starts()) == 1, f"broker restarted although its digest is unchanged: {starts()}"
-    assert all(r.startswith("noop ") for r in reloads()), reloads()
-    # A real change, to the broker's other input (scraper/urlpolicy.py):
-    # SIGHUP, the broker sees a new digest and exits 0; the next
-    # connection re-activates it on the new code.
-    workstation.succeed(as_jonathan(f"sh -c 'echo urlpolicy-v2 > {CHECKOUT}/scraper/urlpolicy.py'"))
+    assert starts() == [code_root], f"broker restarted although its source did not move: {starts()}"
+    # The link moved (here by hand, to a tree that is not the source):
+    # SIGHUP hands over, exit 0, and the next connection re-activates it.
+    workstation.succeed("ln -sfn /var/empty /etc/research-broker/code")
+    workstation.succeed("systemctl reload research-broker.service")
     wait_state("research-broker.service", "inactive", 60)
     result = workstation.succeed("systemctl show -P Result research-broker.service").strip()
-    assert result == "success", f"a graceful reload must not count as a failure: {result}"
-    assert reloads()[-1].startswith("exit "), reloads()
-    new_code = admin_code()
-    assert new_code != first_code and reloads()[-1] == f"exit {new_code}", (first_code, new_code, reloads())
-    assert starts() == [first_code, new_code], starts()
-
-    # --- Code-watch stop step: the code disappears (a revert), and the
-    # sockets and service go down instead of staying active with no code
-    # behind them (ConditionPathExists is checked only on start).
-    assert unit_state("research-broker.service") == "active"
-    workstation.succeed(as_jonathan(f"mv {CHECKOUT}/broker {CHECKOUT}/.broker-reverted"))
-    for unit in ("research-broker.socket", "research-broker-admin.socket", "research-broker.service"):
-        wait_state(unit, "inactive", 90)
-    workstation.fail("ss -ltnH 'sport = :8124' | grep -q .")
-    # And it comes back with the code.
-    workstation.succeed(as_jonathan(f"mv {CHECKOUT}/.broker-reverted {CHECKOUT}/broker"))
-    wait_state("research-broker.socket", "active", 60)
-    wait_state("research-broker-admin.socket", "active", 60)
+    assert result == "success", f"a handover must not count as a failure: {result}"
+    assert reloads()[-1] == "exit /var/empty", reloads()
+    workstation.succeed("ln -sfn /etc/static/research-broker/code /etc/research-broker/code")
+    assert admin_root() == code_root
+    assert starts() == [code_root, code_root], starts()
 
     # ---------------------------------------------------------------
     # research-mcp-protocheck (gate G3, §12.6): every live MCP python

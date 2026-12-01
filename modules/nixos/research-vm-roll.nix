@@ -11,10 +11,10 @@
 # /var/lib/microvms/<vm>/current; this unit then restarts the VM at an
 # idle moment:
 #
-#   1. need:    current != booted (a guest change is pending), or, for the
-#               scraper, its GET /health says `stale` (the scraper compares
-#               the code it loaded with the code on its share; root never
-#               hashes or runs checkout content);
+#   1. need:    current != booted (a guest change is pending). A guest's
+#               code is its share source, a pinned store path that changes
+#               only with a switch, which re-links `current`, so this is the
+#               only trigger, for both VMs;
 #   2. drain:   flock every research slot, keeping each one won while it
 #               waits for the next (research() callers poll their slot for
 #               up to 1800 s, so held slots delay calls, never fail them);
@@ -28,12 +28,16 @@
 #   4. restart: systemctl restart microvm@<vm> (its own graceful ExecStop);
 #   5. ready:   research VM: sshd answers for `agent`; scraper: /health ok;
 #   6. release: marker and slots.
+# Every run also points /nix/var/nix/gcroots/research-vm-<vm>-booted-src at
+# the store path the BOOTED guest mounts: its runner names the share source
+# with the store context dropped, so once a bump's switch has moved the
+# profile on and the old generations are collected, nothing else pins the
+# source a not-yet-rolled guest still runs from.
 # A guest that never comes back keeps the marker and the slots (queued
 # calls wait instead of dialling a dead VM) and notifies; the roll keeps
 # polling and releases as soon as it answers.
 let
   cfg = config.researchAgent;
-  checkout = "/home/jonathan/Repos/research-agent";
   lockDir = "/home/jonathan/.cache/research-agent";
   vms = [ "research-agent" "scraper" ];
 
@@ -54,7 +58,7 @@ let
       SLOTS=${toString cfg.slots}
       MARKER=/run/research-agent/rolling
       OWN=/run/research-vm-roll/$inst/marked
-      STAMP=/var/lib/research-vm-roll/$inst.fingerprint
+      GCROOT=/nix/var/nix/gcroots/research-vm-$inst-booted-src
       NOTIFY=/run/microvm-healthcheck-notify/roll-$inst
       QUIET=${toString cfg.roll.scraperQuietSeconds}
       READY_TIMEOUT=${toString cfg.roll.readyTimeoutSeconds}
@@ -140,20 +144,29 @@ let
       # ---- state probes
       vm_state() { systemctl show -P ActiveState "microvm@$inst.service"; }
       link() { readlink "$STATE/$1" 2>/dev/null || echo none; }
-      # Only for today's scraper, whose /health has no `stale`: has
-      # anything under scraper/ changed since this unit last restarted it?
-      # Metadata only (name, size, mtime, inode) — root reads no checkout
-      # content — and compared only with its own earlier output, so there
-      # is no second implementation to drift from.
-      fingerprint() {
-        (cd ${checkout} && find scraper -type f ! -name '*.pyc' ! -path '*/__pycache__/*' \
-           -printf '%p %s %T@ %i\n' 2>/dev/null | LC_ALL=C sort | sha256sum | cut -d' ' -f1) || echo none
-      }
       health() { curl -fsS -m 5 http://127.0.0.1:8123/health 2>/dev/null; }
+
+      # The GC root for the source the booted guest mounts. The runner
+      # records its `workspace` share source as text (the scraper's is
+      # <src>/scraper); pin the store path that holds it.
+      pin_booted_src() {
+        local f=$STATE/booted/share/microvm/virtiofs/workspace/source src
+        src=$(cat "$f" 2>/dev/null || true)
+        case "$src" in
+          /nix/store/?*) src=$(printf '%s\n' "$src" | cut -d/ -f1-4) ;;
+          *)
+            log "booted ($(link booted)) names no store workspace source; $GCROOT left as is"
+            return 0 ;;
+        esac
+        if [ "$(readlink "$GCROOT" 2>/dev/null || true)" != "$src" ]; then
+          ln -sfnT "$src" "$GCROOT.tmp" && mv -fT "$GCROOT.tmp" "$GCROOT" \
+            && log "GC root $GCROOT -> $src (what the booted guest mounts)"
+        fi
+      }
 
       REASON=""
       need() {
-        local st h
+        local st
         st=$(vm_state)
         if [ "$st" != active ]; then
           log "not needed: microvm@$inst is $st (it boots current when started)"
@@ -163,34 +176,8 @@ let
           REASON="current $(link current) != booted $(link booted)"
           return 0
         fi
-        if [ "$inst" != scraper ]; then
-          log "not needed: booted == current"
-          return 1
-        fi
-        if ! h=$(health); then
-          log "not needed as far as can be told: scraper /health unreachable"
-          return 1
-        fi
-        case "$(jq -r 'if (.stale | type) == "boolean" then .stale else "legacy" end' <<<"$h" 2>/dev/null || echo bad)" in
-          true)
-            REASON="scraper reports stale code"
-            return 0 ;;
-          false)
-            log "not needed: scraper reports it runs the code on disk"
-            return 1 ;;
-          legacy)
-            # Today's scraper: no `stale`. Roll if scraper/ changed since
-            # this unit last restarted it (or it never has).
-            if [ "$(fingerprint)" != "$(cat "$STAMP" 2>/dev/null || echo none)" ]; then
-              REASON="legacy scraper (no stale field); scraper/ changed since its last drained restart"
-              return 0
-            fi
-            log "not needed: legacy scraper, scraper/ unchanged since its last drained restart"
-            return 1 ;;
-          *)
-            log "not needed as far as can be told: unparseable /health"
-            return 1 ;;
-        esac
+        log "not needed: booted == current"
+        return 1
       }
 
       # Scraper: idle by its own account. 0 = idle (or legacy, after the
@@ -246,15 +233,6 @@ let
         else
           h=$(health) || return 1
           jq -e '.status == "ok"' <<<"$h" >/dev/null 2>&1 || return 1
-          # A fresh boot loaded whatever the checkout held at that moment;
-          # stale right after it means the code changed again during the
-          # restart. Readiness is "serving", not "current": holding every
-          # slot over a stale flag would turn it into an outage. The loop
-          # below rolls again.
-          if jq -e '.stale == true' <<<"$h" >/dev/null 2>&1; then
-            log "scraper is up but already reports stale code (changed during the restart)"
-          fi
-          return 0
         fi
       }
 
@@ -263,13 +241,8 @@ let
         mark
         log "all $SLOTS slots held; restarting microvm@$inst ($REASON)"
         CUR_AT_RESTART=$(link current)
-        FP_AT_RESTART=""
-        if [ "$inst" = scraper ]; then FP_AT_RESTART=$(fingerprint); fi
         timeout "$READY_TIMEOUT" systemctl restart "microvm@$inst.service" \
           || log "restart job did not finish cleanly; waiting for readiness anyway"
-        if [ "$inst" = scraper ]; then
-          printf '%s\n' "$FP_AT_RESTART" > "$STAMP.tmp" && mv -f "$STAMP.tmp" "$STAMP"
-        fi
         deadline=$(( $(date +%s) + READY_TIMEOUT ))
         until ready; do
           if [ "$notified" = 0 ] && [ "$(date +%s)" -ge "$deadline" ]; then
@@ -279,6 +252,7 @@ let
           sleep 5
         done
         log "ready"
+        pin_booted_src
         unmark
         release_all
         log "released"
@@ -309,6 +283,7 @@ let
         exit 0
       }
 
+      pin_booted_src
       rolls=0
       while need; do
         rolls=$((rolls + 1))
@@ -318,8 +293,7 @@ let
         roll
         # Re-check only for a change that landed during this roll (its
         # trigger was swallowed while this unit ran).
-        if [ "$(link current)" = "$CUR_AT_RESTART" ] \
-          && { [ "$inst" != scraper ] || [ "$(fingerprint)" = "$FP_AT_RESTART" ]; }; then
+        if [ "$(link current)" = "$CUR_AT_RESTART" ]; then
           break
         fi
         if [ "$rolls" -ge 3 ]; then
@@ -594,16 +568,13 @@ in
         wantedBy = [ "paths.target" ];
         pathConfig = {
           Unit = "research-vm-roll@${vm}.service";
-          # The switch re-links `current`; for the scraper also its code,
-          # which only a restart of scraper-http loads (virtiofs carries no
-          # host inotify into the guest). Watch the state DIRECTORY, not
+          # The switch re-links `current`. Watch the state DIRECTORY, not
           # `current`: on a symlink, PathChanged triggers only for events
           # on the followed target (systemd src/core/path.c, primary_wd),
           # and a re-link replaces the link without touching any target.
           # The directory also changes on every VM start (`booted`,
           # sockets); those runs end at "not needed".
-          PathChanged = [ "/var/lib/microvms/${vm}" ]
-            ++ lib.optional (vm == "scraper") "${checkout}/scraper";
+          PathChanged = "/var/lib/microvms/${vm}";
         };
       });
 
