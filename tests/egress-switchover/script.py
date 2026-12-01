@@ -311,6 +311,7 @@ with subtest("T0 setup: host into base (pre-nixos-A, old pin); both microVMs boo
 with subtest("SLIRP emulation: hostfwds, gateway DNAT, guest egress"):
     host.succeed("ssh-keyscan -t ed25519 -p 2223 127.0.0.1 | grep -q ssh-ed25519")
     host.succeed("ssh-keyscan -t ed25519 -p 2225 127.0.0.1 | grep -q ssh-ed25519")
+    # arftl-allow: host-key-off (hermetic test VM; the guest's host key is generated per boot inside the lane, so there is nothing to pin)
     host.succeed("ssh -i /run/lane-secrets/research-agent-host-key -o StrictHostKeyChecking=no "
                  "-o UserKnownHostsFile=/dev/null -p 2223 agent@127.0.0.1 true")
     say(host.succeed("curl -fsS -m 10 http://127.0.0.1:8123/health"))

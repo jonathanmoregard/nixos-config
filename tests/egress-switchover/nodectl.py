@@ -94,7 +94,7 @@ def converge(role: str, op: str, want: str, src: str | None) -> None:
             try:
                 os.rmdir("/etc/scraper")
             except OSError:
-                pass
+                pass  # arftl-allow: swallowed-exception (best-effort tidy of an empty mount point)
         sh("systemctl", "start", "sshd.service")
     else:
         if op == "stop":

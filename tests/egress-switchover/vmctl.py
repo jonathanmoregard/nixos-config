@@ -52,7 +52,7 @@ def request(d: str, op: str, phase: str, timeout: float, src: str | None = None)
                     raise SystemExit(f"lane-vmctl: node failed {op}: {have.get('state')}")
                 return
         except (OSError, ValueError):
-            pass
+            pass  # arftl-allow: swallowed-exception (poll loop; the deadline below raises)
         time.sleep(0.3)
     raise SystemExit(f"lane-vmctl: node did not answer {op} within {timeout:.0f}s")
 
