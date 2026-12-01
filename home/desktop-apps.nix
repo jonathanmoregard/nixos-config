@@ -7,6 +7,7 @@
     google-chrome
     signal-desktop
     beeper
+    lumo # Proton Lumo desktop (overlays/lumo.nix, repackaged official .deb)
     discord        # nixpkgs, NOT flatpak
     gimp
     calibre
