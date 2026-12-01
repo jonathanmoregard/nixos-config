@@ -523,6 +523,15 @@ in
   };
 
   config = {
+    # The MCP wrapper is a pre-built package (overlays/research-agent-mcp.nix)
+    # that cannot read this option, so it carries its own `slots`; refuse a
+    # build where the two disagree, or the roll would lock fewer slots than
+    # the MCP dials.
+    assertions = [{
+      assertion = pkgs.research-agent-mcp.slots == config.researchAgent.slots;
+      message = "researchAgent.slots (${toString config.researchAgent.slots}) != research-agent-mcp's slots (${toString pkgs.research-agent-mcp.slots}): set both, in overlays/source-mcp-servers.nix and here";
+    }];
+
     # Read first by the dual-mode MCP server (§12.4): `legacy-ok` admits
     # the legacy protocol, `broker-only` refuses it whatever the broker's
     # state. A deploy-state fact, root-owned, never a liveness probe.

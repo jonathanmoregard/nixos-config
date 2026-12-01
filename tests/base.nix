@@ -11,6 +11,8 @@
 #     primary host config via mkTest, and we only need to verify the
 #     payload once per build — mkMinimalTest / mkFeatureTest lanes
 #     don't include kindle.nix)
+#   - a QMK bootloader (Corne) is openable read-write by the seat user,
+#     and an unrelated USB device is not
 #
 # Run: nix build .#checks.x86_64-linux.vm-base -L
 { pkgs, inputs }:
@@ -30,26 +32,58 @@ let
   # what this lane owns is the half that only exists here - bootstrapping the
   # clone, refusing to execute anything jonathan could have written, and the
   # environment handed over. The stub records that environment.
-  claudePullerStub = pkgs.writeShellScript "claude-pull-stub" ''
-    printf '%s|%s|%s\n' "''${CLAUDE_PULL_REPO:-}" "''${CLAUDE_PULL_STATE_ROOT:-}" \
-      "''${CLAUDE_PULL_UNIT:-}" > "''${CLAUDE_PULL_STATE_ROOT:-/tmp}/handoff"
-    # ...and the PATH it was handed over with. The real puller needs these, and
-    # a systemd system service inherits a PATH that holds none of them unless
-    # the unit's runtimeInputs say so: measured 2026-10-27, `flock` was missing
-    # and the puller read `command not found` (127) as "another run holds the
-    # lock", exiting 0 — a tick that skips forever while the unit reports
-    # success. `getent` is the same shape found in review a day later: its
-    # absence reads as "the host is offline", which also exits 0 and also
-    # bypasses the alert counter. This file is what makes either regression
-    # fail the lane.
-    for tool in flock getent git python3 sed grep; do
-      if command -v "$tool" >/dev/null 2>&1; then
-        printf '%s ok\n' "$tool"
-      else
-        printf '%s MISSING\n' "$tool"
-      fi
-    done > "''${CLAUDE_PULL_STATE_ROOT:-/tmp}/tools"
+  claudePullerStub = pkgs.writeShellScript "claude-pull-stub" (builtins.readFile ./claude-pull-stub.sh);
+
+  # VSCodium settings fixtures. Kept as store files rather than printf'd
+  # into the guest: JSONC inside a python string inside a shell string
+  # inside Nix needs four layers of escaping, and the quoting is where that
+  # goes wrong silently.
+  #
+  # Both "live" fixtures carry a comment, because the merge home/vscodium.nix
+  # relies on parses JSON5 — a plain-JSON fixture would pass while proving
+  # nothing about the file VSCodium actually leaves behind once a hand-edit
+  # has introduced one.
+  vscodiumLiveEdited = pkgs.writeText "vm-base-vscodium-live-edited.json" ''
+    {
+      // a comment the Settings UI preserved
+      "zz.driftProbe": "survives",
+      "git.autofetch": false
+    }
   '';
+  vscodiumLiveMalformed = pkgs.writeText "vm-base-vscodium-live-malformed.json" ''
+    {{{ this is not json and never will be
+  '';
+  vscodiumDeclaredFixture =
+    pkgs.writeText "vm-base-vscodium-declared-fixture.json" (builtins.toJSON {
+      "editor.formatOnSave" = true;
+      "git.autofetch" = true;
+    });
+  # Two undeclared keys, one cosmetic and one under a sensitive prefix, so
+  # the report has to SPLIT them rather than file both as promotion
+  # candidates. `security.workspace.trust.enabled` is the sharpest case: the
+  # merge preserves an undeclared key, so a false here would outlast every
+  # deploy and silently disarm workspace trust.
+  vscodiumLiveFixture = pkgs.writeText "vm-base-vscodium-live-fixture.json" ''
+    {
+      // a comment the Settings UI preserved
+      "editor.fontSize": 15,
+      "security.workspace.trust.enabled": false,
+      "git.autofetch": false
+    }
+  '';
+  # `report` only reads this record; computing it is `record`'s job, which
+  # the activation assertions above exercise for real. Planted here so the
+  # fixture covers the reporting path on its own.
+  vscodiumOverriddenFixture =
+    pkgs.writeText "vm-base-vscodium-overridden-fixture.json" (builtins.toJSON {
+      "git.autofetch" = {
+        first_seen = "2026-11-06T00:00:00+00:00";
+        last_seen = "2026-11-06T00:00:00+00:00";
+        count = 2;
+        kind = "overridden";
+        discarded = false;
+      };
+    });
 
   mcpInitializeJson = pkgs.writeText "vm-base-mcp-initialize.json" ''
     {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"vm-base","version":"1"}}}
@@ -63,7 +97,7 @@ let
   '';
 
   # Dependency-free stand-in for mcp_server.server. The production wrapper
-  # runs this through its real uv -> bootstrap path, so the probe observes the
+  # runs this through its real bootstrap path, so the probe observes the
   # actual argv, stdio, environment and /proc policy without contacting any
   # provider or copying the wrapper's implementation into the test.
   researchAgentMcpProbePy = pkgs.writeText "vm-base-research-agent-mcp-probe.py" ''
@@ -115,12 +149,10 @@ let
   '';
 
   researchAgentMcpProbeProject = pkgs.runCommand
-    "vm-base-research-agent-mcp-probe-project" { } ''
-      mkdir -p "$out/mcp_server"
-      touch "$out/mcp_server/__init__.py"
-      cp ${researchAgentMcpProbePy} "$out/mcp_server/server.py"
-      cp ${researchAgentMcpProbePyproject} "$out/pyproject.toml"
-    '';
+    "vm-base-research-agent-mcp-probe-project" { } (import ../lib/script.nix ./vm-base-research-agent-mcp-probe-project.sh {
+      researchAgentMcpProbePy = researchAgentMcpProbePy;
+      researchAgentMcpProbePyproject = researchAgentMcpProbePyproject;
+    });
 
   githubAppKeyFixture = import ./lib/github-app-key-fixture.nix { inherit pkgs; };
   fakeGithubApiPort = 8787;
@@ -133,8 +165,6 @@ let
     # that repo's tests/enforced/test_skill_worktree_prose.py.
     jonathan = pkgs.writeText "workflow-jonathan.nix"
       (builtins.readFile ../home/jonathan.nix);
-    jonathanLinux = pkgs.writeText "workflow-jonathan-linux.nix"
-      (builtins.readFile ../home/jonathan-linux.nix);
   };
 
   # TLS trust-store probe for aggregator-ingest.service.
@@ -379,6 +409,23 @@ let
       }
     }
   '';
+
+  # Opens a device node read-write, as avrdude (tty) and libusb (usbfs) do
+  # when flashing. Prints the errno name on failure so the caller can tell a
+  # refused open (EACCES) from a node that is not there (ENOENT). O_NONBLOCK
+  # because a CDC-ACM tty open otherwise waits for carrier.
+  devOpenProbe = pkgs.writers.writePython3 "dev-open-probe" { } ''
+    import errno
+    import os
+    import sys
+
+    try:
+        os.close(os.open(sys.argv[1], os.O_RDWR | os.O_NONBLOCK))
+    except OSError as e:
+        print(errno.errorcode[e.errno])
+        sys.exit(1)
+    print("OK")
+  '';
 in
 (import ./lib/common.nix { inherit pkgs inputs; }).mkTest {
   name = "vm-base";
@@ -419,9 +466,9 @@ in
 
     # research-agent-mcp must make the final Python process non-dumpable
     # before it reads any of its twelve agenix secrets. That turns the
-    # process's /proc files into root-owned, same-UID-unreadable files. uv is
-    # intentionally still dumpable, but it must never receive a secret in its
-    # environment. The local probe project keeps this an offline process test.
+    # process's /proc files into root-owned, same-UID-unreadable files. Its
+    # parent must never receive a secret in its environment. PYTHONPATH puts
+    # the probe ahead of the packaged mcp_server, keeping this offline.
     workstation.succeed(
         "cp -r ${researchAgentMcpProbeProject}/. /home/jonathan/Repos/research-agent/ && "
         "chown -R jonathan:users /home/jonathan/Repos/research-agent"
@@ -429,14 +476,18 @@ in
     research_mcp_path = workstation.succeed(
         "su - jonathan -c 'command -v research-agent-mcp'"
     ).strip()
-    # The VM has no network and no warm uv cache, so uv would try to download
-    # a managed CPython. Point it at the system interpreter instead; the
-    # wrapper -> uv -> bootstrap chain under test is otherwise unchanged.
+    # The server must come from the store, not `uv run` over a writable tree.
+    research_mcp_exec = [
+        ln.strip()
+        for ln in workstation.succeed(f"cat {research_mcp_path}").splitlines()
+        if ln.strip().startswith("exec ")
+    ]
+    assert len(research_mcp_exec) == 1 and research_mcp_exec[0].startswith(
+        "exec /nix/store/"
+    ), research_mcp_exec
     mcp_env = (
         "env HOME=/home/jonathan "
         "PYTHONPATH=/home/jonathan/Repos/research-agent "
-        "UV_PYTHON_DOWNLOADS=never "
-        "UV_PYTHON=${pkgs.python3}/bin/python3 "
     )
     secret_values = {
         "anthropic-api-key": "vm-base-anthropic",
@@ -500,7 +551,7 @@ in
     workstation.wait_until_succeeds(
         "test -s /tmp/research-agent-mcp-probe.pids", timeout=30
     )
-    server_pid, uv_pid, child_pid = workstation.succeed(
+    server_pid, parent_pid, child_pid = workstation.succeed(
         "cat /tmp/research-agent-mcp-probe.pids"
     ).split()
     probe_out = workstation.succeed(
@@ -518,21 +569,21 @@ in
     assert server_environ_owner == "root root", server_environ_owner
 
     rc, _ = workstation.execute(
-        f"runuser -u jonathan -- cat /proc/{uv_pid}/environ >/dev/null 2>&1"
+        f"runuser -u jonathan -- cat /proc/{parent_pid}/environ >/dev/null 2>&1"
     )
-    uv_environ_owner = workstation.succeed(
-        f"stat -c '%U %G' /proc/{uv_pid}/environ"
+    parent_environ_owner = workstation.succeed(
+        f"stat -c '%U %G' /proc/{parent_pid}/environ"
     ).strip()
     if rc == 0:
         workstation.succeed(
-            f"! tr '\\0' '\\n' < /proc/{uv_pid}/environ | "
+            f"! tr '\\0' '\\n' < /proc/{parent_pid}/environ | "
             "grep -Eq '^(ANTHROPIC_API_KEY|OPENAI_API_KEY|LAKERA_API_KEY|"
             "EXA_API_KEY|TAVILY_API_KEY|CLAUDE_CODE_OAUTH_TOKEN|"
             "EUIPO_CLIENT_ID|EUIPO_CLIENT_SECRET|EBAY_CLIENT_ID|"
             "EBAY_CLIENT_SECRET|TRADERA_APP_ID|TRADERA_APP_KEY)='"
         )
     else:
-        assert uv_environ_owner == "root root", uv_environ_owner
+        assert parent_environ_owner == "root root", parent_environ_owner
 
     # execve resets dumpability in descendants, so bootstrap also strips all
     # twelve secret variables from every Python subprocess environment. The
@@ -556,7 +607,7 @@ in
         if line.endswith("research-agent-mcp-bootstrap.py")
     )
     workstation.succeed(
-        f"kill {child_pid} {server_pid} {uv_pid} {wrapper_pid} 2>/dev/null || true"
+        f"kill {child_pid} {server_pid} {wrapper_pid} 2>/dev/null || true"
     )
 
     # A seccomp denial makes prctl(2) fail. The bootstrap must report that
@@ -1249,9 +1300,25 @@ in
         or "fetch origin main:main" in c
         for c in live_active_commands
     ), f"unsafe NixOS sync remains in installed crontab:\n{live_crontab}"
-    crontab_activation_source = workstation.succeed(
-        "cat ${worktreeWorkflowSources.jonathanLinux}"
+    # Read the activation home-manager actually runs, not a source file: the
+    # installCrontab body may live in a .nix string or a .sh beside it.
+    # ExecStart is `hm-setup-env <home-manager-generation>`.
+    hm_exec_start = workstation.succeed(
+        "systemctl show -P ExecStart home-manager-jonathan.service"
     )
+    hm_generation = _re_cron.search(
+        r"/nix/store/[^ ;]+-home-manager-generation", hm_exec_start
+    )
+    assert hm_generation, (
+        f"no home-manager generation in the unit's ExecStart: {hm_exec_start}"
+    )
+    crontab_activation_source = workstation.succeed(
+        f"cat {hm_generation.group(0)}/activate"
+    )
+    assert (
+        '/run/wrappers/bin/crontab "$HOME/.config/crontab"'
+        in crontab_activation_source
+    ), "installCrontab is missing from the deployed home-manager activation"
     assert (
         '/run/wrappers/bin/crontab "$HOME/.config/crontab" || true'
         not in crontab_activation_source
@@ -1380,6 +1447,148 @@ in
             f"{forbidden!r}:\n{drift_runner_src}"
         )
 
+    # ── VSCodium settings: declared, but extensible ───────────────────
+    #
+    # home/vscodium.nix replaced `home.file … force = true` with
+    # home-manager's `mutableUserSettings`, so settings.json is a REAL file
+    # that every activation re-merges as declared-over-live. Three
+    # properties, none of them provable by presence alone:
+    #
+    #   (a) the file is no longer a store symlink — the one step of this
+    #       migration CI cannot otherwise model, since the old generation's
+    #       symlink is removed by linkGeneration on the FIRST deploy only
+    #   (b) a key not declared in Nix survives a full activation, and a
+    #       declared key the user changed does not — and the loss is
+    #       recorded pre-merge rather than vanishing
+    #   (c) a settings file home-manager cannot parse does NOT fail
+    #       activation. This is what the mkForce override of
+    #       `vscodiumMutableUserSettings` exists for: upstream's entry ends
+    #       `|| exit 1`, and on this host a failed activation poisons the
+    #       deploy SHA and refuses to re-attempt it. If a future
+    #       home-manager renames that entry, our override silently stops
+    #       applying and THIS assertion is what catches it.
+    codium_settings = "/home/jonathan/.config/VSCodium/User/settings.json"
+    codium_drift = "/home/jonathan/.local/state/vscodium-drift"
+
+    def hm_reactivate():
+        workstation.succeed("systemctl restart home-manager-jonathan.service")
+        workstation.wait_until_succeeds(
+            "systemctl is-active home-manager-jonathan.service", timeout=120
+        )
+
+    # (a)
+    workstation.succeed(f"test -f {codium_settings}")
+    workstation.succeed(f"test ! -L {codium_settings}")
+    settled = workstation.succeed(f"cat {codium_settings}")
+    assert '"editor.formatOnSave": true' in settled, settled
+    assert '"security.workspace.trust.untrustedFiles": "prompt"' in settled, settled
+
+    # (b)
+    workstation.succeed(
+        f"install -o jonathan -g users -m 0644 ${vscodiumLiveEdited} "
+        f"{codium_settings}"
+    )
+    hm_reactivate()
+    merged = workstation.succeed(f"cat {codium_settings}")
+    assert '"zz.driftProbe": "survives"' in merged, (
+        f"undeclared key did not survive activation:\n{merged}"
+    )
+    assert '"git.autofetch": true' in merged, (
+        f"declared key was not re-asserted over the live edit:\n{merged}"
+    )
+    overridden = workstation.succeed(f"cat {codium_drift}/overridden.json")
+    assert "git.autofetch" in overridden, (
+        f"override of a declared key was not recorded pre-merge:\n{overridden}"
+    )
+    assert "zz.driftProbe" not in overridden, (
+        f"an undeclared key must not be recorded as overridden:\n{overridden}"
+    )
+
+    # (c) The file must be left exactly where it is — an earlier draft moved
+    #     it aside, which is silent loss during an unattended deploy.
+    workstation.succeed(
+        f"install -o jonathan -g users -m 0644 ${vscodiumLiveMalformed} "
+        f"{codium_settings}"
+    )
+    hm_reactivate()
+    workstation.succeed(f"cmp ${vscodiumLiveMalformed} {codium_settings}")
+    workstation.succeed(f"test ! -e {codium_drift}/holding-pen")
+    workstation.succeed(f"test -s {codium_drift}/unparseable.json")
+    # The `else` arm of the mkForce'd entry is the whole reason it exists:
+    # upstream's merge DID fail here, and the proof that its failure was
+    # caught and recorded rather than aborting activation is this marker,
+    # which the hourly report turns into a finding. Asserting only that the
+    # unit stayed active would leave the recording path unexercised.
+    workstation.succeed(f"test -s {codium_drift}/merge-failed.json")
+
+    # Recovery: a parseable file clears the marker and the merge resumes, so
+    # the finding cannot outlive the fault.
+    workstation.succeed(
+        f"install -o jonathan -g users -m 0644 ${vscodiumLiveEdited} "
+        f"{codium_settings}"
+    )
+    hm_reactivate()
+    workstation.succeed(f"test ! -e {codium_drift}/unparseable.json")
+    workstation.succeed(f"test ! -e {codium_drift}/merge-failed.json")
+    assert '"git.autofetch": true' in workstation.succeed(
+        f"cat {codium_settings}"
+    )
+
+    # (d) an UNMANAGED real directory where the extension set belongs does
+    #     not stop the deploy. VSCodium creates ~/.vscode-oss/extensions on
+    #     first run and mutableExtensionsDir = false puts that path under
+    #     home-manager, so a real directory there fails both the collision
+    #     check and the linker, and a failed activation on this host latches
+    #     the deploy SHA as poisoned.
+    #
+    #     The plant is what VSCodium actually leaves there, an
+    #     extensions.json, and the arm turns on where it ends up: the
+    #     declared set has an extensions.json of its own, so the live path
+    #     cannot say whether the old directory was moved or destroyed.
+    codium_ext = "/home/jonathan/.vscode-oss/extensions"
+    workstation.succeed(
+        "install -d -o jonathan -g users /home/jonathan/.vscode-oss && "
+        f"rm -rf {codium_ext} && "
+        f"install -d -o jonathan -g users {codium_ext} && "
+        f"printf '[]' > {codium_ext}/extensions.json && "
+        f"chown jonathan:users {codium_ext}/extensions.json"
+    )
+    workstation.succeed(f"test -d {codium_ext} -a ! -L {codium_ext}")
+    # execute, not succeed: a refusal to clobber shows up as this unit
+    # failing, and the point of the arm is to observe that outcome rather
+    # than abort on it with the reason buried in a traceback.
+    workstation.execute("systemctl restart home-manager-jonathan.service")
+    assert workstation.succeed(
+        "systemctl show -P ExecMainStatus home-manager-jonathan.service"
+    ).strip() == "0", (
+        "home-manager activation failed with an unmanaged real directory at "
+        f"{codium_ext}. VSCodium creates it on first run, so every machine "
+        "that has opened the editor fails its next deploy, and this host "
+        "latches the failed SHA as poisoned. `force` alone does not settle "
+        "it: it exempts the path from the collision check, and the linker's "
+        "`ln -Tsf` then refuses the directory, so the directory has to be "
+        "moved aside before linkGeneration runs."
+    )
+    codium_ext_target = workstation.succeed(f"readlink {codium_ext}").strip()
+    assert codium_ext_target.startswith("/nix/store/"), (
+        f"{codium_ext} is {codium_ext_target!r} rather than a store path, so "
+        "the declared extension set is not what the editor loads."
+    )
+    # Moved, not deleted — a sideloaded extension is the user's, and the
+    # planted manifest is what proves which of the two happened.
+    codium_ext_moved = workstation.succeed(
+        f"ls -d {codium_ext}.pre-nix-* | head -1"
+    ).strip()
+    assert workstation.succeed(
+        f"cat {codium_ext_moved}/extensions.json"
+    ).strip() == "[]", (
+        f"{codium_ext} was replaced without preserving what was in it; the "
+        "migration moves the old directory aside precisely so that an "
+        "extension nobody declared is recoverable after the deploy."
+    )
+    # And the declared set is really what sits there now.
+    workstation.succeed(f"test -d {codium_ext}/rust-lang.rust-analyzer")
+
     drift_fixture = "/tmp/nixos-drift-fixture"
     workstation.succeed(
         f"install -d -o jonathan -g users {drift_fixture} && "
@@ -1421,8 +1630,51 @@ in
         # (home/claude-egress-slice.nix), not drift.
         "mkdir -p $root/home/.local/share/claude/versions; "
         "printf \"#!/bin/sh\\n\" > $root/home/.local/share/claude/versions/9.9.9; "
-        "ln -s $root/home/.local/share/claude/versions/9.9.9 $root/home/.local/bin/claude'"
+        "ln -s $root/home/.local/share/claude/versions/9.9.9 $root/home/.local/bin/claude; "
+        # Codium Claude config directory (home/claude-codium-config.nix): the
+        # writable declared surface whose live layer nothing else reports on.
+        # Deliberately built at the probe's DEFAULT paths — $XDG_STATE_HOME/
+        # claude-codium and $HOME/.claude/skills, both of which already point
+        # into this fixture — rather than behind NIXOS_DRIFT_CODIUM_* env
+        # overrides, so the path construction is exercised too and not just
+        # the override plumbing.
+        "c=$root/state/claude-codium; mkdir -p $c/skills; "
+        "mkdir -p $root/home/.claude/skills/inherited-demo; "
+        "mkdir -p $root/home/.claude/skills/shadowed-demo; "
+        "mkdir -p $root/own-repo/my-skill; "
+        # MANAGED, must stay silent: a declared Codium skill is a store
+        # symlink, and an inherited one points into ~/.claude/skills.
+        "ln -s ${../home/claude-codium/skills}/declared-demo $c/skills/declared-link; "
+        "ln -s $root/home/.claude/skills/inherited-demo $c/skills/inherited-link; "
+        # DRIFT: written in place, and the promotion queue this probe exists
+        # to surface.
+        "mkdir -p $c/skills/handwritten; "
+        # DRIFT: a symlink into one of the user's own repos — route 2 from the
+        # skills README, managed by nobody.
+        "ln -s $root/own-repo/my-skill $c/skills/own-repo-link; "
+        # DRIFT *and* SHADOWING: a real directory beats the shared skill of
+        # the same name, silently, because activation leaves it alone.
+        "mkdir -p $c/skills/shadowed-demo; "
+        # Prose layer starts byte-identical to the seed, which IS the empty
+        # state and must not be reported.
+        "install -m 0644 ${../home/claude-codium/local-seed.md} $c/local.md'"
     )
+    # The analyzer's VSCodium probe, driven through the same fixture as every
+    # other probe. The override record is planted rather than produced: the
+    # real one is written pre-merge by the activation entry, which this
+    # fixture deliberately does not run — (b) above covers that path.
+    workstation.succeed(
+        "su - jonathan -c 'set -eu; "
+        f"root={drift_fixture}; "
+        "mkdir -p $root/home/.config/VSCodium/User $root/state/vscodium-drift; "
+        "install -m 0644 ${vscodiumDeclaredFixture} "
+        "$root/state/vscodium-drift/declared.json; "
+        "install -m 0644 ${vscodiumLiveFixture} "
+        "$root/home/.config/VSCodium/User/settings.json; "
+        "install -m 0644 ${vscodiumOverriddenFixture} "
+        "$root/state/vscodium-drift/overridden.json'"
+    )
+
     drift_env = (
         f"HOME={drift_fixture}/home "
         f"XDG_DATA_HOME={drift_fixture}/data "
@@ -1448,6 +1700,16 @@ in
         "config.nix",
         "Installed crontab differs from declaration",
         "Multiple worktrees share refs/heads/main",
+        # Both sides of the one deliberately-writable declared file: the
+        # promotion queue, and the silent revert.
+        "VSCodium settings live but not declared",
+        "editor.fontSize",
+        "VSCodium settings overwritten by the declared config",
+        # And the escalation: an undeclared key that disarms a guard is not
+        # the same finding as an undeclared font size, even though the two
+        # are indistinguishable on disk.
+        "VSCodium security settings live but not declared",
+        "security.workspace.trust.enabled",
     ]:
         assert marker in drift_report, (
             f"drift fixture finding {marker!r} missing:\n{drift_report}"
@@ -1468,6 +1730,75 @@ in
     local_bin = drift_section("Entries outside /nix/store in ~/.local/bin")
     assert "claude" not in local_bin, (
         f"Claude Code native installer reported as drift:\n{drift_report}"
+    )
+
+    # Codium skills live layer. The promotion queue is the point: a skill
+    # written straight into that directory works immediately and survives
+    # every deploy, so nothing distinguishes it from reviewed config until a
+    # fresh install drops it.
+    codium_live = drift_section("Codium-only skills live but not declared")
+    for entry in ["handwritten", "own-repo-link", "shadowed-demo"]:
+        assert entry in codium_live, (
+            f"undeclared Codium skill {entry!r} not reported. A skill in that "
+            "directory is permanent in practice and unreviewed, and this "
+            f"probe is the only thing that says so:\n{drift_report}"
+        )
+    # The managed shapes must stay silent, or the report is noise every hour
+    # and gets ignored — which costs the findings above, not just these.
+    for managed in ["declared-link", "inherited-link"]:
+        assert managed not in codium_live, (
+            f"managed Codium skill link {managed!r} reported as drift. A "
+            "store symlink is a declared skill and a link into "
+            f"~/.claude/skills is an inherited one:\n{drift_report}"
+        )
+    # Shadowing is the skills-side equivalent of a declared settings key
+    # being overridden, and it is reported separately because the fix is
+    # different: rename or drop the live copy, not promote it.
+    codium_shadow = drift_section(
+        "Codium skills shadowing a shared skill of the same name"
+    )
+    assert "shadowed-demo" in codium_shadow, (
+        "a live Codium skill silently shadowing a shared skill of the same "
+        f"name was not reported:\n{drift_report}"
+    )
+    for unshadowed in ["handwritten", "own-repo-link"]:
+        assert unshadowed not in codium_shadow, (
+            f"{unshadowed!r} reported as shadowing, but no shared skill of "
+            f"that name exists:\n{drift_report}"
+        )
+    # A local.md still byte-identical to the seed is the EMPTY state. This is
+    # the no-false-positive arm: it would otherwise fire on every host from
+    # the first deploy onwards, which is how an hourly report gets muted.
+    assert "Codium session notes live but not declared" not in drift_report, (
+        "local.md matching the seed byte-for-byte was reported as drift. "
+        "That fires on every freshly deployed host and trains the reader to "
+        f"ignore the whole report:\n{drift_report}"
+    )
+    # …and the other arm, which is what makes the one above mean something:
+    # write a note into local.md and it IS reported. Without this pair, a
+    # probe that never fires and a probe that always fires both look green.
+    workstation.succeed(
+        "su - jonathan -c 'printf \"\\nSomething learned mid-session.\\n\" "
+        f">> {drift_fixture}/state/claude-codium/local.md'"
+    )
+    workstation.succeed(
+        "su - jonathan -c '" + drift_env + drift_runner + "'"
+    )
+    codium_notes_report = workstation.succeed(
+        f"cat {drift_fixture}/data/nixos-drift-analyzer/latest.md"
+    )
+    assert "Codium session notes live but not declared" in codium_notes_report, (
+        "a note written into local.md was not reported. That file is the "
+        "prose half of the same layer — writable, needing no PR — so without "
+        "this the notes accumulate unreviewed and are lost on a reinstall:\n"
+        + codium_notes_report
+    )
+    # Restore the empty state, so the blocks below start from a fixture whose
+    # Codium layer differs from the seed in no way they did not ask for.
+    workstation.succeed(
+        "install -o jonathan -g users -m 0644 "
+        f"${../home/claude-codium/local-seed.md} "
+        f"{drift_fixture}/state/claude-codium/local.md"
     )
     drift_success = f"{drift_fixture}/state/nixos-drift-analyzer/last-success"
     workstation.succeed(f"test -s {drift_success}")
@@ -1939,18 +2270,39 @@ in
     fill_inventory(1400)
     rc_big, out_big = run_stubbed()
     assert rc_big == 0, f"a >128 KiB prompt must still run (rc={rc_big}):\n{out_big}"
-    fed = workstation.succeed(f"cat {stub}/stdin")
-    assert len(fed.encode()) > 131072, (
-        f"fixture must push the prompt past MAX_ARG_STRLEN, got {len(fed.encode())} B"
+    # Sized and matched in the guest rather than read back here: a read-back
+    # of a payload this size came back short (130560 B of the 140 KiB+ on
+    # disk), and a short read is indistinguishable from the truncation this
+    # arm exists to detect. Small answers cross the channel reliably.
+    fed_bytes = int(workstation.succeed(f"stat -c %s {stub}/stdin").strip())
+    assert fed_bytes > 131072, (
+        f"fixture must push the prompt past MAX_ARG_STRLEN, got {fed_bytes} B"
     )
-    assert fed.startswith("PROMPT-MD-MARKER") and f"{probe_sess}/final.json" in fed, (
-        "the model must receive prompt.md plus the precomputed window"
+    fed_head = workstation.succeed(f"head -c 16 {stub}/stdin").strip()
+    assert fed_head == "PROMPT-MD-MARKER", (
+        f"the model must receive prompt.md first, got {fed_head!r}"
     )
-    assert "synthetic-proposal-with-a-realistic-slug-length-1400.md" in fed, (
-        "the whole inventory must reach the model, not a truncation"
+    assert workstation.execute(
+        f"grep -qF '{probe_sess}/final.json' {stub}/stdin"
+    )[0] == 0, "the model must receive the precomputed window"
+    # Counted, not sampled: the inventory is sorted LC_ALL=C, so the
+    # highest-numbered slug sits mid-list and finding it proves nothing about
+    # the tail.
+    fed_listed = int(workstation.succeed(
+        f"grep -c synthetic-proposal-with-a-realistic-slug-length {stub}/stdin"
+    ).strip())
+    assert fed_listed == 1400, (
+        f"the whole inventory must reach the model, got {fed_listed} of 1400"
+    )
+    # Sized in the guest first, for the same reason: a prompt that DID travel
+    # in argv would be too big to read back whole, and a short read could
+    # pass both of these.
+    argv_bytes = int(workstation.succeed(f"stat -c %s {stub}/argv").strip())
+    assert argv_bytes < 4096, (
+        f"the prompt must not travel in argv ({argv_bytes} B of argv)"
     )
     argv_big = workstation.succeed(f"cat {stub}/argv")
-    assert "PROMPT-MD-MARKER" not in argv_big and len(argv_big) < 4096, (
+    assert "PROMPT-MD-MARKER" not in argv_big, (
         f"the prompt must not travel in argv:\n{argv_big[:2000]}"
     )
     # The prompt is untrusted transcript content: the tool SURFACE must be
@@ -2156,6 +2508,137 @@ in
     # writeTextFile body, tighten this to a regex/word-boundary check.
     assert 'ENV{ID_MEDIA_PLAYER}=""' not in kindle_rule, \
         f"kindle rule clears ID_MEDIA_PLAYER — breaks uaccess; see PR #108 regression:\n{kindle_rule}"
+
+    # QMK keyboards (hardware.keyboard.qmk) must be flashable by the seat
+    # user without sudo. dummy_hcd + g_serial enumerate a real CDC-ACM USB
+    # device with any VID:PID, which is what a Caterina bootloader is, so
+    # udev, the uaccess ACL and the open all run as they do for a real
+    # keyboard. The Linux-gadget id is the control: same device, an id no
+    # QMK rule matches, so it must be refused, and refused with EACCES
+    # rather than ENOENT.
+    workstation.succeed("modprobe dummy_hcd")
+
+    def usb_gadget_access(vid, pid):
+        workstation.succeed(
+            f"modprobe g_serial use_acm=1 idVendor=0x{vid} idProduct=0x{pid}"
+        )
+        try:
+            # `if`, not `&&`: the driver runs commands under pipefail, and a
+            # trailing false `[ ]` would fail the loop even after a match.
+            dev = workstation.wait_until_succeeds(
+                "for d in /sys/bus/usb/devices/*; do"
+                f" if [ \"$(cat $d/idVendor 2>/dev/null):$(cat $d/idProduct 2>/dev/null)\" = {vid}:{pid} ];"
+                " then echo $d; fi; done | grep .",
+                timeout=60,
+            ).strip()
+            tty = workstation.wait_until_succeeds(
+                f"ls -1 {dev}/*/tty/ | grep '^ttyACM'", timeout=60
+            ).strip()
+            workstation.succeed("udevadm settle")
+            usbfs = workstation.succeed(
+                f"udevadm info -q property --property=DEVNAME --value -p {dev}"
+            ).strip()
+            nodes = [usbfs, f"/dev/{tty}"]
+            print(f"[diag] {vid}:{pid}\n" + workstation.succeed(
+                "${pkgs.acl}/bin/getfacl -p " + " ".join(nodes)
+            ))
+            return {
+                n: workstation.execute(f"su jonathan -c '${devOpenProbe} {n}'")[1].strip()
+                for n in nodes
+            }
+        finally:
+            workstation.succeed("modprobe -r g_serial")
+
+    # Caterina as on SparkFun and Arduino-id Pro Micros, and ATmega32U4 DFU.
+    for vid, pid in [("1b4f", "9205"), ("2341", "0036"), ("03eb", "2ff4")]:
+        got = usb_gadget_access(vid, pid)
+        assert set(got.values()) == {"OK"}, \
+            f"jonathan cannot open QMK bootloader {vid}:{pid} read-write: {got}"
+
+    got = usb_gadget_access("0525", "a4a7")
+    assert set(got.values()) == {"EACCES"}, \
+        f"non-QMK device 0525:a4a7 must be refused with EACCES: {got}"
+
+    workstation.succeed("modprobe -r dummy_hcd")
+
+    # corne-miss-beep (home/corne-miss-beep.nix): with no Corne attached the
+    # user service waits and rescans instead of crash-looping, and the
+    # listener plays its sound for a miss report ('Q' 'M' 0x01) and for
+    # nothing else. A FIFO stands in for the hidraw node and `touch` for the
+    # player, via the listener's CORNE_MISS_BEEP_* seams.
+    workstation.wait_for_unit("corne-miss-beep.service", "jonathan")
+    workstation.wait_until_succeeds(
+        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
+        "journalctl --user -u corne-miss-beep.service --no-pager' "
+        "| grep -q 'no Corne raw HID interface; waiting'",
+        timeout=60,
+    )
+    # Still the same process after several 3 s rescans: no crash/restart loop.
+    workstation.sleep(10)
+    restarts = workstation.succeed(
+        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
+        "systemctl --user show -P NRestarts corne-miss-beep.service'"
+    ).strip()
+    assert restarts == "0", f"corne-miss-beep restarted {restarts} times while waiting"
+    workstation.succeed(
+        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
+        "systemctl --user is-active corne-miss-beep.service'"
+    )
+    cmb = "/tmp/cmb"
+    workstation.succeed(f"su jonathan -c 'mkdir -p {cmb} && mkfifo {cmb}/fifo'")
+    workstation.succeed(
+        f"su - jonathan -c 'CORNE_MISS_BEEP_DEVICE={cmb}/fifo "
+        f"CORNE_MISS_BEEP_PLAYER=\"touch {cmb}/beeped\" "
+        f"CORNE_STATS_FILE={cmb}/stats.tsv "
+        f"setsid -f timeout 60 corne-miss-beep >{cmb}/log 2>&1'"
+    )
+
+    def cmb_send(payload):
+        # Opening the FIFO for write blocks until the listener has it open.
+        workstation.succeed(f"su jonathan -c \"printf '{payload}' > {cmb}/fifo\"", timeout=10)
+
+    # Near misses: wrong prefix, wrong message type, marker not at offset 0.
+    for payload in ["XM\\001", "QM\\002", "XQM\\001"]:
+        cmb_send(payload)
+        workstation.sleep(1)
+        workstation.fail(f"test -e {cmb}/beeped")
+    cmb_send("QM\\001")
+    workstation.wait_until_succeeds(f"test -e {cmb}/beeped", timeout=10)
+    workstation.succeed(f"rm {cmb}/beeped")  # stats reports below must not beep
+
+    # Typing counts ('Q' 'S', keystrokes 48, backspaces 2, misses 1, uint16 LE)
+    # land in the stats file, and corne-accuracy turns them into 95.8 %.
+    cmb_send("QS\\060\\000\\002\\000\\001\\000")
+    workstation.wait_until_succeeds(
+        f"grep -qP '^\\d{{4}}-\\d\\d-\\d\\dT[\\d:]+\\t48\\t2\\t1$' {cmb}/stats.tsv", timeout=10
+    )
+    summary = workstation.succeed(
+        f"su - jonathan -c 'CORNE_STATS_FILE={cmb}/stats.tsv corne-accuracy'"
+    )
+    today = next(l for l in summary.splitlines() if l.startswith("today "))
+    assert "95.8% accuracy" in today and " 48 keys" in today and "2.1 missed" in today, summary
+    # Not a stats report: marker not at offset 0, or too short to carry counts.
+    rows = workstation.succeed(f"wc -l < {cmb}/stats.tsv").strip()
+    for payload in ["XQS\\060\\000\\002\\000\\001\\000", "QS\\060\\000\\002"]:
+        cmb_send(payload)
+        workstation.sleep(1)  # one report per read, as from the device
+    assert workstation.succeed(f"wc -l < {cmb}/stats.tsv").strip() == rows, \
+        workstation.succeed(f"cat {cmb}/stats.tsv")
+    workstation.fail(f"test -e {cmb}/beeped")
+    print("[diag] corne-miss-beep log:\n" + workstation.succeed(f"cat {cmb}/log"))
+
+    # A persistently failing player is logged once, not once per miss.
+    workstation.succeed(f"su jonathan -c 'mkfifo {cmb}/fifo2'")
+    workstation.succeed(
+        f"su - jonathan -c 'CORNE_MISS_BEEP_DEVICE={cmb}/fifo2 "
+        f"CORNE_MISS_BEEP_PLAYER=false CORNE_STATS_FILE={cmb}/stats2.tsv "
+        f"setsid -f timeout 60 corne-miss-beep >{cmb}/log2 2>&1'"
+    )
+    for _ in range(3):
+        workstation.succeed(f"su jonathan -c \"printf 'QM\\001' > {cmb}/fifo2\"", timeout=10)
+        workstation.sleep(1)
+    failures = workstation.succeed(f"grep -c 'player exited 1' {cmb}/log2").strip()
+    assert failures == "1", workstation.succeed(f"cat {cmb}/log2")
 
     # claude-agent-N users (modules/nixos/claude-agent-users.nix) must be
     # hidden from the LightDM greeter. slick-greeter builds its user list
@@ -3442,9 +3925,32 @@ in
             if agg_notify_count() > baseline:
                 return
             _time.sleep(2)
+        # A marker count alone cannot tell "the notifier never ran" from "it
+        # ran, logged the marker, and this query did not return it" — the
+        # second is what a chatty sibling user unit flooding the shared user
+        # journal produces, and the old wording asserted the first outright,
+        # sending the reader after the wrong bug. The unit's own accounting
+        # discriminates: an empty ExecMainStartTimestamp means it never
+        # executed; a populated one with no marker in its journal means it
+        # ran and answered wrongly.
+        state = workstation.succeed(
+            "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
+            "systemctl --user show aggregator-ingest-failure-notify.service "
+            "-p ActiveState -p Result -p NRestarts -p InvocationID "
+            "-p ExecMainStartTimestamp' || true"
+        ).strip()
+        notify_journal = workstation.succeed(
+            "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
+            "journalctl --user -u aggregator-ingest-failure-notify.service "
+            "-n 50 --no-pager' || true"
+        )
         raise AssertionError(
-            f"aggregator OnFailure notifier never fired for {what}; marker "
-            f"count stuck at {agg_notify_count()} (baseline {baseline})"
+            f"aggregator OnFailure notifier recorded no new marker for {what} "
+            f"within 60s; count {agg_notify_count()} (baseline {baseline}).\n"
+            f"notifier unit state (empty ExecMainStartTimestamp = never ran, "
+            f"populated = it ran and the marker is missing or unreadable):\n"
+            f"{state}\n"
+            f"notifier journal (last 50):\n{notify_journal}"
         )
 
     agg_baseline = agg_notify_count()
@@ -3722,9 +4228,11 @@ in
         "systemctl --user start aggregator-ingest.timer'"
     )
 
-    # ai-client-config-codex-sync — pull the latest migration code before
-    # rendering Claude config into Codex. Exercise the real systemd unit
-    # against a local Git adapter: no network, no test-only service path.
+    # ai-client-config-codex-sync — pull the latest renderer from
+    # claude-config before rendering Claude config into Codex. Exercise the
+    # real systemd unit against a local Git adapter shaped like claude-config
+    # (default branch master, renderer under codex/scripts/): no network, no
+    # test-only service path.
     fixture = "/home/jonathan/.local/state/ai-client-config-sync/fixture"
     output = "/home/jonathan/.codex/claude-setup-mirror/test-output"
     network_output = "/home/jonathan/.codex/claude-setup-mirror/network-output"
@@ -3734,7 +4242,7 @@ in
     claude_state_output = "/home/jonathan/.codex/claude-setup-mirror/claude-state-output"
     failure = "/home/jonathan/.local/state/ai-client-config-sync/last-failure"
     workstation.succeed(
-        f"install -d -o jonathan -g users {fixture} {fixture}/scripts && "
+        f"install -d -o jonathan -g users {fixture} {fixture}/codex/scripts && "
         "install -d -o jonathan -g users /home/jonathan/.codex/claude-setup-mirror && "
         "install -d -o jonathan -g users /home/jonathan/.codex/sessions && "
         "install -d -o jonathan -g users /home/jonathan/.codex/skills/.system/builtin && "
@@ -3805,16 +4313,16 @@ in
         "printf '# local rules\\n' > /home/jonathan/.codex/rules/default.rules && "
         "printf '{}\\n' > /home/jonathan/.agents/plugins/marketplace.json && "
         "chown -R jonathan:users /home/jonathan/.codex /home/jonathan/.agents/plugins && "
-        f"su - jonathan -c 'git init -b main {fixture} && "
+        f"su - jonathan -c 'git init -b master {fixture} && "
         f"git -C {fixture} config user.name vm-test && "
         f"git -C {fixture} config user.email vm-test@example.invalid'"
     )
 
     def commit_renderer(version, body):
         workstation.succeed(
-            f"printf '%s\\n' {body} > {fixture}/scripts/sync_codex.py && "
-            f"chown jonathan:users {fixture}/scripts/sync_codex.py && "
-            f"su - jonathan -c 'git -C {fixture} add scripts/sync_codex.py && "
+            f"printf '%s\\n' {body} > {fixture}/codex/scripts/sync_codex.py && "
+            f"chown jonathan:users {fixture}/codex/scripts/sync_codex.py && "
+            f"su - jonathan -c 'git -C {fixture} add codex/scripts/sync_codex.py && "
             f"git -C {fixture} commit -m {version}'"
         )
 
@@ -3868,7 +4376,6 @@ in
         user_systemctl
         + " set-environment "
         + f"AI_CLIENT_CONFIG_REMOTE=file://{fixture} "
-        + "AI_CLIENT_CONFIG_REF=main "
         + "AI_CLIENT_CONFIG_ALLOW_FILE_REMOTE=1 "
         + "AI_CLIENT_CONFIG_SYNC_TIMEOUT_SECONDS=10 "
         + f"AI_CLIENT_CONFIG_NETWORK_OUTPUT={network_output} "
@@ -3931,6 +4438,16 @@ in
             workstation.succeed(f"stat -c %i {output_root}").strip(),
             workstation.succeed(f"stat -c %i {pin}").strip(),
         )
+    # Mirror semantics: hand-made content where the mirror renders a file is
+    # blasted. A non-empty directory at ~/.codex/AGENTS.md must not make every
+    # hourly publish fail with rsync "cannot delete non-empty directory".
+    workstation.succeed(
+        "rm -f /home/jonathan/.codex/AGENTS.md && "
+        "install -d -o jonathan -g users /home/jonathan/.codex/AGENTS.md/hand-made && "
+        "printf 'blocker\\n' > /home/jonathan/.codex/AGENTS.md/hand-made/file && "
+        # install -d leaves the intermediate AGENTS.md directory root-owned.
+        "chown -R jonathan:users /home/jonathan/.codex/AGENTS.md"
+    )
     workstation.succeed(
         "install -d -o jonathan -g users /home/jonathan/.codex/skills/skills/skills/obsolete && "
         "printf 'nested cruft\\n' > /home/jonathan/.codex/skills/skills/skills/obsolete/SKILL.md && "
@@ -4005,6 +4522,8 @@ in
     assert workstation.succeed(f"cat {bus_output}").strip() == "hidden"
     assert workstation.succeed(f"cat {proc_output}").strip() == "hidden"
     workstation.fail("test -e /home/jonathan/.codex/unmanaged-proof")
+    workstation.succeed("test -f /home/jonathan/.codex/AGENTS.md")
+    assert workstation.succeed("cat /home/jonathan/.codex/AGENTS.md").strip() == "stable"
     expected_commit = workstation.succeed(
         f"su - jonathan -c 'git -C {fixture} rev-parse --verify HEAD'"
     ).strip()
@@ -4012,7 +4531,7 @@ in
         "cat /home/jonathan/.local/state/ai-client-config-sync/last-success"
     )
     assert f"commit={expected_commit}" in success_text, success_text
-    assert "ref=main" in success_text, success_text
+    assert "ref=master" in success_text, success_text
 
     # Renderer failure must surface its exact stage/status while preserving
     # the last successful output. OnFailure may alert, but recovery data is
@@ -4082,10 +4601,73 @@ in
         f"{sync_script_text}"
     )
 
+    # Codex `--profile <name>` layers ~/.codex/<name>.config.toml over the
+    # mirrored config.toml. Those files sit outside the mirror, so the sync
+    # stages them as check input only: a loosening one blocks the whole
+    # publish, a harmless one passes, and neither is ever written or pruned.
+    # The stand-in renders first and then floors the staged profiles, the
+    # order and selection (glob + is_file) of claude-config's check.
+    profile = "/home/jonathan/.codex/p.config.toml"
+    profiles_seen = "/home/jonathan/.codex/claude-setup-mirror/profiles-seen"
+    commit_renderer(
+        "profiles",
+        "'import os, tomllib' 'from pathlib import Path' "
+        "'codex = Path.home() / \".codex\"' "
+        "'(codex / \"claude-setup-mirror\").mkdir(parents=True, exist_ok=True)' "
+        "'(codex / \"AGENTS.md\").write_text(\"profiles\\n\")' "
+        "'Path(os.environ[\"AI_CLIENT_CONFIG_TEST_OUTPUT\"]).write_text(\"profiles\\n\")' "
+        "'seen = [p.name for p in sorted(codex.glob(\"*.config.toml\")) if p.is_file()]' "
+        "'(codex / \"claude-setup-mirror\" / \"profiles-seen\").write_text(\"\".join(n + \"\\n\" for n in seen))' "
+        "'loose = [n for n in seen if tomllib.loads((codex / n).read_text()).get(\"approval_policy\", \"never\") != \"never\"]' "
+        "'raise SystemExit(1 if loose else 0)'",
+    )
+    workstation.succeed(
+        user_systemctl
+        + " set-environment AI_CLIENT_CONFIG_SYNC_TIMEOUT_SECONDS=10'"
+    )
+
+    def profile_fingerprint():
+        return workstation.succeed(
+            f"stat -c '%F %i %Y %s' {profile} && cat {profile}"
+        )
+
+    workstation.succeed(
+        f"printf '%s\\n' 'approval_policy = \"on-request\"' > {profile} && "
+        f"chown jonathan:users {profile} && touch -d @1700000000 {profile}"
+    )
+    loosening_before = profile_fingerprint()
+    workstation.succeed(
+        user_systemctl + " reset-failed ai-client-config-codex-sync.service'"
+    )
+    workstation.fail(user_systemctl + " start ai-client-config-codex-sync.service'")
+    failure_lines = workstation.succeed(f"cat {failure}").splitlines()
+    assert "stage=render" in failure_lines, failure_lines
+    assert "status=1" in failure_lines, failure_lines
+    # Nothing from the failed run reached the live home.
+    assert workstation.succeed(f"cat {output}").strip() == "v2"
+    assert workstation.succeed("cat /home/jonathan/.codex/AGENTS.md").strip() == "stable"
+    workstation.fail(f"test -e {profiles_seen}")
+    assert profile_fingerprint() == loosening_before
+
+    workstation.succeed(
+        f"printf '%s\\n' 'model = \"x\"' > {profile} && "
+        f"chown jonathan:users {profile} && touch -d @1700000000 {profile}"
+    )
+    harmless_before = profile_fingerprint()
+    workstation.succeed(
+        user_systemctl + " reset-failed ai-client-config-codex-sync.service'"
+    )
+    workstation.succeed(user_systemctl + " start ai-client-config-codex-sync.service'")
+    assert workstation.succeed(f"cat {output}").strip() == "profiles"
+    # The harmless pass is not vacuous: the check saw the live profile.
+    assert workstation.succeed(f"cat {profiles_seen}").split() == ["p.config.toml"]
+    assert profile_fingerprint() == harmless_before
+    workstation.succeed(f"rm -f {profile}")
+
     # A malformed upstream revision must fail before execution and identify
     # the missing contract explicitly.
     workstation.succeed(
-        f"su - jonathan -c 'git -C {fixture} rm scripts/sync_codex.py && "
+        f"su - jonathan -c 'git -C {fixture} rm codex/scripts/sync_codex.py && "
         f"git -C {fixture} commit -m missing-renderer'"
     )
     workstation.succeed(
@@ -6075,6 +6657,320 @@ in
     workstation.succeed("systemctl start home-manager-jonathan.service")
     workstation.succeed("test -f /home/jonathan/.claude/dcg.toml")
 
+    # home/claude-codium-config.nix — the Claude config directory that only
+    # editor-started sessions use, which is what gives Codium its own
+    # CLAUDE.md and its own skills/ without forking the shared ~/.claude.
+    #
+    # Claude reads EVERYTHING from its config directory, so relocating it
+    # drops whatever is not re-provided, silently and at session start. Both
+    # halves of that are behaviour worth pinning: what is linked back at
+    # ~/.claude (without it an editor session comes up with no permissions,
+    # no hooks and no credentials while looking perfectly healthy), and what
+    # activation must NOT touch on a re-run (without that the mutable layer
+    # this directory exists for is a lie, and a skill written mid-session is
+    # gone at the next deploy).
+    #
+    # This block sits here rather than at the end of the lane because by then
+    # ~/.claude/skills is a symlink into the read-only projection mount, and
+    # the planted-skill arms below need to write there.
+    codium = "/home/jonathan/.local/state/claude-codium"
+
+    # A real directory, not a store symlink. Claude writes .claude.json,
+    # projects/, sessions/, session-env/ and backups/ in here, so a store
+    # symlink farm would be read-only at exactly the paths it needs to write
+    # — which is the whole reason this is an activation script and not
+    # home.file.
+    workstation.succeed(f"test -d {codium} -a ! -L {codium}")
+
+    # The entries linked straight back at the shared ~/.claude. readlink
+    # rather than `test -e`, deliberately: it asserts the link AND its target
+    # path, and it still holds when the target does not exist yet (this VM
+    # has no .credentials.json), where `test -e` would follow the link and
+    # fail for the wrong reason.
+    #
+    # settings.json is the one that carries the security requirement. Every
+    # permission rule and every hook comes from it, and the hook commands are
+    # $HOME-anchored absolute paths, so they do not move with the config
+    # directory — linking this one file is what makes the global security
+    # configuration apply to an editor session too.
+    for codium_entry in ["settings.json", ".credentials.json", "agents", "commands"]:
+        codium_target = workstation.succeed(
+            f"readlink {codium}/{codium_entry}"
+        ).strip()
+        assert codium_target == f"/home/jonathan/.claude/{codium_entry}", (
+            f"{codium}/{codium_entry} points at {codium_target!r} instead of "
+            f"the shared /home/jonathan/.claude/{codium_entry}. An editor "
+            "session reads this directory and nothing else, so whatever that "
+            "entry was carrying is simply absent from it — for "
+            "settings.json that is every permission rule and every hook, "
+            "i.e. an editor Claude running with no security configuration "
+            "at all, and nothing in the session would say so."
+        )
+
+    # .claude.json is NOT under ~/.claude, and the distinction is load-
+    # bearing: the file Claude actually uses is $HOME/.claude.json, which is
+    # where the local MCP servers are registered. A relocated config
+    # directory without this link starts with none of them. Pinned to the
+    # exact path because ~/.claude/.claude.json also exists on this host and
+    # is the empty one — linking that instead looks right and silently costs
+    # every local server.
+    codium_json = workstation.succeed(f"readlink {codium}/.claude.json").strip()
+    assert codium_json == "/home/jonathan/.claude.json", (
+        f"{codium}/.claude.json points at {codium_json!r}. It has to be "
+        "/home/jonathan/.claude.json, the file that holds the local MCP "
+        "server registrations; ~/.claude/.claude.json is a different and "
+        "empty file, so an editor session would come up with no local MCP "
+        "servers and no project history."
+    )
+
+    # CLAUDE.md comes from the store, so it cannot be edited into something
+    # else between deploys, and it EXTENDS the global rules rather than
+    # replacing them — the `@`-import is the only reason a Codium-scoped file
+    # does not mean giving up everything in ~/.claude/CLAUDE.md.
+    codium_md = workstation.succeed(f"readlink {codium}/CLAUDE.md").strip()
+    assert codium_md.startswith("/nix/store/"), (
+        f"{codium}/CLAUDE.md resolves to {codium_md!r}, outside the store. "
+        "The declared file is the point: a writable CLAUDE.md here is one a "
+        "session can rewrite, and the mutable prose layer is local.md."
+    )
+    codium_md_text = workstation.succeed(f"cat {codium}/CLAUDE.md")
+    for codium_import in [
+        "@/home/jonathan/.claude/CLAUDE.md",
+        "@/home/jonathan/.local/state/claude-codium/local.md",
+    ]:
+        assert codium_import in codium_md_text, (
+            f"the Codium CLAUDE.md no longer imports {codium_import!r}. "
+            "Without the first one an editor session loses every global "
+            "rule, including the security ones, and gets only the handful "
+            "of editor notes in this file; without the second the mutable "
+            "prose layer is written but never read."
+        )
+
+    # local.md is seeded once and is the user's from then on. Writable by its
+    # owner, because a session writing to it is the entire point.
+    workstation.succeed(f"su jonathan -c 'test -w {codium}/local.md'")
+
+    # ---- what a re-activation must leave alone ---------------------------
+    #
+    # Everything above is composition. This is the durability claim, and it
+    # is the one a future edit is most likely to break by reaching for the
+    # obvious implementation: build the directory from scratch each run.
+    #
+    # Four plants, then one real activation over the top of them.
+    workstation.succeed(
+        "install -d -o jonathan -g users "
+        "/home/jonathan/.claude/skills/vm-global-skill && "
+        "printf 'inherited from the shared config\\n' > "
+        "/home/jonathan/.claude/skills/vm-global-skill/SKILL.md"
+    )
+    # (1) a skill written straight into the live layer, as a REAL directory —
+    #     the thing someone does mid-session when a skill is worth having
+    #     before it is worth a PR.
+    workstation.succeed(
+        f"install -d -o jonathan -g users {codium}/skills/vm-live-skill && "
+        f"printf 'written-live\\n' > {codium}/skills/vm-live-skill/SKILL.md"
+    )
+    # (2) a real directory whose name COLLIDES with an inherited skill. The
+    #     live one has to win: it is the version being iterated on, and
+    #     clobbering it would throw away exactly the work this layer holds.
+    workstation.succeed(
+        "install -d -o jonathan -g users "
+        "/home/jonathan/.claude/skills/vm-collide && "
+        "printf 'the shared copy\\n' > "
+        "/home/jonathan/.claude/skills/vm-collide/SKILL.md"
+    )
+    workstation.succeed(
+        f"install -d -o jonathan -g users {codium}/skills/vm-collide && "
+        f"printf 'local-wins\\n' > {codium}/skills/vm-collide/SKILL.md"
+    )
+    # (3) a DANGLING link, standing in for a skill that has since been
+    #     removed upstream. This one must go, or a removed skill keeps
+    #     resolving forever.
+    workstation.succeed(f"ln -sfn /nonexistent {codium}/skills/vm-stale-link")
+    # (4) a WORKING symlink the user made by hand into one of their own
+    #     directories — the natural way to do route 2 from the skills
+    #     README. It has to survive, and it is what pins the sweep to
+    #     dangling links only: a sweep of every symlink would delete this
+    #     silently on the next deploy, and the same blanket sweep is what
+    #     would wipe every inherited skill on a run where
+    #     claude-runtime-links.service had not populated ~/.claude/skills
+    #     yet.
+    workstation.succeed(
+        "install -d -o jonathan -g users /home/jonathan/vm-own-skill && "
+        "printf 'my own\\n' > /home/jonathan/vm-own-skill/SKILL.md && "
+        f"ln -sfn /home/jonathan/vm-own-skill {codium}/skills/vm-own-link"
+    )
+    # (4b) an OBSOLETE link into a previous generation's declared source — a
+    #      skill since deleted from home/claude-codium/skills. Its store
+    #      target stays valid for as long as any generation retains it, so
+    #      the link never dangles, a target-blind sweep keeps it, and the
+    #      deleted skill goes on being discovered. The fixture target is a
+    #      store path from the closure precisely so that it RESOLVES in the
+    #      VM, exactly as a retained old generation's would.
+    workstation.succeed(
+        f"ln -sfn ${../home/claude-codium} {codium}/skills/vm-obsolete-declared"
+    )
+    # (4c) …and its counterpart: a link into THIS generation's declared
+    #      source must survive. The pair is what pins the sweep to "a store
+    #      path other than the current one" rather than "every store path",
+    #      which would delete the Codium-only skills on the very deploy that
+    #      declared them. No Codium-only skill is declared yet, so without
+    #      this arm the keep-branch would first run for real on whoever adds
+    #      the first one.
+    workstation.succeed(
+        f"ln -sfn ${../home/claude-codium/skills}/README.md "
+        f"{codium}/skills/vm-declared-current"
+    )
+    # (5) an edit to the prose layer.
+    workstation.succeed(f"printf 'vm-local-marker\\n' >> {codium}/local.md")
+    # (6) a REAL FILE where an inherited link belongs. This is what a future
+    #     Claude version that wrote .claude.json to a temp file and renamed
+    #     it would leave behind, and that file would hold its own MCP set
+    #     and project state. 2.1.311 writes through the symlink instead
+    #     (measured on the host, not in here), so this is a guard against a
+    #     version change rather than current behaviour — and the thing it
+    #     guards against is `ln -sfn` DELETING the file on the next deploy.
+    workstation.succeed(f"rm {codium}/.claude.json")
+    workstation.succeed(
+        f"printf 'forked by a future version\\n' > {codium}/.claude.json"
+    )
+    # (7) a REAL DIRECTORY where an inherited link belongs. `ln -sfn X dir`
+    #     creates dir/X and exits 0 rather than replacing it, so without a
+    #     guard this entry stops being inherited and the only trace is a
+    #     nested link nobody reads.
+    workstation.succeed(f"rm {codium}/commands")
+    workstation.succeed(
+        f"install -d -o jonathan -g users {codium}/commands && "
+        f"printf 'planted\\n' > {codium}/commands/planted.md"
+    )
+
+    workstation.succeed("systemctl restart home-manager-jonathan.service")
+    assert workstation.succeed(
+        "systemctl show -P ExecMainStatus home-manager-jonathan.service"
+    ).strip() == "0"
+
+    # (1) survived, as a real directory with its content intact.
+    workstation.succeed(
+        f"test -d {codium}/skills/vm-live-skill -a "
+        f"! -L {codium}/skills/vm-live-skill"
+    )
+    assert workstation.succeed(
+        f"cat {codium}/skills/vm-live-skill/SKILL.md"
+    ).strip() == "written-live", (
+        "activation rewrote a skill that was written straight into "
+        f"{codium}/skills. That directory is the mutable half of this layer "
+        "— the reason it is a writable path and not a store symlink farm — "
+        "so a skill written mid-session has to outlive every deploy. It now "
+        "does not, and the only warning anyone gets is the skill going "
+        "missing."
+    )
+    # (2) the collision resolved towards the live copy.
+    #
+    # The nesting assertion first, and it is the one that gives this arm
+    # teeth. `ln -sfn X some-real-dir` creates some-real-dir/X and exits 0
+    # rather than replacing the directory, so with the real-directory-wins
+    # guard DELETED the content check below still reads "local-wins" and
+    # still passes. Without this line the arm proves nothing about the
+    # guard.
+    workstation.succeed(f"test ! -e {codium}/skills/vm-collide/vm-collide")
+    assert workstation.succeed(
+        f"cat {codium}/skills/vm-collide/SKILL.md"
+    ).strip() == "local-wins", (
+        "a real directory in the Codium skills/ was replaced by the "
+        "same-named skill from ~/.claude/skills. That is the live-authored "
+        "version of a skill being iterated on, and the inherited copy is "
+        "the one it was forked from, so this deletes the newer work and "
+        "restores the older silently."
+    )
+    # (3) the dangling link is gone. `! -L` and not `! -e`: -e follows the
+    #     link, so it is already true for a dangling one and the assertion
+    #     would pass without any sweep existing.
+    workstation.succeed(f"test ! -L {codium}/skills/vm-stale-link")
+    # (4) …while the user's own WORKING symlink is still there, still a
+    #     symlink, still pointing where they put it. This and the line above
+    #     are a pair: together they say the sweep discriminates on whether
+    #     the target resolves, rather than deleting every symlink it finds.
+    codium_own = workstation.succeed(
+        f"readlink {codium}/skills/vm-own-link"
+    ).strip()
+    assert codium_own == "/home/jonathan/vm-own-skill", (
+        f"a hand-made symlink in the Codium skills/ now reads {codium_own!r}. "
+        "Sweeping every symlink and relinking from scratch is the shape that "
+        "does this, and it has a worse consequence than losing one link: on "
+        "any activation where claude-runtime-links.service has not populated "
+        "~/.claude/skills yet, it deletes every inherited skill and recreates "
+        "none, and nothing re-runs activation until the next deploy."
+    )
+    # (4b) the obsolete declared link is gone. The target still RESOLVES, so
+    #      this cannot pass by way of the dangling sweep: only a sweep that
+    #      reads the target and compares it against the current declared
+    #      store path removes it. Without one, removing a skill from
+    #      home/claude-codium/skills does not remove it from editor
+    #      sessions — it keeps being discovered, from a store path no
+    #      declaration mentions any more.
+    workstation.succeed(f"test ! -L {codium}/skills/vm-obsolete-declared")
+    # (4c) while the current generation's declared link is untouched.
+    codium_declared = workstation.succeed(
+        f"readlink {codium}/skills/vm-declared-current"
+    ).strip()
+    assert codium_declared.startswith("/nix/store/"), (
+        f"the link into the current declared source now reads "
+        f"{codium_declared!r}. Sweeping every store-targeted link is the "
+        "shape that does this, and it deletes every Codium-only skill on "
+        "the same deploy that declares them: the link loop recreates them, "
+        "but a sweep ordered after it would leave none, and nothing re-runs "
+        "activation until the next deploy."
+    )
+    # A loose file in the declared-skills source must not become a skill:
+    # only directories are linked, which is what keeps that directory's own
+    # README out of the set.
+    workstation.succeed(f"test ! -e {codium}/skills/README.md")
+    # …while a live skill inherited from the shared config IS linked, which
+    # is what keeps the ~110 user-scope skills reachable from an editor
+    # session at all.
+    codium_skill = workstation.succeed(
+        f"readlink {codium}/skills/vm-global-skill"
+    ).strip()
+    assert codium_skill == "/home/jonathan/.claude/skills/vm-global-skill", (
+        f"a skill in ~/.claude/skills is linked as {codium_skill!r}. "
+        "Nothing inherits into a relocated config directory by itself, so "
+        "an editor session sees only the skills this loop links plus the "
+        "built-in ones."
+    )
+    # (5) the prose edit survived. Seeded once, never flattened.
+    assert "vm-local-marker" in workstation.succeed(f"cat {codium}/local.md"), (
+        "activation overwrote local.md, which is the writable prose layer "
+        "the declared CLAUDE.md imports. It is seeded when absent and is "
+        "the user's from then on; re-seeding it on every deploy throws away "
+        "whatever a session recorded there."
+    )
+    # (6) the real file was NOT deleted. Losing the inherited link is the
+    #     acceptable outcome here; deleting a file that holds the only copy
+    #     of a session's MCP set and project state is not.
+    assert workstation.succeed(
+        f"cat {codium}/.claude.json"
+    ).strip() == "forked by a future version", (
+        "activation replaced a REAL .claude.json with a symlink, destroying "
+        "it. That file is what a Claude version writing via temp-file-and-"
+        "rename would leave behind, and it would be the only copy of that "
+        "session's MCP registrations and project state. The entry is "
+        "allowed to stop being inherited; the data is not allowed to go."
+    )
+    # (7) the real directory survived AND the link did not nest inside it.
+    workstation.succeed(f"test ! -e {codium}/commands/commands")
+    workstation.succeed(f"test -f {codium}/commands/planted.md")
+
+    # Hygiene, same reason as the session-reflect block far above: the
+    # claude-runtime-mounts section below asserts the projection takes
+    # ~/.claude/skills over, and an empty directory left here blocks it
+    # exactly as a full one would. `rmdir` so anything unexpected under
+    # there fails loudly rather than being deleted silently.
+    workstation.succeed(
+        "rm -r /home/jonathan/.claude/skills/vm-global-skill "
+        "/home/jonathan/.claude/skills/vm-collide"
+    )
+    workstation.succeed("rmdir /home/jonathan/.claude/skills")
+
     # claude-runtime-mounts — project claude-config's runtime subset into
     # ~/.claude read-only, and leave the dev trees unreachable by that route.
     #
@@ -6753,5 +7649,59 @@ in
     workstation.succeed(
         "su jonathan -c 'printf \\n >> /home/jonathan/.claude/settings.json'"
     )
+
+    # M. /tmp ages by write time, not by read time (profiles/base.nix).
+    #
+    # Upstream's `q /tmp 1777 root root 10d` reaped nothing on tuxedo: on
+    # 2026-11-10 /tmp held 787 GB across 34,067,293 files, with empty
+    # directories 41 days old still sitting there and the disk 95% full.
+    # Every default age criterion must be older than the cutoff, atime
+    # included, so a directory nothing has written to in weeks still survives
+    # as long as something keeps reading it. (That reader is not the cleaner —
+    # systemd traverses with O_NOATIME. See profiles/base.nix.)
+    #
+    # btime and ctime cannot be backdated, so a true 10d fixture is
+    # impossible here. Arms (a) and (b) prove the mechanism on a 1s age with
+    # the two criteria sets side by side; arm (c) pins what the live /tmp
+    # entry actually parses to.
+    workstation.succeed("mkdir -p /tmp/agecheck-a/d1 /tmp/agecheck-b/d1")
+    workstation.succeed(
+        "printf 'q /tmp/agecheck-a 1777 root root 1s\\n' > /run/age-a.conf"
+    )
+    workstation.succeed(
+        "printf 'q /tmp/agecheck-b 1777 root root bcmBM:1s\\n' > /run/age-b.conf"
+    )
+    # Stand in for a reader that touched these directories, by setting atime
+    # far in the future rather than reading them now. A real `ls` would leave
+    # the atime only ~1s fresh, which races the 1s cutoff: any scheduling
+    # delay between the read and the clean would age arm (a) out and fail the
+    # test for a reason that has nothing to do with the criteria. A future
+    # atime cannot go stale, so the arms differ only in `abcmABM` vs `bcmBM`.
+    workstation.succeed(
+        "touch -a -d '+1 hour' /tmp/agecheck-a/d1 /tmp/agecheck-b/d1"
+    )
+    # mtime/ctime must still clear the 1s cutoff for (b) to be reapable.
+    workstation.succeed("sleep 2")
+    workstation.succeed(
+        "systemd-tmpfiles --clean /run/age-a.conf /run/age-b.conf"
+    )
+    # (a) With atime among the criteria the fresh read wins and nothing ages
+    #     out, however old the directory's mtime is. This arm is what makes
+    #     the fix falsifiable — if it ever starts failing, the premise moved
+    #     and (b) proves nothing.
+    workstation.succeed("test -d /tmp/agecheck-a/d1")
+    # (b) With atime dropped, the same directory is reaped despite the read.
+    workstation.fail("test -d /tmp/agecheck-b/d1")
+
+    # (c) The live /tmp entry carries the atime-free criteria. Read back from
+    #     the cleaner's own parse rather than from the Nix string, so this
+    #     cannot pass by restating the declaration. `.` matches the quote
+    #     character systemd prints around the path.
+    age_by = workstation.succeed(
+        "SYSTEMD_LOG_LEVEL=debug systemd-tmpfiles --clean --dry-run "
+        "--prefix=/tmp 2>&1 "
+        "| grep -E 'Cleanup threshold for directory ./tmp. is'"
+    )
+    assert "age-by: bcmBM" in age_by, age_by
   '';
 }

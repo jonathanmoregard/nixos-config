@@ -63,76 +63,16 @@ let
   rankingRunner = pkgs.writeShellApplication {
     name = "ai-router-ranking-run";
     runtimeInputs = [ pkgs.coreutils ];
-    text = ''
-      LOG_DIR="$HOME/.local/share/ai-router"
-      STATE_DIR="$HOME/.local/state/ai-router"
-      NOTES_DIR="$HOME/.local/state/claude-tasks/dot-claude"
-      SCRIPT="$HOME/.claude/tools/ai-router/update_ranking.py"
-      RUNLOG="$LOG_DIR/ranking.log"
-      OUTCOME="$STATE_DIR/ranking.last-run.json"
-
-      # The state dir is shared with the router CLI (contract: create on
-      # demand, mode 0700 — it holds quota snapshots and job transcripts).
-      # NOTES_DIR is where the updater appends its pending_for_human
-      # entry; creating it here means a fresh host's first run cannot
-      # fail on a missing parent directory instead of on real evidence.
-      mkdir -p "$LOG_DIR" "$NOTES_DIR" "$STATE_DIR"
-      chmod 0700 "$STATE_DIR"
-
-      ${rotateFragment "$RUNLOG"}
-
-      STARTED_AT="$(date -Iseconds)"
-
-      # Atomic outcome write: tmp file + rename, so a SessionStart hook
-      # reading concurrently never sees a torn document. Arguments are
-      # JSON literals (null / "2026-…" / 0 / true), never free text.
-      write_outcome() {
-        printf '{"unit":"ai-router-ranking","started_at":"%s","finished_at":%s,"exit_code":%s,"skipped":%s}\n' \
-          "$STARTED_AT" "$1" "$2" "$3" > "$OUTCOME.tmp"
-        mv -f -- "$OUTCOME.tmp" "$OUTCOME"
-      }
-
-      # BEFORE the run: an in-progress marker. If the wrapper is killed
-      # this is what the hook finds, which is itself the signal.
-      write_outcome null null false
-
-      if [ ! -f "$SCRIPT" ]; then
-        echo "$(date -Iseconds): updater not found at $SCRIPT, skipping" >> "$RUNLOG"
-        write_outcome "\"$(date -Iseconds)\"" 0 true
-        exit 0
-      fi
-
-      # `cmd || rc=$?` keeps the real exit status under `set -e`. NOT
-      # `if ! cmd; then rc=$?` — bash zeroes $? after the negation (PR #67
-      # incident: a hook lost timeout-vs-failure distinction that way).
-      rc=0
-      ${pkgs.python3}/bin/python3 "$SCRIPT" \
-        --pending "$NOTES_DIR/pending_for_human.md" >> "$RUNLOG" 2>&1 || rc=$?
-      write_outcome "\"$(date -Iseconds)\"" "$rc" false
-      exit "$rc"
-    '';
+    text = import ../lib/script.nix ./ai-router-ranking-run.sh {
+      rotateFragment = rotateFragment "$RUNLOG";
+      python3 = pkgs.python3;
+    };
   };
 
   failureNotify = pkgs.writeShellApplication {
     name = "ai-router-ranking-failure-notify";
     runtimeInputs = [ pkgs.coreutils pkgs.libnotify ];
-    text = ''
-      RUNLOG="$HOME/.local/share/ai-router/ranking.log"
-      OUTCOME="$HOME/.local/state/ai-router/ranking.last-run.json"
-
-      # Journal marker FIRST and unconditionally — this line is the
-      # testable contract (tests/base.nix greps for it) and works
-      # headless. The outcome document is echoed too so triage from the
-      # journal alone has the exit code and timestamps.
-      echo "ai-router ranking updater failed — inspect: journalctl --user -u ai-router-ranking ; tail $RUNLOG ; outcome: $OUTCOME"
-      if [ -r "$OUTCOME" ]; then
-        echo "last-run outcome: $(cat "$OUTCOME")"
-      fi
-      if ! notify-send -u critical "ai-router ranking FAILED" \
-        "ai-router-ranking.service exited non-zero. Details: journalctl --user -u ai-router-ranking ; tail $RUNLOG"; then
-        echo "notify-send failed (no notification daemon on session bus?) — failure recorded in journal + $OUTCOME only"
-      fi
-    '';
+    text = builtins.readFile ./ai-router-ranking-failure-notify.sh;
   };
 in
 {

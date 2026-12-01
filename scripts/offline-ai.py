@@ -319,7 +319,9 @@ def search_config(pattern):
     except re.error as exc:
         return f"bad regular expression: {exc}"
     hits = []
-    for path in sorted(CONFIG_ROOT.rglob("*.nix")):
+    # Shell scripts live in .sh files beside the .nix that reads them.
+    paths = [*CONFIG_ROOT.rglob("*.nix"), *CONFIG_ROOT.rglob("*.sh")]
+    for path in sorted(paths):
         if ".git" in path.parts:
             continue
         try:
@@ -936,7 +938,7 @@ TOOLS = [
     tool("show_option", "Full reference for one option: type, default, example, description. "
          "Also lists the options under a prefix.",
          {"name": {"type": "string"}, "source": SOURCE}, ["name"]),
-    tool("search_config", "Regex search over this machine's own NixOS flake (*.nix files).",
+    tool("search_config", "Regex search over this machine's own NixOS flake (*.nix and *.sh files).",
          {"pattern": {"type": "string"}}, ["pattern"]),
     tool("read_file", "Read part of a file from the NixOS flake or a document folder.",
          {"path": {"type": "string"}, "start": {"type": "integer"}, "lines": {"type": "integer"}}, ["path"]),

@@ -34,11 +34,17 @@
 let
   # Captured here: inside the guest module below, `config` is the guest's.
   hostJonathanUid = config.users.users.jonathan.uid;
-  # The ONLY host paths the chromium VM may see. Exact-match allowlist: a
-  # lexical "not a parent of reports/" check was bypassable with
-  # `scraper/..`, symlinks or doubled separators (refuter, 2026-10-03).
+  researchAgentSrc = pkgs.research-agent-mcp.src;
+  # The ONLY shared source the chromium VM may see: the scraper/ subdir of
+  # the pinned research-agent source. Context dropped as for the share
+  # itself (an attribute name cannot carry it; the restart trigger keeps
+  # the path in the host closure).
+  scraperSrc = builtins.unsafeDiscardStringContext "${researchAgentSrc}/scraper";
+  # Exact-match allowlist of host share sources. A lexical "not a parent
+  # of reports/" check was bypassable with `scraper/..`, symlinks or
+  # doubled separators (refuter, 2026-10-03).
   scraperApprovedShares = [
-    "/home/jonathan/Repos/research-agent/scraper"
+    scraperSrc
     "/var/lib/scraper-bearer"
     "/var/lib/scraper/vm-ssh"
   ];
@@ -70,18 +76,10 @@ in
       RemainAfterExit = true;
     };
     path = [ pkgs.coreutils ];
-    script = ''
-      set -euo pipefail
-      umask 0022
-      tmp=$(mktemp /var/lib/scraper-bearer/.token.XXXXXX)
-      # 32 bytes urandom → base64url (no '=' padding). ~43 ASCII chars,
-      # unambiguous in HTTP headers, no escape concerns.
-      head -c 32 /dev/urandom | base64 -w0 | tr -d '=' | tr '+/' '-_' > "$tmp"
-      chmod 0444 "$tmp"
-      mv "$tmp" /var/lib/scraper-bearer/token
-      echo "[scraper-bearer-init] token rotated"
-    '';
+    script = builtins.readFile ./scraper-bearer-init.sh;
   };
+
+  systemd.services."microvm@scraper".restartTriggers = [ researchAgentSrc ];
 
   microvm.vms.scraper = {
     config = { config, pkgs, ... }: {
@@ -107,12 +105,12 @@ in
             # default is readOnly=false — the flag MUST be set
             # explicitly. (Verified via:
             # `nix eval .#nixosConfigurations.dellan.config.microvm.vms.scraper.config.config.microvm.shares`.)
-            # ONLY the scraper/ subdir: the repo root also holds reports/
-            # (every past report, prompts in the audit/failure logs), .git
-            # and .venv, and this VM runs attacker JS with open egress.
-            # Mounted at the same /workspace/scraper path, so ExecStart is
-            # unchanged. See the share assertion below.
-            source = "/home/jonathan/Repos/research-agent/scraper";
+            # Context dropped and restart wired as in research-agent-microvm.nix.
+            # ONLY the scraper/ subdir: this VM runs attacker JS with open
+            # egress and needs nothing else of the repo (mcp_server, agent
+            # prompts, scripts). Mounted at the same /workspace/scraper
+            # path, so ExecStart is unchanged. See the share assertion below.
+            source = scraperSrc;
             mountPoint = "/workspace/scraper";
             tag = "workspace";
             proto = "virtiofs";
@@ -272,12 +270,10 @@ in
       # silent death. Fails the build, not the runtime.
       assertions = [{
         # The scraper is the least-trusted VM: chromium runs attacker JS
-        # with open egress. It must not see the research-agent reports
-        # dir (every past report, prompts in the audit/failure logs), so
-        # every share must be an exactly-approved path.
-        # Security review 2026-10-03, finding B1.
+        # with open egress, so every share must be an exactly-approved
+        # path. Security review 2026-10-03, finding B1.
         assertion = lib.all (s: builtins.elem s.source scraperApprovedShares) config.microvm.shares;
-        message = "scraper microvm: share source not in scraperApprovedShares — chromium must not see the research-agent repo root or reports/ (approved: ${lib.concatStringsSep ", " scraperApprovedShares})";
+        message = "scraper microvm: share source not in scraperApprovedShares (approved: ${lib.concatStringsSep ", " scraperApprovedShares})";
       }
       {
         assertion = lib.all (p:

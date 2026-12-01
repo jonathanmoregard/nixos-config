@@ -49,29 +49,17 @@
       # bytes if the binary or AUPHONIC_API_KEY is missing, so wiring
       # both as soft prerequisites is safe.
       runtimeInputs = [ pkgs.tts-tool pkgs.auphonic-cli ];
-      text = ''
-        if [ -r "${config.age.secrets.fish-audio-api-key.path}" ]; then
-          export FISH_AUDIO_API_KEY_FILE="${config.age.secrets.fish-audio-api-key.path}"
-        fi
-        # auphonic CLI reads AUPHONIC_API_KEY from env (no _FILE
-        # indirection support). Read the agenix secret here so it lives
-        # only in this process's env, not the user's shell.
-        if [ -r "${config.age.secrets.auphonic-api-key.path}" ]; then
-          AUPHONIC_API_KEY="$(< "${config.age.secrets.auphonic-api-key.path}")"
-          export AUPHONIC_API_KEY
-        fi
-        exec tts-tool "$@"
-      '';
+      text = import ../../lib/script.nix ./tts-tool.sh {
+        path = config.age.secrets.fish-audio-api-key.path;
+        path2 = config.age.secrets.auphonic-api-key.path;
+      };
     })
     (pkgs.writeShellApplication {
       name = "prose-decorate";
       runtimeInputs = [ pkgs.prose-decorate ];
-      text = ''
-        if [ -r "${config.age.secrets.anthropic-api-key.path}" ]; then
-          export ANTHROPIC_API_KEY_FILE="${config.age.secrets.anthropic-api-key.path}"
-        fi
-        exec prose-decorate "$@"
-      '';
+      text = import ../../lib/script.nix ./prose-decorate.sh {
+        path = config.age.secrets.anthropic-api-key.path;
+      };
     })
     pkgs.substack-url-tool
   ];

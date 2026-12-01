@@ -48,12 +48,10 @@ let
   # passing two dirs separated by `:` quietly drops one.
   pixbufModuleFile = pkgs.runCommand "autodoro-gdk-pixbuf-loaders.cache" {
     nativeBuildInputs = [ pkgs.gdk-pixbuf ];
-  } ''
-    gdk-pixbuf-query-loaders \
-      ${pkgs.gdk-pixbuf.out}/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so \
-      ${pkgs.webp-pixbuf-loader}/lib/gdk-pixbuf-2.0/2.10.0/loaders/*.so \
-      > $out
-  '';
+  } (import ../lib/script.nix ./autodoro-gdk-pixbuf-loaders.sh {
+    gdk_pixbuf = pkgs.gdk-pixbuf.out;
+    webp_pixbuf_loader = pkgs.webp-pixbuf-loader;
+  });
 
   runtimeInputs = [
     pkgs.bash

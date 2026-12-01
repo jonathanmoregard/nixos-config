@@ -3871,240 +3871,12 @@ let
     runtimeInputs = with pkgs; [
       jq coreutils util-linux gawk kitty python3 kittyPaneRegistryWrite
     ];
-    text = ''
-      set -euo pipefail
-
-      # Outside kitty → nothing to record.
-      [ -n "''${KITTY_WINDOW_ID:-}" ] || exit 0
-
-      input=$(cat)
-      session_id=$(printf '%s' "$input" | jq -r '.session_id // empty')
-      cwd=$(printf '%s' "$input" | jq -r '.cwd // empty')
-      transcript_path=$(
-        printf '%s' "$input" | jq -r '.transcript_path // empty'
-      )
-
-      # Codex exposes no reliable "this is the interactive TUI" hook
-      # variable: CODEX_THREAD_ID is absent from real SessionStart hook
-      # processes, and `codex exec` fires the same event. Walk /proc to
-      # find the owning codex argv and reject every known one-shot or
-      # service subcommand. Unknown positional text remains valid because
-      # a root Codex invocation accepts an arbitrary prompt.
-      classify_codex_parent() {
-        local pid="$PPID" parent comm arg skip image_values index
-        local -a args=()
-        while [[ "$pid" =~ ^[0-9]+$ ]] && [ "$pid" -gt 1 ]; do
-          args=()
-          mapfile -d "" -t args < "/proc/$pid/cmdline" 2>/dev/null || true
-          if [ "''${#args[@]}" -gt 0 ]; then
-            comm="''${args[0]##*/}"
-            if [ "$comm" = codex ]; then
-              skip=0
-              image_values=0
-              index=1
-              while [ "$index" -lt "''${#args[@]}" ]; do
-                arg="''${args[$index]}"
-                if [ "$skip" -eq 1 ]; then
-                  skip=0
-                  index=$((index + 1))
-                  continue
-                fi
-                if [ "$image_values" -eq 1 ]; then
-                  case "$arg" in
-                    --)
-                      printf '%s\n' interactive; return ;;
-                    -*) image_values=0 ;;
-                    *)
-                      index=$((index + 1))
-                      continue ;;
-                  esac
-                fi
-                case "$arg" in
-                  ${lib.concatStringsSep "|" codexOptionsWithValue})
-                    skip=1 ;;
-                  ${lib.concatStringsSep "|" codexVariadicOptions})
-                    image_values=1 ;;
-                  ${lib.concatStringsSep "|" codexVariadicInlinePatterns}) ;;
-                  ${lib.concatStringsSep "|" (codexNoninteractiveSubcommands ++ codexNoninteractiveFlags)})
-                    printf '%s\n' noninteractive; return ;;
-                  resume|fork)
-                    printf '%s\n' interactive; return ;;
-                  --)
-                    printf '%s\n' interactive; return ;;
-                  -*) ;;
-                  *)
-                    # An arbitrary positional prompt is the root TUI.
-                    printf '%s\n' interactive; return ;;
-                esac
-                index=$((index + 1))
-              done
-              printf '%s\n' interactive
-              return
-            fi
-          fi
-          parent=$(awk '/^PPid:/ { print $2; exit }' "/proc/$pid/status" 2>/dev/null || true)
-          [ -n "$parent" ] || break
-          pid="$parent"
-        done
-        printf '%s\n' none
-      }
-
-      codex_parent=$(classify_codex_parent)
-      case "$codex_parent" in
-        interactive)
-          kind=codex
-          # A codex-looking transcript path is an independent provenance
-          # check: ancestry alone must not let an unrelated descendant
-          # poison this pane's row.
-          case "$transcript_path" in
-            "$HOME"/.codex/sessions/*.jsonl|"$HOME"/.codex/archived_sessions/*.jsonl) ;;
-            *) exit 0 ;;
-          esac
-          ;;
-        noninteractive)
-          exit 0
-          ;;
-        none)
-          # Only the main interactive Claude Code session may write the
-          # TSV. Nested SDK/print invocations inherit KITTY_WINDOW_ID.
-          [ "''${CLAUDE_CODE_ENTRYPOINT-cli}" = "cli" ] || exit 0
-          kind=claude
-          ;;
-      esac
-
-      # Reject malformed input — TSV consumers rely on UUID-shaped sids.
-      case "$session_id" in
-        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;;
-        *) exit 0 ;;
-      esac
-      # The registry is exactly one physical line per row. Python's
-      # splitlines() recognizes more separators than LF; reject that full
-      # alphabet plus tab before serialization.
-      printf '%s' "$input" | jq -e '
-        (.cwd | type == "string" and length > 0) and
-        (.cwd | test("[\u0009-\u000d\u001c-\u001e\u0085\u2028\u2029]") | not)
-      ' >/dev/null || exit 0
-      # Reject window ids that would corrupt the TSV (tab is field sep).
-      case "$KITTY_WINDOW_ID" in
-        '''|*[!0-9]*) exit 0 ;;
-      esac
-
-      kitty-pane-registry-write \
-        --window-id "$KITTY_WINDOW_ID" \
-        --kind "$kind" \
-        --session-id "$session_id" \
-        --cwd "$cwd"
-
-      # A restored Codex pane was already bound by the in-pane bootstrap.
-      # Codex 0.146 may emit this hook only after the user's first input;
-      # replacing the same row is harmless, but inserting a recovery draft
-      # at that late point is not. The restore launcher owns delivery.
-      if [ "$kind" = codex ] && [ -n "''${KITTY_RESTORE_BOOTSTRAP:-}" ]; then
-        exit 0
-      fi
-
-      # Manual recovery-context pickup. Restore puts a private note path
-      # in this pane's environment; SessionStart waits until kitty confirms
-      # this exact numeric window exists, then types one constant draft.
-      # The draft references the env var rather than interpolating the path,
-      # so paths cannot become TUI commands. Every failure is best-effort:
-      # identity recording above remains successful and a pending marker is
-      # retained when the target cannot be proven.
-      deliver_restore_note() {
-        local note="''${KITTY_RESTORE_NOTE:-}"
-        local sock="''${KITTY_LISTEN_ON:-}"
-        [ -n "$note" ] && [ -n "$sock" ] || return 0
-        local state_base="''${XDG_STATE_HOME:-$HOME/.local/state}"
-        local expected="$state_base/claude/kitty-restore"
-        local resolved expected_resolved generation generation_name
-        local current pending sending uncertain ls_json send_rc
-        resolved=$(realpath -m -- "$note" 2>/dev/null) || return 0
-        expected_resolved=$(realpath -m -- "$expected" 2>/dev/null) || return 0
-        generation=$(dirname -- "$resolved")
-        [ "$(dirname -- "$generation")" = "$expected_resolved" ] || return 0
-        generation_name=$(basename -- "$generation")
-        [[ "$generation_name" =~ ^generation-[0-9a-f]{32}$ ]] || return 0
-        current="$expected_resolved/current"
-        [ -f "$current" ] && [ ! -L "$current" ] || return 0
-        [ "$(cat -- "$current" 2>/dev/null)" = "$generation_name" ] || return 0
-        [[ "$(basename -- "$resolved")" =~ ^pane-[0-9]+[.]md$ ]] || return 0
-        [ -f "$resolved" ] && [ ! -L "$resolved" ] || return 0
-        pending="$resolved.pending"
-        [ -f "$pending" ] && [ ! -L "$pending" ] || return 0
-
-        sync_marker_dir() {
-          local directory="$1" event="$2"
-          if [ "''${KITTY_RESTORE_TEST:-}" = 1 ] \
-              && [ "''${KITTY_RESTORE_TEST_FAIL_DIR_FSYNC:-}" = "$event" ]; then
-            echo "claude-kitty-pane-record: injected directory fsync failure for $event" >&2
-            return 1
-          fi
-          python3 -c 'import os, sys
-flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-fd = os.open(sys.argv[1], flags)
-try:
-    os.fsync(fd)
-finally:
-    os.close(fd)' "$directory"
-        }
-
-        rc() {
-          if declare -F kitten >/dev/null; then
-            kitten "$@"
-          else
-            timeout 3 kitten "$@"
-          fi
-        }
-        if ! ls_json=$(rc @ --to "$sock" ls 2>/dev/null) ||
-           ! printf '%s' "$ls_json" | jq -e \
-             --argjson wid "$KITTY_WINDOW_ID" \
-             '[.[].tabs[].windows[] | select(.id == $wid)] | length == 1' >/dev/null; then
-          echo "claude-kitty-pane-record: restore-note target window $KITTY_WINDOW_ID not present; leaving marker pending" >&2
-          return 0
-        fi
-
-        sending="$resolved.sending"
-        uncertain="$resolved.uncertain"
-        mv -- "$pending" "$sending" 2>/dev/null || return 0
-        sync_marker_dir "$generation" draft-hook-claim || return 0
-        if [ "''${KITTY_RESTORE_TEST:-}" = 1 ] \
-            && [ "''${KITTY_RESTORE_TEST_FAIL_BEFORE_SEND:-}" = 1 ]; then
-          if mv -- "$sending" "$pending" 2>/dev/null; then
-            sync_marker_dir "$generation" draft-hook-rollback || true
-          fi
-          return 0
-        fi
-        # Literal by design: the TUI expands this environment-variable
-        # reference when the user submits the prefilled draft.
-        set +e
-        # shellcheck disable=SC2016
-        printf '%s' 'Read $KITTY_RESTORE_NOTE.' | \
-          rc @ --to "$sock" send-text \
-            --match "id:$KITTY_WINDOW_ID" --stdin >/dev/null 2>&1
-        send_rc=$?
-        set -e
-        if [ "''${KITTY_RESTORE_TEST:-}" = 1 ] \
-            && [ "''${KITTY_RESTORE_TEST_LEAVE_SENDING_AFTER_SEND:-}" = 1 ]; then
-          return 0
-        fi
-        # Kitty has no acknowledgement boundary. Once invocation began,
-        # success and failure are equally uncertain and neither may retry.
-        if [ -e "$uncertain" ] || [ -L "$uncertain" ]; then
-          if rm -f -- "$sending"; then
-            sync_marker_dir "$generation" draft-hook-uncertain || true
-          fi
-        else
-          if mv -- "$sending" "$uncertain" 2>/dev/null; then
-            sync_marker_dir "$generation" draft-hook-uncertain || true
-          fi
-        fi
-        if [ "$send_rc" -ne 0 ]; then
-          echo "claude-kitty-pane-record: failed to send restore-note draft to window $KITTY_WINDOW_ID" >&2
-        fi
-        return 0
-      }
-      deliver_restore_note || true
-    '';
+    text = import ../lib/script.nix ./claude-kitty-pane-record.sh {
+      codexOptionsWithValue = lib.concatStringsSep "|" codexOptionsWithValue;
+      codexVariadicOptions = lib.concatStringsSep "|" codexVariadicOptions;
+      codexVariadicInlinePatterns = lib.concatStringsSep "|" codexVariadicInlinePatterns;
+      codexNoninteractiveSubcommands = lib.concatStringsSep "|" (codexNoninteractiveSubcommands ++ codexNoninteractiveFlags);
+    };
   };
 
   # Enrich `kitty @ ls` JSON with per-pane Claude session or Codex thread
@@ -4323,6 +4095,41 @@ finally:
     if __name__ == "__main__":
         main()
   '';
+
+  # ctrl+v chooses between pasting text itself and handing the key to the
+  # application, because only the application can paste an image.
+  # claude-code binds ctrl+v to `chat:imagePaste`, which reads the clipboard
+  # ITSELF and acts only if an image comes back (`if (ct) C(ct.base64, ...)`
+  # in the 2.1.319 binary) — the keypress is only a trigger, no image bytes
+  # travel through the terminal. kitty's own paste reads text/plain only, so
+  # claiming the chord unconditionally makes an image-only clipboard paste
+  # nothing at all, with no error anywhere.
+  #
+  # The channel back to kitty is the per-launch socket pair that
+  # `launch --allow-remote-control` creates (KITTY_LISTEN_ON=fd:N, set by
+  # kitty's own Boss.run_background_process), NOT a /tmp/kitty.sock-* glob —
+  # see find_socket() above on why that glob is exactly how a process reaches
+  # the user's live session instead of its own. An fd can only reach the
+  # instance that launched this script, and `send-key` with no --match goes
+  # to that instance's active window, i.e. the window the key was pressed in.
+  # Measured: a background launch inherits NO KITTY_* variables, so there is
+  # nothing else to address the window with.
+  kittyPasteSmart = pkgs.writeShellApplication {
+    name = "kitty-paste-smart";
+    # gnugrep is NOT optional padding. writeShellApplication only prepends
+    # the inputs listed here, so an unlisted grep resolves from whatever
+    # PATH kitty inherited from the desktop session. Were it ever missing,
+    # `if ... | grep -q ...` would exit 127, which inside an `if` condition
+    # is merely false and NOT fatal even under `set -e` -- so the script
+    # would take the text branch and an image clipboard would silently get a
+    # text paste. That is precisely the failure this whole file exists to
+    # remove, reintroduced by a missing dependency. Measured, not reasoned:
+    # with grep off PATH the condition evaluates to the text branch.
+    runtimeInputs = [ pkgs.xclip pkgs.coreutils pkgs.gnugrep ];
+    text = import ../lib/script.nix ./kitty-paste-smart.sh {
+      kitty = pkgs.kitty;
+    };
+  };
 
   # ctrl+shift+c copy filter: unwrap TUI hanging-indent line wraps so a
   # single shell command that the source app (claude-code, less, man,
@@ -4678,143 +4485,7 @@ finally:
       pkgs.coreutils
       pkgs.util-linux
     ];
-    text = ''
-      set -euo pipefail
-
-      dir="''${XDG_CACHE_HOME:-$HOME/.cache}/kitty-session"
-      # 0700, not the umask default: this directory holds the user's
-      # cwds, window titles, argv and claude session ids, and nothing
-      # in it is anyone else's business. `install -d` also fixes a
-      # directory an older generation created 0755.
-      install -d -m 700 "$dir"
-
-      # Autosave and cold restore share one transaction boundary. Refuse
-      # nonblockingly before socket discovery: a timer tick during restore is
-      # expected and the next tick will retry after the lock is released.
-      exec 8>"$dir/restore.lock"
-      if ! flock -n -x 8; then
-        exit 0
-      fi
-      restore_root="''${XDG_STATE_HOME:-$HOME/.local/state}/claude/kitty-restore"
-      if [ -e "$restore_root/restore-incomplete" ] \
-          || [ -L "$restore_root/restore-incomplete" ]; then
-        exit 0
-      fi
-      clearing="$restore_root/restore-clearing"
-      complete="$restore_root/restore-complete"
-      # Clearing is pre-durable and authoritative. A matching completion name
-      # may already be visible when its directory fsync reports failure, so no
-      # completion receipt can override a clearing marker that still exists.
-      if [ -e "$clearing" ] || [ -L "$clearing" ]; then
-        exit 0
-      fi
-      if [ -e "$complete" ] || [ -L "$complete" ]; then
-        if [ ! -f "$complete" ] || [ -L "$complete" ]; then
-          exit 0
-        fi
-        complete_token="$(cat "$complete")"
-        if [[ ! "$complete_token" =~ ^generation-[0-9a-f]{32}$ ]]; then
-          exit 0
-        fi
-      fi
-
-      # Discover live kitty socket. kitty appends `-{pid}` to the
-      # configured listen_on path on every launch (not only under `-1`),
-      # so glob and pick the first live socket file.
-      sock=""
-      if [ -n "''${KITTY_LISTEN_ON:-}" ]; then
-        sock="$KITTY_LISTEN_ON"
-      else
-        shopt -s nullglob
-        for f in /tmp/kitty.sock-*; do
-          [ -S "$f" ] || continue
-          sock="unix:$f"
-          break
-        done
-      fi
-
-      # Skip silently if no kitty is running / not listening.
-      [ -z "$sock" ] && exit 0
-      if ! json="$(kitty @ --to "$sock" ls 2>/dev/null)"; then
-        exit 0
-      fi
-      [ -z "$json" ] && exit 0
-
-      # Enrich with exact per-pane Claude/Codex identities before persisting.
-      # Exit codes from kitty-session-enrich:
-      #   0  — fully enriched, snapshot safe to commit
-      #   2  — partial or duplicate agent identity; preserve the prior
-      #        good snapshot rather than risk two panes resuming one id.
-      #   any other non-zero — enricher crashed; preserve prior good
-      #        AND fail the unit, see the surfacing rule below.
-      #
-      # Surfacing rule for every gate below, stated once. Two of these
-      # exit codes are DESIGNED outcomes of a guard doing its job: they
-      # happen on an ordinary day and must stay silent, because the
-      # timer fires every 60s and a guard that logs is a guard that
-      # gets muted. Every OTHER non-zero is a crash, and the failure it
-      # produces is invisible without help: snapshots simply stop
-      # updating, forever, and nobody finds out until the next kitty
-      # crash restores state from whenever the breakage began.
-      #
-      # So an unexpected rc is written to stderr and PROPAGATED, which
-      # puts kitty-session-save into `systemctl --user --failed`.
-      # Deliberately not a desktop notification: at one tick a minute a
-      # persistent fault would be unusable as a popup, and the failed
-      # unit is already the place a user looks for "is anything
-      # broken". journald collapses the repeats.
-      set +e
-      printf '%s\n' "$json" | kitty-session-enrich > "$dir/candidate.json.tmp"
-      enrich_rc=$?
-      set -e
-      if [ "$enrich_rc" -eq 2 ]; then
-        rm -f "$dir/candidate.json.tmp"
-        exit 0
-      fi
-      if [ "$enrich_rc" -ne 0 ]; then
-        rm -f "$dir/candidate.json.tmp"
-        echo "kitty-session-save: kitty-session-enrich exited" \
-             "$enrich_rc (expected 0, or 2 for the partial-snapshot" \
-             "guard); snapshot.json is NOT being updated" >&2
-        exit "$enrich_rc"
-      fi
-
-      # Retention gate. kitty-session-commit decides whether the
-      # candidate may replace snapshot.json and keeps a bounded history
-      # of the good ones (thresholds and their rationale live in
-      # home/kitty.nix). Exit codes:
-      #   0  — committed; last.session is regenerated to match.
-      #   3  — refused, prior good snapshot preserved. NOT an error: it
-      #        is the guard doing its job, and last.session must stay in
-      #        step with the snapshot it was rendered from.
-      #   any other non-zero — commit crashed; leave everything alone
-      #        AND fail the unit, see the surfacing rule above.
-      #
-      # This is a SECOND gate, not a replacement for the enricher's:
-      # rc 2 above (partial/duplicate agent identity) still short-circuits.
-      set +e
-      kitty-session-commit "$dir" < "$dir/candidate.json.tmp"
-      commit_rc=$?
-      set -e
-      rm -f "$dir/candidate.json.tmp"
-      case "$commit_rc" in
-        0)
-          kitty-session-convert < "$dir/snapshot.json" \
-            > "$dir/last.session.tmp"
-          mv "$dir/last.session.tmp" "$dir/last.session"
-          ;;
-        3)
-          # The collapse guard refused. Designed, and silent by
-          # design — see the surfacing rule above.
-          ;;
-        *)
-          echo "kitty-session-save: kitty-session-commit exited" \
-               "$commit_rc (expected 0, or 3 for the collapse guard);" \
-               "snapshot.json is NOT being updated" >&2
-          exit "$commit_rc"
-          ;;
-      esac
-    '';
+    text = builtins.readFile ./kitty-session-save.sh;
   };
 
   # Drop-in replacement for `kitty` itself. symlinkJoin mirrors the upstream
@@ -4982,6 +4653,7 @@ in
     kittySessionCommit
     kittySessionSave
     kittyCopyUnwrap
+    kittyPasteSmart
     claudeKittyPaneRecord
     kittyPaneRegistryWrite
     kittyPanesReflow
@@ -5015,6 +4687,10 @@ in
     # one, and kitty exports the resolved path as KITTY_LISTEN_ON.
     allow_remote_control yes
     listen_on unix:/tmp/kitty.sock
+
+    # Middle mouse is held to dictate (Voquill); releasing it must not paste
+    # the primary selection. Shift+middle still pastes it.
+    mouse_map middle release ungrabbed discard_event
 
     # Splits layout enables hsplit/vsplit launch locations
     enabled_layouts splits,stack
@@ -5119,18 +4795,22 @@ in
     active_tab_font_style   bold
     inactive_tab_font_style bold
 
-    # Keybinds — mirror Ghostty config (home/ghostty.nix). These override
-    # kitty defaults like ctrl+minus = decrease_font_size.
+    # Keybinds — largely mirror Ghostty config (home/ghostty.nix).
     map ctrl+minus launch --location=hsplit --cwd=current
     map ctrl+w close_window
-    map ctrl+up neighboring_window up
-    map ctrl+down neighboring_window down
-    # Plain vsplit of the focused pane — no grid logic, just side-by-side.
-    # Use literal `<` (ASCII 0x3C, matches X11 keysym at runtime) rather
-    # than `less`: kitty's `dlopen("libxkbcommon.so")` fails on this
-    # NixOS build, so named-keysym binds like `ctrl+less` parse-error
-    # ("unknown key, ignoring") at config-load and never fire.
+    # On kitty_mod, not plain ctrl+arrows: zsh binds the ctrl-arrow CSI
+    # sequences to word movement, and kitty swallows what it binds.
+    map ctrl+shift+up neighboring_window up
+    map ctrl+shift+down neighboring_window down
+    map ctrl+shift+left neighboring_window left
+    map ctrl+shift+right neighboring_window right
+    # Literal `<`, not `less`: libxkbcommon fails to dlopen on this
+    # build, so named-keysym binds parse-error and never fire.
     map ctrl+< launch --location=vsplit --cwd=current
+    # se only. `*` needs shift on every layout, so this matches via
+    # kitty's shifted fallback (keys.py:64) — which on us loses to the
+    # exact ctrl+shift+8, kitty's eighth_window.
+    map ctrl+* launch --location=vsplit --cwd=current
     # Add new pane via the 2x2-grid pattern (kitty-pane-add).
     map ctrl+n launch --type=background --cwd=current /etc/profiles/per-user/jonathan/bin/kitty-pane-add
     # Rearrange the panes this kitty ALREADY has into that same grid,
@@ -5152,6 +4832,18 @@ in
     # New tab inheriting cwd of current window.
     map ctrl+t new_tab_with_cwd
 
+
+    # Font zoom disabled: it applies instance-wide with no size
+    # indicator, so an accidental press is hard to notice and undo.
+    # Every Linux-reachable step, hence five lines for one intent.
+    map kitty_mod+equal no_op
+    map kitty_mod+plus no_op
+    map kitty_mod+kp_add no_op
+    map kitty_mod+minus no_op
+    map kitty_mod+kp_subtract no_op
+    # reset_font_size (kitty_mod+backspace) is left bound on purpose: the
+    # recovery path for routes this list misses, e.g. kitty @ set-font-size.
+
     # Copy: pipe selection through kitty-copy-unwrap (see let-binding
     # above) to undo TUI hanging-indent line wraps before xclip.
     # Recovers single-line shell commands that the source TUI
@@ -5165,6 +4857,25 @@ in
     # OSC 52 fails under pass_selection_to_program — see comment near
     # `pkgs.xclip` above).
     map ctrl+shift+c pass_selection_to_program sh -c 'printf %s "$0" | kitty-copy-unwrap | xclip -selection clipboard -in'
+    # Same copy on ctrl+c. With nothing selected copy_or_noop returns True,
+    # which kitty's dispatch protocol reads as "unhandled" (dispatch_action:
+    # `if passthrough is not True: return True`), so the rest of the combine
+    # chain does not run, the real keypress goes to the application, and
+    # ctrl+c still interrupts. With a selection it copies the raw text and
+    # returns False, which drains the chain: the unwrap pipeline runs second
+    # and overwrites it, then clear_selection stops a stale selection from
+    # swallowing the next interrupt.
+    #
+    # So a copy that the filter rewrites performs TWO clipboard ownership
+    # changes, raw then unwrapped, and the raw text is briefly what a paste
+    # would get. A clipboard manager sees both: no dedup option is declared
+    # for CopyQ (nothing in ~/.config/copyq/copyq.conf), so expect a raw
+    # entry in its history beside the unwrapped one whenever the two differ.
+    # When the filter changes nothing the two writes are byte-identical.
+    # copy_or_noop is nonetheless the right action here -- it is the only one
+    # whose return value lets the interrupt through -- and the raw write is
+    # its side effect, not something this binding can suppress.
+    map ctrl+c combine : copy_or_noop : pass_selection_to_program sh -c 'printf %s "$0" | kitty-copy-unwrap | xclip -selection clipboard -in' : clear_selection
     # Escape hatch: kitty's built-in copy_to_clipboard, no transform.
     # Use for uniformly-indented multi-line shell bodies (for/do/done,
     # if/then/fi) that the unwrap heuristic would collapse — kitty has
@@ -5183,6 +4894,20 @@ in
     # the payload in the buffer without auto-executing, so the
     # safety story is already covered by the shell side.
     paste_actions quote-urls-at-prompt,confirm
+    # Not `paste_from_clipboard` directly: that claims the chord for text
+    # and an image-only clipboard then pastes nothing, silently, because
+    # kitty's paste reads text/plain only. kitty-paste-smart pastes text
+    # when there is text and otherwise hands the real keypress to the
+    # application, which is the only thing that can paste an image —
+    # claude-code's chat:imagePaste reads the clipboard itself. See the
+    # script for why its channel is a per-launch fd and not a socket glob.
+    #
+    # --allow-remote-control is what creates that channel; without it the
+    # script has no way to reach the kitty that launched it. A launch whose
+    # target is missing or non-executable swallows the key with no error at
+    # all (measured) — tests/kitty.nix asserts the target is executable for
+    # exactly that reason.
+    map ctrl+v launch --type=background --allow-remote-control ${kittyPasteSmart}/bin/kitty-paste-smart
   '';
 
   # Periodic snapshot — survives crashes, kernel panics, power loss.
@@ -5221,13 +4946,9 @@ in
   # entryAfter ["linkGeneration"] so it fires after the new
   # kitty.conf symlink target is in place.
   home.activation.kittyReloadConfig =
-    lib.hm.dag.entryAfter [ "linkGeneration" ] ''
-      for sock in /tmp/kitty.sock-*; do
-        [ -S "$sock" ] || continue
-        ${pkgs.kitty}/bin/kitty @ --to "unix:$sock" load-config \
-          2>/dev/null || true
-      done
-    '';
+    lib.hm.dag.entryAfter [ "linkGeneration" ] (import ../lib/script.nix ./activation-kitty-reload-config.sh {
+      kitty = pkgs.kitty;
+    });
 
   # Final snapshot at logout. Bound to graphical-session.target so ExecStop
   # fires when the desktop session ends, capturing state newer than the

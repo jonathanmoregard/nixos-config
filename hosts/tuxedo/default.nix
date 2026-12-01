@@ -2,7 +2,7 @@
 # successor. Everything hardware-neutral lives in profiles/workstation/;
 # this file keeps only what is tied to this laptop's hardware and identity.
 # Disk layout mirrors dellan: LUKS2 `cryptroot` + btrfs @ @home @nix @log.
-{ ... }:
+{ pkgs, ... }:
 {
   imports = [
     ./hardware-configuration.nix
@@ -24,9 +24,42 @@
     # jonathan cannot write. Pairs with the module above and must be imported
     # with it: the mounts name that clone as their source.
     ../../modules/nixos/claude-runtime-deploy.nix
+    # Merges that clone's settings.json into the live ~/.claude/settings.json,
+    # the one entry the mounts cannot serve as a link.
+    ../../modules/nixos/claude-settings-sync.nix
+    ../../modules/nixos/claude-mcp-import.nix
+    ../../modules/nixos/claude-mcp-servers.nix
   ];
 
   networking.hostName = "tuxedo";
+
+  # Let TRIM through LUKS. Without it dm-crypt drops every discard
+  # (discard_max_bytes=0 on cryptroot), so weekly fstrim only ever reached
+  # /boot and btrfs could not enable discard=async: the DRAM-less SN7100
+  # saw nearly all 4 TB as live and stalled in garbage collection under
+  # write bursts (100% busy at single-digit MB/s, ~1 GB writeback stuck
+  # for ~18 s, 2026-11-11). Cost: free-block layout is visible on the raw
+  # disk; contents are not.
+  # bypassWorkqueues: standard dm-crypt tuning for fast NVMe — do the
+  # crypto inline instead of queueing every bio through kcryptd /
+  # dmcrypt_write, which showed up in D state during those stalls.
+  # Applied when initrd opens the device, i.e. on the next boot.
+  boot.initrd.luks.devices."cryptroot" = {
+    allowDiscards = true;
+    bypassWorkqueues = true;
+  };
+
+  # Flash the Corne (QMK, ATmega32U4) without sudo. The rules tag the
+  # bootloader devices `uaccess`, so the seat's logged-in user gets an ACL;
+  # no group membership is involved. The toolchain is declared here because
+  # upstream qmk_firmware dropped its shell.nix; the flashing-corne skill
+  # calls qmk (compile) and avrdude (caterina flash) from PATH. nixpkgs' qmk
+  # does not put avrdude on PATH, hence both.
+  hardware.keyboard.qmk.enable = true;
+  environment.systemPackages = [
+    pkgs.qmk
+    pkgs.avrdude
+  ];
   # secrets/github-app-key.age is encrypted to this host's key only.
   services.githubAppBroker.enable = true;
   # claude-code-dev-box (public: `gh api /apps/claude-code-dev-box`).

@@ -28,6 +28,32 @@
     prose-decorate.url = "github:jonathanmoregard/prose-decorate";
     prose-decorate.inputs.nixpkgs.follows = "nixpkgs";
 
+    # Voquill voice-typing, built by its own flake, on THIS flake's nixpkgs.
+    #
+    # Voquill's binary and the libraries it loads must come from ONE nixpkgs —
+    # the previous setup built it in Voquill's devShell (its own, older pin) and
+    # injected this flake's newer libs via LD_LIBRARY_PATH; when the two pins
+    # drifted the app died with `GLIBC_2.43 not found`, and a nix GC then
+    # removed that glibc entirely (exit 127, ~19k restart loop).
+    #
+    # That "one nixpkgs" must be THIS one, not Voquill's. A self-consistent
+    # closure is necessary but not sufficient: the GPU driver is not in any
+    # closure. `/run/opengl-driver` is system-global, built from the nixpkgs
+    # below, and GLVND loads its mesa EGL vendor into the app's process at
+    # runtime. On Voquill's own (older) pin that load silently finds no usable
+    # vendor — EGL client extension string comes back empty, eglInitialize
+    # fails, and WebKit treats a missing EGL display as fatal:
+    #   Could not create default EGL display: EGL_BAD_PARAMETER. Aborting...
+    # The WebKitWebProcess aborts ~3s after start, so the window renders grey
+    # and the React frontend never mounts — which also means it never calls
+    # `start_key_listener`, so the hotkey is dead and the pill never appears.
+    # Measured on tuxedo 2026-11-08: host glibc+GLVND -> EGL ok; Voquill's
+    # pinned glibc or GLVND, either one alone -> eglInitialize fails.
+    #
+    # So any app that touches GL/EGL/Vulkan builds on the host's nixpkgs.
+    voquill.url = "github:jonathanmoregard/voquill";
+    voquill.inputs.nixpkgs.follows = "nixpkgs";
+
     # Anthropic ships an official Linux app since 2026-06-30, but not
     # via nixpkgs. `aaddrick/claude-desktop-debian` repackages the
     # upstream Linux app as `.deb`/`.rpm`/AppImage plus a Nix flake
@@ -143,6 +169,23 @@
       flake = false;
     };
 
+    # Source-only MCP servers built by overlays/source-mcp-servers.nix. Same
+    # bump rule as aggregator-src: edit the rev, then `nix flake lock`.
+    research-agent-src = {
+      url = "github:jonathanmoregard/research-agent/2cdb1889a19a3c652e1cf10d7e1894b91d6ee118";
+      flake = false;
+    };
+    gdocs-review-mcp-src = {
+      url = "github:jonathanmoregard/google_workspace_mcp/2d6136bef5c4fe693f8469cf9839b6892f1d8d38";
+      flake = false;
+    };
+    # github-mux's server.py and its PEP 723 lock. The served checkout keeps
+    # deploying the rest of claude-config; this rev only decides github-mux.
+    claude-config-src = {
+      url = "github:jonathanmoregard/claude-config/df5692f750c4c1b1e4c44bf64800e02379bb3179";
+      flake = false;
+    };
+
     pyproject-nix.url = "github:pyproject-nix/pyproject.nix";
     pyproject-nix.inputs.nixpkgs.follows = "nixpkgs";
     uv2nix.url = "github:pyproject-nix/uv2nix";
@@ -190,9 +233,10 @@
   };
 
   outputs = flakeInputs@{ self, nixpkgs, home-manager, agenix, agenix-rekey, microvm,
-              tts-tool, substack-url-tool, prose-decorate, claude-desktop,
+              tts-tool, substack-url-tool, prose-decorate, claude-desktop, voquill,
               codex-cli-nix,
               aggregator-src, pyproject-nix, uv2nix, pyproject-build-systems,
+              research-agent-src, gdocs-review-mcp-src, claude-config-src,
               ... }:
   let
     linuxSystem = "x86_64-linux";
@@ -245,6 +289,11 @@
         # `pkgs.vscodium` newer than nixpkgs: the GitHub PR review extension
         # needs an editor >= 1.129. See overlays/vscodium.nix.
         (import ./overlays/vscodium.nix)
+        # `cinnamon-common` validates tooltip markup before enabling it:
+        # CopyQ puts the clipboard on line 2 of its tray tooltip, so any
+        # copied '&' or '<' reached Pango unescaped. See
+        # overlays/cinnamon-tooltip-markup.nix.
+        (import ./overlays/cinnamon-tooltip-markup.nix)
         # Native Codex CLI package with prebuilt store paths from the
         # codex-cli Cachix cache.
         codex-cli-nix.overlays.default
@@ -256,8 +305,17 @@
           inherit pyproject-nix uv2nix pyproject-build-systems;
           src = aggregator-src;
         })
+        # PyPI-only MCP servers, hash-locked from pkgs/mcp-servers/<name>/uv.lock.
+        (import ./overlays/mcp-servers.nix {
+          inherit pyproject-nix uv2nix pyproject-build-systems;
+        })
+        (import ./overlays/source-mcp-servers.nix {
+          inherit pyproject-nix uv2nix pyproject-build-systems research-agent-src gdocs-review-mcp-src
+            claude-config-src;
+        })
         claude-desktop.overlays.default
         (final: prev: {
+          voquill = voquill.packages.${linuxSystem}.default;
           tts-tool = tts-tool.packages.${linuxSystem}.default;
           substack-url-tool = substack-url-tool.packages.${linuxSystem}.default;
           prose-decorate = prose-decorate.packages.${linuxSystem}.default;
@@ -371,6 +429,8 @@
         vm-android-dev  = mkLane ./tests/android-dev.nix;
         vm-claude-egress = mkLane ./tests/claude-egress.nix;
         vm-nix-gc       = mkLane ./tests/nix-gc.nix;
+        vm-claude-settings-sync = mkLane ./tests/claude-settings-sync.nix;
+        vm-claude-mcp-import = mkLane ./tests/claude-mcp-import.nix;
         vm-security-batch = mkLane ./tests/security-batch.nix;
         vm-sandbox-seccomp = mkLane ./tests/sandbox-seccomp.nix;
         # In ci.yml's vm-minimal matrix. Gates credential handling and the
@@ -400,6 +460,12 @@
             `hashedPasswordFile` — do not put a plaintext default back in profiles/base.nix.
           ''
             (pkgsLinux.runCommand "dellan-initial-password-null" { } "touch $out");
+        # Not a VM lane: modules/nixos/claude-mcp-policy.nix's eval checks, and
+        # the importer run on the primary host's generated list. Seconds.
+        claude-mcp-policy = import ./tests/claude-mcp-policy {
+          pkgs = pkgsLinux;
+          hostConfig = primaryConfig;
+        };
         # Not a VM lane: runtime-invocation harness for the feature-vm
         # launcher (locked-by-default sandbox invariants). Seconds.
         feature-vm-ctl = import ./tests/feature-vm-ctl.nix { pkgs = pkgsLinux; };
@@ -407,13 +473,9 @@
           let
             launcher = self.apps.${linuxSystem}.feature-vm.program;
           in
-          pkgsLinux.runCommand "feature-vm-research-source" { } ''
-            if grep -q 'research-agent-js-render' ${launcher}; then
-              echo "feature-vm still mounts a fixed stale research-agent worktree" >&2
-              exit 1
-            fi
-            touch $out
-          '';
+          pkgsLinux.runCommand "feature-vm-research-source" { } (import ./lib/script.nix ./feature-vm-research-source.sh {
+            launcher = launcher;
+          });
         # Not a VM lane: privacy invariant. The cache is public, so no host
         # may push every local build (a private flake's outputs would be
         # published). CI's push:main run is the only cache writer; it
@@ -439,11 +501,10 @@
         # against a stubbed GitHub/nix/cachix world. Every gate fails closed.
         cache-publisher-unit = pkgsLinux.runCommand "cache-publisher-unit" {
           nativeBuildInputs = [ pkgsLinux.python3 pkgsLinux.nix ];
-        } ''
-          CACHE_PUBLISHER_SRC=${./scripts/cache-publisher.py} \
-            python3 -W error::ResourceWarning ${./tests/cache-publisher/test_publisher.py} -v
-          touch $out
-        '';
+        } (import ./lib/script.nix ./cache-publisher-unit.sh {
+          cache_publisher_py = ./scripts/cache-publisher.py;
+          test_publisher_py = ./tests/cache-publisher/test_publisher.py;
+        });
         vm-cache-publisher = mkLane ./tests/cache-publisher.nix;
         # Not a VM lane: fail-closed contract harness for the merged-or-
         # inactive worktree sweeper (home/worktree-sweep-script.nix). Builds
@@ -458,6 +519,29 @@
           deployedExecStart = primaryConfig
             .home-manager.users.jonathan
             .systemd.user.services.worktree-sweep.Service.ExecStart;
+        };
+        # Not a VM lane: fail-closed contract harness for the stale Cargo
+        # target sweeper (home/cargo-target-sweep-script.nix). Builds
+        # fixture target dirs — genuine, fresh, lock-held, manifest-less,
+        # and a decoy merely named `target` — and asserts every keep/delete
+        # predicate. Destructive automation ships only behind this.
+        # Cheap runCommand; seconds.
+        cargo-target-sweep = import ./tests/cargo-target-sweep.nix {
+          pkgs = pkgsLinux;
+          sweepScript = import ./home/cargo-target-sweep-script.nix { pkgs = pkgsLinux; };
+          # Drift gate: the harness asserts the deployed user unit execs
+          # exactly the derivation under test.
+          deployedExecStart = primaryConfig
+            .home-manager.users.jonathan
+            .systemd.user.services.cargo-target-sweep.Service.ExecStart;
+          # Schedule gate: the harness asserts this sweep and worktree-sweep
+          # do not share a window, since both walk the same trees.
+          deployedTimer = primaryConfig
+            .home-manager.users.jonathan
+            .systemd.user.timers.cargo-target-sweep.Timer;
+          worktreeSweepTimer = primaryConfig
+            .home-manager.users.jonathan
+            .systemd.user.timers.worktree-sweep.Timer;
         };
         # Not a VM lane: runtime-invocation harness for the kitty
         # session save/restore scripts (home/kitty.nix) — single-line
@@ -494,11 +578,37 @@
         rust-analyzer-devshell = import ./tests/rust-analyzer-devshell.nix {
           pkgs = pkgsLinux;
           raDevshell = import ./home/rust-analyzer-devshell.nix { pkgs = pkgsLinux; };
-          # Drift gate: the settings.json the primary host really deploys,
+          # Drift gate: the server path the primary host really declares,
           # read for the server path the editor will spawn.
-          deployedSettings = primaryConfig
-            .home-manager.users.jonathan
-            .home.file.".config/VSCodium/User/settings.json".source;
+          #
+          # Read from the OPTION, not from a deployed settings.json in the
+          # store. Since home/vscodium.nix moved to `mutableUserSettings`
+          # there is no single deployed settings.json to read: the live file
+          # is assembled at activation from this declared set plus whatever
+          # the user has added through the Settings UI. The declared set is
+          # the half this check is about, and reading the option keeps the
+          # gate independent of how that set happens to be exported to disk.
+          deployedSettings =
+            pkgsLinux.writeText "deployed-vscodium-settings.json"
+              (builtins.toJSON (
+                primaryConfig
+                  .home-manager.users.jonathan
+                  .programs.vscodium.profiles.default.userSettings
+              ));
+        };
+        # Not a VM lane: behavioural harness for the VSCodium settings drift
+        # recorder/reporter (home/vscodium-drift-tool.nix) — what the merge
+        # preserves, what it reverts, that the live file is never moved or
+        # rewritten, and that a live-only security key escalates apart from
+        # the cosmetic promotion queue. Boots nothing; seconds.
+        #
+        # The vm-base lane drives the same tool through a real home-manager
+        # activation; this drives the cases that lane cannot reach cheaply.
+        vscodium-drift-tool = import ./tests/vscodium-drift-tool.nix {
+          pkgs = pkgsLinux;
+          # The derivation both call sites import, so the `python3 -I`
+          # wrapper and the json5 in its closure are under test too.
+          driftTool = import ./home/vscodium-drift-tool.nix { pkgs = pkgsLinux; };
         };
         # Not a VM lane: eval-time guard that no age.secret re-declares a
         # credential whose real home is elsewhere (see the test's header for
@@ -706,6 +816,7 @@
       update-beeper = pkgsLinux.beeper-update;
       check-signal-expiry = pkgsLinux.signal-expiry-check;
       add-secret = import ./home/add-secret.nix { pkgs = pkgsLinux; };
+      inherit (pkgsLinux) mcp-server-reddit ha-mcp-unwrapped github-mux;
       # `nix run .#security-static [-- --self-test]` — fast offline security
       # scanners, pinned via flake.lock. CI job `security-static`.
       security-static = pkgsLinux.writeShellApplication {

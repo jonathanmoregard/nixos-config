@@ -42,20 +42,10 @@
 let
   networkOnline = import ./network-online-script.nix { inherit pkgs; };
 
-  failureNotifyScript = pkgs.writeShellScript "sota-watch-failure-notify" ''
-    set -uo pipefail
-
-    echo "SOTA-watch runner failed — inspect: journalctl --user -u sota-watch\\* ; tail ~/.local/share/sota-watch/run.log ~/.local/share/sota-watch/refresh-roster.log"
-    # Offline → no toast; see home/network-online-script.nix.
-    if ! ${networkOnline}/bin/network-online; then
-      echo "network offline — desktop notification suppressed"
-      exit 0
-    fi
-    if ! ${pkgs.libnotify}/bin/notify-send -u critical "SOTA-watch FAILED" \
-      "A sota-watch* unit exited non-zero. Likely: Claude usage limit, invalid /run/agenix/claude-token (regenerate: claude setup-token), research-agent MCP down, or sheet fetch failure. Details: journalctl --user -u sota-watch\\* + ~/.local/share/sota-watch/*.log"; then
-      echo "notify-send failed (no notification daemon on session bus?) — failure recorded in journal only"
-    fi
-  '';
+  failureNotifyScript = pkgs.writeShellScript "sota-watch-failure-notify" (import ../lib/script.nix ./sota-watch-failure-notify.sh {
+    networkOnline = networkOnline;
+    libnotify = pkgs.libnotify;
+  });
 
   # Log-rotation helper shared by both wrappers. Single-generation
   # size-cap rotation: each runner appends output forever otherwise.
@@ -68,41 +58,13 @@ let
     fi
   '';
 
-  runnerScript = pkgs.writeShellScript "sota-watch-run" ''
-    set -euo pipefail
+  runnerScript = pkgs.writeShellScript "sota-watch-run" (import ../lib/script.nix ./sota-watch-run.sh {
+    rotateFragment = rotateFragment "$RUNLOG";
+  });
 
-    LOG_DIR="$HOME/.local/share/sota-watch"
-    mkdir -p "$LOG_DIR"
-    RUNLOG="$LOG_DIR/run.log"
-    RUNNER="$HOME/Repos/sota-watch/runner/run-watch.sh"
-
-    ${rotateFragment "$RUNLOG"}
-
-    if [ ! -x "$RUNNER" ]; then
-      echo "$(date -Iseconds): runner not found at $RUNNER, skipping" >> "$RUNLOG"
-      exit 0
-    fi
-
-    exec "$RUNNER" >> "$RUNLOG" 2>&1
-  '';
-
-  refreshRosterScript = pkgs.writeShellScript "sota-watch-refresh-roster" ''
-    set -euo pipefail
-
-    LOG_DIR="$HOME/.local/share/sota-watch"
-    mkdir -p "$LOG_DIR"
-    RUNLOG="$LOG_DIR/refresh-roster.log"
-    RUNNER="$HOME/Repos/sota-watch/runner/refresh-roster.sh"
-
-    ${rotateFragment "$RUNLOG"}
-
-    if [ ! -x "$RUNNER" ]; then
-      echo "$(date -Iseconds): runner not found at $RUNNER, skipping" >> "$RUNLOG"
-      exit 0
-    fi
-
-    exec "$RUNNER" >> "$RUNLOG" 2>&1
-  '';
+  refreshRosterScript = pkgs.writeShellScript "sota-watch-refresh-roster" (import ../lib/script.nix ./sota-watch-refresh-roster.sh {
+    rotateFragment = rotateFragment "$RUNLOG";
+  });
 in
 {
   # notify-send on the user PATH. The runner's Claude allowlist grants

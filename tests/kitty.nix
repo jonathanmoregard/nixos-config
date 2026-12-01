@@ -46,56 +46,333 @@ let
   # broke the generated test-script with a Python "unexpected indent"
   # lint error because the shebang at column 0 forced strip-width = 0,
   # leaving the surrounding 4-space test-script indent in place.
-  testCopyPipeline = pkgs.writeShellScript "vm-kitty-test-copy-pipeline" ''
-    set -euo pipefail
-    PAYLOAD='sudo sh -c '"'"'echo 0000:00:05.0 > /sys/bus/pci/drivers/intel-ipu6/unbind && sleep 1 && echo
-      0000:00:05.0 > /sys/bus/pci/drivers/intel-ipu6/bind && sleep 2 && systemctl reset-failed
-      v4l2-relayd-ipu6.service && systemctl restart v4l2-relayd-ipu6.service && sleep 4 &&
-      systemctl is-active v4l2-relayd-ipu6.service && journalctl -u v4l2-relayd-ipu6.service
-      --since "10 sec ago" --no-pager | tail -10'"'"
-    EXPECTED='sudo sh -c '"'"'echo 0000:00:05.0 > /sys/bus/pci/drivers/intel-ipu6/unbind && sleep 1 && echo 0000:00:05.0 > /sys/bus/pci/drivers/intel-ipu6/bind && sleep 2 && systemctl reset-failed v4l2-relayd-ipu6.service && systemctl restart v4l2-relayd-ipu6.service && sleep 4 && systemctl is-active v4l2-relayd-ipu6.service && journalctl -u v4l2-relayd-ipu6.service --since "10 sec ago" --no-pager | tail -10'"'"
-    rm -f /tmp/vm-kitty-copy-out
-    sh -c 'printf %s "$0" | kitty-copy-unwrap > /tmp/vm-kitty-copy-out' "$PAYLOAD"
-    RESULT=$(cat /tmp/vm-kitty-copy-out)
-    if [ "$RESULT" != "$EXPECTED" ]; then
-      printf 'Phase A FAIL: unwrap pipeline did not recover the original single line\n' >&2
-      printf 'payload:  %q\n' "$PAYLOAD" >&2
-      printf 'expected: %q\n' "$EXPECTED" >&2
-      printf 'got:      %q\n' "$RESULT" >&2
-      exit 1
-    fi
-    # Result must be exactly one line — no embedded newlines.
-    LINES=$(printf '%s\n' "$RESULT" | awk 'END { print NR }')
-    if [ "$LINES" -ne 1 ]; then
-      printf 'Phase A FAIL: unwrap produced %s lines, expected 1\n' "$LINES" >&2
-      exit 2
-    fi
-    # Trailing-newline regression check. The kitten only writes what
-    # split/join produced; result must not end with \n. Auto-execute-
-    # on-paste safety.
-    if [ "$(tail -c1 /tmp/vm-kitty-copy-out | wc -c)" -ne 1 ] || \
-       [ "$(tail -c1 /tmp/vm-kitty-copy-out)" = "" ]; then
-      printf 'Phase A FAIL: output has trailing newline (would auto-execute on paste)\n' >&2
-      exit 3
-    fi
-    echo "Phase A OK: TUI-wrapped 5-row payload unwrapped to original single line"
+  testCopyPipeline = pkgs.writeShellScript "vm-kitty-test-copy-pipeline" (builtins.readFile ./vm-kitty-test-copy-pipeline.sh);
+
+  # Shared by the two behavioural key phases below. Poll, never sleep for a
+  # fixed span: every wait in them is for a condition a loaded CI runner can
+  # reach late, and a fixed sleep turns late into a flake instead of into a
+  # slower pass. $1 = tenths of a second to keep trying; the rest is the
+  # condition, re-evaluated on each attempt, so it must arrive as a string
+  # `eval` can run and not as an already-expanded value.
+  waitForSh = ''
+    wait_for() {
+      tries=$1
+      shift
+      n=0
+      while [ "$n" -lt "$tries" ]; do
+        if eval "$*" >/dev/null 2>&1; then return 0; fi
+        sleep 0.1
+        n=$((n + 1))
+      done
+      return 1
+    }
   '';
+
+  # Shared by Phase A3 and A4, which both press a real key at a pane. XTEST
+  # delivers to the FOCUSED window, so focus has to be established and then
+  # CHECKED rather than assumed: a keypress sent to the wrong window would
+  # read as a missing interrupt, i.e. as the exact regression these phases
+  # exist to catch.
+  #
+  # The window count is POLLED rather than asserted once, because a phase that
+  # just finished may still be tearing its own kitty down. A window that has
+  # not appeared yet and one that has not gone yet are both transient, and
+  # demanding "exactly one, right now" turns either into a flake.
+  #
+  # A plain loop, not wait_for: the predicate needs a command substitution
+  # evaluated per attempt, and deferring one through `eval` costs more
+  # legibility than the four lines it saves.
+  focusKittySh = ''
+    focus_one_kitty() {
+      n=0
+      wid=""
+      while [ "$n" -lt 300 ]; do
+        wid=$($XDOTOOL search --onlyvisible --class kitty || true)
+        if [ "$(printf '%s\n' "$wid" | grep -c . || true)" = 1 ]; then
+          break
+        fi
+        sleep 0.1
+        n=$((n + 1))
+      done
+      count=$(printf '%s\n' "$wid" | grep -c . || true)
+      if [ "$count" -ne 1 ]; then
+        echo "FAIL: expected exactly 1 kitty window to focus, found $count" >&2
+        return 1
+      fi
+      # windowactivate needs a window manager advertising _NET_ACTIVE_WINDOW.
+      # Measured on a bare X server it prints "claims not to support
+      # _NET_ACTIVE_WINDOW" and exits 1, which under `set -e` would abort the
+      # calling phase with no message of its own. windowfocus
+      # (XSetInputFocus) needs no WM, so fall back to it.
+      $XDOTOOL windowactivate --sync "$wid" 2>/dev/null \
+        || $XDOTOOL windowfocus --sync "$wid" 2>/dev/null \
+        || true
+      focused=$($XDOTOOL getwindowfocus 2>/dev/null || echo none)
+      if [ "$focused" != "$wid" ]; then
+        echo "FAIL: could not focus the test window ($focused != $wid), so" \
+             "the keypress would have gone somewhere other than the pane" >&2
+        return 1
+      fi
+    }
+  '';
+
+  # Phase A3 — the ctrl+c INTERRUPT, behaviourally. The config probe compares
+  # the resolved chain, which catches a reordering or a dropped action but not
+  # a kitty release that changes what a chain MEANS: whether the interrupt
+  # survives rests entirely on copy_or_noop's return value and on
+  # dispatch_action's `if passthrough is not True` protocol, neither of which
+  # is config. A terminal that quietly stops interrupting is a worse
+  # regression than a missed image paste, and this PR had a behavioural phase
+  # only for the cheaper of the two.
+  #
+  # Deliberately a real X keypress. `kitty @ send-key` does not re-enter the
+  # keymap (measured), so it would bypass the binding under test and assert
+  # nothing about it.
+  interruptObserverPy = pkgs.writeText "vm-kitty-interrupt-observer.py" ''
+    """Records whether a real SIGINT arrived, the way any ordinary program
+    would see one.
+
+    Deliberately does NOT negotiate the kitty keyboard protocol and does not
+    leave canonical mode. ctrl+c has to arrive as the legacy 0x03 byte that
+    the pty's line discipline turns into SIGINT for the foreground process
+    group, because that is the path every shell and every ordinary program is
+    on. Phase A2's observer is raw mode for the mirror-image reason: there the
+    keypress must be readable as bytes rather than kill the reader.
+    """
+    import signal
+    import sys
+    import time
+
+    out = sys.argv[1]
+    ready = sys.argv[2]
+
+
+    def record(signum, frame):
+        with open(out, "w") as f:
+            f.write("INTERRUPTED")
+        sys.exit(0)
+
+
+    signal.signal(signal.SIGINT, record)
+    with open(out, "w") as f:
+        f.write("NOTHING")
+    # Written last: the harness waits for this before pressing the key, so a
+    # slow interpreter start cannot be mistaken for a swallowed interrupt.
+    with open(ready, "w") as f:
+        f.write("READY")
+    deadline = time.time() + 30.0
+    while time.time() < deadline:
+        time.sleep(0.1)
+  '';
+
+  interruptTest = pkgs.writeShellScript "vm-kitty-interrupt" (import ../lib/script.nix ./vm-kitty-interrupt.sh {
+    kitty = pkgs.kitty;
+    xdotool = pkgs.xdotool;
+    waitForSh = waitForSh;
+    focusKittySh = focusKittySh;
+    python3 = pkgs.python3;
+    interruptObserverPy = interruptObserverPy;
+  });
+
+  # Phase A4 — the OTHER half of the interrupt guarantee: that
+  # `clear_selection` stops a stale selection from swallowing the next ctrl+c.
+  # Phase A3 covers the no-selection case; this covers the sequence a user
+  # actually performs, copy then interrupt:
+  #
+  #   press 1, with a selection -> consumed by the copy, must NOT interrupt
+  #   press 2, selection cleared -> must interrupt
+  #
+  # Without the clear_selection clause the second press is swallowed too, and
+  # stays swallowed until something else clears the selection. Measured on the
+  # host with the clause removed as the control: press1=0 press2=0, against
+  # press1=0 press2=1 for the real chain. That is a reachable bug, not a
+  # theoretical one, which is why this is worth a phase rather than only the
+  # chain comparison in the config probe.
+  #
+  # This lane twice declined drag automation as brittle, and the reason it is
+  # not brittle here is that the selection is CONFIRMED through `kitty @
+  # get-text --extent selection` before any key is pressed. A drag that
+  # selects nothing is then reported as a failed drag rather than as a broken
+  # binding, so the phase cannot produce a false verdict about the keymap --
+  # only a clearly-labelled instrument failure. The drag is also
+  # window-relative (`mousemove --window`), because absolute screen
+  # coordinates only work on a bare X server that happens to place the window
+  # at 0,0; the VM session has a window manager.
+  selectObserverPy = pkgs.writeText "vm-kitty-select-observer.py" ''
+    """Prints selectable text, then counts the SIGINTs that arrive.
+
+    A count rather than a flag, because the assertion is about WHICH press
+    interrupts: press 1 must not and press 2 must. Stays in canonical mode for
+    the reason given in the Phase A3 observer.
+    """
+    import signal
+    import sys
+    import time
+
+    out = sys.argv[1]
+    ready_path = sys.argv[2]
+    count = 0
+
+
+    def record(signum, frame):
+        global count
+        count += 1
+        with open(out, "w") as f:
+            f.write("INTERRUPTS=%d" % count)
+
+
+    signal.signal(signal.SIGINT, record)
+    # Several rows, so a coarse drag cannot miss the text.
+    for i in range(5):
+        print("SELECTME-%d-SELECTME-SELECTME-SELECTME" % i, flush=True)
+    with open(out, "w") as f:
+        f.write("INTERRUPTS=0")
+    with open(ready_path, "w") as f:
+        f.write("READY")
+    deadline = time.time() + 40.0
+    while time.time() < deadline:
+        time.sleep(0.05)
+  '';
+
+  selectionTest = pkgs.writeShellScript "vm-kitty-selection-interrupt" (import ../lib/script.nix ./vm-kitty-selection-interrupt.sh {
+    kitty = pkgs.kitty;
+    xdotool = pkgs.xdotool;
+    waitForSh = waitForSh;
+    focusKittySh = focusKittySh;
+    python3 = pkgs.python3;
+    selectObserverPy = selectObserverPy;
+  });
+
+  # Phase A2 — the ctrl+v DECISION, behaviourally. The config assertions in
+  # configParseProbe prove the binding points at a runnable decider; they say
+  # nothing about which way it decides. Without this, an edit to the script's
+  # TARGETS predicate could invert image and text and CI would stay green.
+  #
+  # Drives the decider exactly as kitty does -- `launch --type=background
+  # --allow-remote-control`, so it gets the same per-launch fd channel -- and
+  # observes the result in the pane with a raw-mode reader that has itself
+  # negotiated the kitty keyboard protocol, which is what claude-code does.
+  # A delivered keypress therefore arrives as the bytes \x1b[118;5u and a
+  # paste as the token: one channel, two unambiguous outcomes.
+  #
+  # The observer is NOT `cat -v`, which was the first attempt and failed for
+  # an instructive reason: `cat` leaves the tty in canonical mode, where the
+  # line discipline claims ctrl+V as VLNEXT (literal-next) and consumes it
+  # before any program can see it. The pane showed ^] and no ^V. Measuring a
+  # ctrl+v delivery requires a reader that has taken the terminal out of
+  # canonical mode, which is also the only configuration the real consumer
+  # ever runs in.
+  #
+  # Its own kitty instance on its own socket, started and stopped here, so it
+  # cannot disturb the session save/restore phases that follow (they glob
+  # /tmp/kitty.sock-* and count windows).
+  #
+  # On xclip: an earlier draft of this lane abandoned clipboard automation
+  # because "xclip daemonises waiting forever". That is true when xclip is a
+  # SINK being read back, which is why Phase A uses a file instead. As a
+  # clipboard OWNER the daemonising is the point -- it is what serves the
+  # selection to kitty -- so it is backgrounded here deliberately.
+  pasteObserverPy = pkgs.writeText "vm-kitty-paste-observer.py" ''
+    """Raw-mode reader that records what the pane actually receives.
+
+    Negotiates the kitty keyboard protocol with the disambiguate flag, the
+    way claude-code does, then records every byte for a bounded window. Raw
+    mode is essential and not incidental: in canonical mode the tty line
+    discipline claims ctrl+V as VLNEXT and the keypress never reaches the
+    program at all.
+
+    Writes a READY file once negotiation is CONFIRMED, which the harness waits
+    for before asking for a decision. The socket being open says only that
+    kitty is up, not that this program has started, left canonical mode and
+    had its push processed -- and `send-key` encodes for the window's LIVE
+    keyboard mode, so a push that has not landed yet means kitty emits legacy
+    0x16 and the still-canonical tty eats it as VLNEXT. Measured with a 1.5s
+    startup delay standing in for a loaded runner: waiting only for the socket
+    loses the keypress entirely (observed NOTHING), waiting for READY observes
+    b'\x1b[118;5u'.
+
+    Confirmed, not assumed: after pushing the flag this queries it back with
+    CSI ?u and waits for kitty's reply (measured on 0.49.2: b'\x1b[?1u'), so
+    READY means kitty has processed the push rather than that the write was
+    flushed. The reply is consumed here so it cannot be mistaken for the
+    keypress under test, and if it never arrives READY is never written and
+    the harness fails loudly instead of racing.
+    """
+    import os
+    import select
+    import sys
+    import termios
+    import time
+    import tty
+
+    out = sys.argv[1]
+    ready_path = sys.argv[2]
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    buf = b""
+    # Before READY, so that READY implies the result file exists.
+    with open(out, "w") as f:
+        f.write("NOTHING")
+    try:
+        tty.setraw(fd)
+        sys.stdout.write("\x1b[>1u")
+        sys.stdout.write("\x1b[?u")
+        sys.stdout.flush()
+        reply = b""
+        hs_deadline = time.time() + 10.0
+        while time.time() < hs_deadline:
+            r, _, _ = select.select([fd], [], [], 0.2)
+            if not r:
+                continue
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            reply += chunk
+            if reply.endswith(b"u"):
+                break
+        if reply.endswith(b"u"):
+            with open(ready_path, "w") as f:
+                f.write("READY")
+        deadline = time.time() + 20.0
+        while time.time() < deadline:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if not ready:
+                continue
+            data = os.read(fd, 4096)
+            if not data:
+                break
+            buf += data
+            with open(out, "w") as f:
+                f.write(repr(buf))
+    finally:
+        sys.stdout.write("\x1b[<u")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        with open(out, "w") as f:
+            f.write(repr(buf) if buf else "NOTHING")
+  '';
+
+  pasteDecisionTest = pkgs.writeShellScript "vm-kitty-paste-decision" (import ../lib/script.nix ./vm-kitty-paste-decision.sh {
+    kitty = pkgs.kitty;
+    waitForSh = waitForSh;
+    python3 = pkgs.python3;
+    pasteObserverPy = pasteObserverPy;
+  });
 
   # Config-parse probe, run through `kitty +runpy` so the check uses
   # kitty's OWN loader (and therefore the deployed kitty version's
   # notion of every option's type) rather than a reimplementation.
   #
-  # MUST call the raw kitty binary. `/etc/profiles/per-user/jonathan/
-  # bin/kitty` is the session-restoring bash wrapper from home/kitty.nix;
-  # handed `+runpy` it does not pass the argument through — it proceeds to open a terminal and
-  # blocks until the 3600s test timeout.
-  configParseProbe = pkgs.writeShellScript "vm-kitty-config-parse-probe" ''
-    set -euo pipefail
-    # Bounded so a future hang fails the lane in a minute with a clear
-    # rc=124 instead of burning the whole test timeout.
-    exec ${pkgs.coreutils}/bin/timeout 60 \
-      ${pkgs.kitty}/bin/kitty +runpy "$(cat ${configParseProbePy})"
-  '';
+  # MUST call the raw kitty binary, as pasteDecisionTest above also does.
+  # `/etc/profiles/per-user/jonathan/bin/kitty` is the session-restoring bash
+  # wrapper from home/kitty.nix; handed `+runpy` it does not pass the argument
+  # through — it proceeds to open a terminal and blocks until the 3600s test
+  # timeout.
+  configParseProbe = pkgs.writeShellScript "vm-kitty-config-parse-probe" (import ../lib/script.nix ./vm-kitty-config-parse-probe.sh {
+    coreutils = pkgs.coreutils;
+    kitty = pkgs.kitty;
+    configParseProbePy = configParseProbePy;
+  });
 
   # Kept in a writeText and passed as `"$(cat …)"` rather than inlined:
   # Python is indentation-sensitive and an embedded multi-line block
@@ -107,9 +384,19 @@ let
     import sys
 
     from kitty.config import load_config
+    from kitty.options.utils import parse_shortcut
+    from kitty.keys import get_shortcut
+    from kitty.boss import Boss
+    from kitty.tabs import Tab
+    from kitty.window import Window
+    from kitty.fast_data_types import (
+        KeyEvent,
+        GLFW_MOD_CONTROL,
+        GLFW_MOD_SHIFT,
+    )
 
     bad = []
-    load_config(os.environ["KITTY_CONF"], accumulate_bad_lines=bad)
+    opts = load_config(os.environ["KITTY_CONF"], accumulate_bad_lines=bad)
     for b in bad:
         print(
             f"kitty.conf line {b.number}: {b.line!r} -> {b.exception}",
@@ -124,6 +411,271 @@ let
         )
         sys.exit(1)
     print("config parses clean under the deployed kitty")
+
+    # Asserted against the keymap kitty builds, not by grepping
+    # kitty.conf: a `map` line can parse to "unknown key, ignoring" and
+    # never fire, which is how `ctrl+less` died on this build. Last entry
+    # per key wins, since user binds append to kitty's defaults.
+    keymap = opts.keyboard_modes[""].keymap
+
+    # No helper function anywhere below: `kitty +runpy` exec()s this
+    # inside a function frame, so these names are frame locals with no
+    # closure cells and a nested def would NameError at call time.
+    PANE_FOCUS = {
+        "ctrl+shift+up": "neighboring_window up",
+        "ctrl+shift+down": "neighboring_window down",
+        "ctrl+shift+left": "neighboring_window left",
+        "ctrl+shift+right": "neighboring_window right",
+    }
+    # Must reach the shell: zsh binds these to word movement.
+    MUST_FALL_THROUGH = ("ctrl+left", "ctrl+right", "ctrl+up", "ctrl+down")
+    ZOOM_STEPS = (
+        "ctrl+shift+equal",
+        "ctrl+shift+plus",
+        "ctrl+shift+kp_add",
+        "ctrl+shift+minus",
+        "ctrl+shift+kp_subtract",
+    )
+    ZOOM_RESET = "ctrl+shift+backspace"
+    # Kitty's own defaults, not declared anywhere in home/kitty.nix.
+    # Asserted because ctrl+shift+left/right took pane focus, leaving
+    # these the only route to either action.
+    TAB_NAV = {
+        "ctrl+tab": "next_tab",
+        "ctrl+shift+tab": "previous_tab",
+    }
+    VSPLIT = "launch --location=vsplit --cwd=current"
+    VSPLIT_KEYS = ("ctrl+<", "ctrl+*")
+    # The se keypress that produces `*`. Dispatched for real further
+    # down, because ctrl+* matches only via kitty's shifted fallback and
+    # a bind on the exact ctrl+shift+' would starve it while the bind
+    # itself still looked correct.
+    STAR_EVENT_KEY = ord("'")
+    STAR_EVENT_SHIFTED = ord("*")
+
+    eff = {}
+    for spec in (
+        list(PANE_FOCUS) + list(MUST_FALL_THROUGH) + list(ZOOM_STEPS)
+        + list(VSPLIT_KEYS) + list(TAB_NAV) + [ZOOM_RESET]
+    ):
+        defs = keymap.get(parse_shortcut(spec))
+        eff[spec] = defs[-1].definition if defs else None
+
+    errors = []
+
+    for spec, want in PANE_FOCUS.items():
+        got = eff[spec]
+        if got is None:
+            errors.append(f"{spec}: NOT BOUND (want {want!r})")
+        elif got != want:
+            errors.append(f"{spec}: resolves to {got!r}, want {want!r}")
+
+    for spec in MUST_FALL_THROUGH:
+        got = eff[spec]
+        if got is not None:
+            errors.append(
+                f"{spec}: bound to {got!r}; must stay UNBOUND so the "
+                "ctrl-arrow CSI sequence reaches the shell (zsh word movement)"
+            )
+
+    for spec in ZOOM_STEPS:
+        got = eff[spec]
+        if got is None:
+            errors.append(
+                f"{spec}: absent from keymap -- its `no_op` line did not parse"
+            )
+        elif got != "":
+            errors.append(
+                f"{spec}: resolves to {got!r}, want no_op (font zoom disabled)"
+            )
+
+    if eff[ZOOM_RESET] != "change_font_size all 0":
+        errors.append(
+            f"{ZOOM_RESET}: resolves to {eff[ZOOM_RESET]!r}, want "
+            "'change_font_size all 0' -- reset must stay bound as the "
+            "font-size recovery path"
+        )
+
+    for spec, want in TAB_NAV.items():
+        got = eff[spec]
+        if got is None:
+            errors.append(
+                f"{spec}: NOT BOUND (want {want!r}) -- this is kitty's own "
+                "default, and since ctrl+shift+left/right took pane focus "
+                f"it is the ONLY remaining way to reach {want}"
+            )
+        elif got != want:
+            errors.append(f"{spec}: resolves to {got!r}, want {want!r}")
+
+    for spec in VSPLIT_KEYS:
+        got = eff[spec]
+        if got is None:
+            errors.append(f"{spec}: NOT BOUND (want {VSPLIT!r})")
+        elif got != VSPLIT:
+            errors.append(f"{spec}: resolves to {got!r}, want {VSPLIT!r}")
+
+    # The keypress, not the bind: see STAR_EVENT_* above.
+    star_ev = KeyEvent(
+        key=STAR_EVENT_KEY,
+        shifted_key=STAR_EVENT_SHIFTED,
+        mods=GLFW_MOD_CONTROL | GLFW_MOD_SHIFT,
+    )
+    star_hit = get_shortcut(keymap, star_ev)
+    star_got = star_hit[-1].definition if star_hit else None
+    if star_got != VSPLIT:
+        errors.append(
+            "pressing ctrl+shift+' (what types ctrl+* on the se layout) "
+            f"dispatches to {star_got!r}, want {VSPLIT!r}. The bind can be "
+            "present and still never fire: it matches only via kitty's "
+            "shifted fallback, which is skipped when anything claims the "
+            "exact ctrl+shift+' first"
+        )
+
+    # Resolved into actions, not compared as a definition string: kitty
+    # accepts an unknown action name without complaining. The line parses,
+    # `bad` stays empty, and only at dispatch does getattr come up empty
+    # and the key get swallowed -- a typo inside the ctrl+c chain would
+    # cost the interrupt with nothing anywhere reporting it.
+    CTRL_C_CHAIN = (
+        "copy_or_noop",
+        "pass_selection_to_program",
+        "clear_selection",
+    )
+    CTRL_V_CHAIN = ("launch",)
+
+    resolved = {}
+    for spec in ("ctrl+c", "ctrl+shift+c", "ctrl+v"):
+        defs = keymap.get(parse_shortcut(spec))
+        if not defs:
+            errors.append(f"{spec}: NOT BOUND")
+            continue
+        try:
+            acts = opts.alias_map.resolve_aliases(defs[-1].definition, "map")
+        except Exception as exc:
+            # A bare unknown action name gets through kitty's own loader --
+            # `bad` stays empty and it prints that the config parses clean --
+            # and raises only here, when something actually resolves it.
+            # Caught rather than left to propagate: the lane fails either
+            # way, but a traceback does not say which key lost its binding.
+            errors.append(
+                f"{spec}: definition {defs[-1].definition!r} does not "
+                f"resolve ({exc}), so the key is silently swallowed"
+            )
+            continue
+        resolved[spec] = acts
+        for a in acts:
+            live = False
+            if hasattr(Boss, a.func):
+                live = True
+            if hasattr(Tab, a.func):
+                live = True
+            if hasattr(Window, a.func):
+                live = True
+            if not live:
+                errors.append(
+                    f"{spec}: no such action as {a.func!r}, so the key is "
+                    "silently swallowed -- the config parses clean and "
+                    "kitty reports nothing"
+                )
+
+    funcs = {}
+    for spec in resolved:
+        chain = []
+        for a in resolved[spec]:
+            chain.append(a.func)
+        funcs[spec] = tuple(chain)
+
+    if "ctrl+c" in funcs and funcs["ctrl+c"] != CTRL_C_CHAIN:
+        errors.append(
+            f"ctrl+c resolves to {funcs['ctrl+c']}, want {CTRL_C_CHAIN} -- "
+            "without copy_or_noop first the key never reaches the "
+            "application and nothing interrupts, and without "
+            "clear_selection a stale selection swallows every further "
+            "interrupt"
+        )
+    if "ctrl+v" in funcs and funcs["ctrl+v"] != CTRL_V_CHAIN:
+        errors.append(
+            f"ctrl+v resolves to {funcs['ctrl+v']}, want {CTRL_V_CHAIN} -- "
+            "paste_from_clipboard alone reads text/plain only, so an "
+            "image-only clipboard pastes nothing and the application never "
+            "sees the key either"
+        )
+
+    # The launch has to carry both flags and point at something runnable.
+    # None of this is cosmetic: a launch whose target is missing or merely
+    # not executable swallows the keypress and reports NOTHING anywhere --
+    # measured, by shipping exactly that mistake into this harness. And
+    # without --allow-remote-control the script gets no KITTY_LISTEN_ON, so
+    # it cannot reach the kitty that launched it and the paste silently
+    # does nothing.
+    v_args = []
+    for a in resolved.get("ctrl+v") or ():
+        if a.func == "launch":
+            v_args = list(a.args)
+    if "ctrl+v" in funcs:
+        if "--type=background" not in v_args:
+            errors.append(
+                f"ctrl+v launch lacks --type=background: {v_args!r} -- any "
+                "other type opens a window on every paste"
+            )
+        if "--allow-remote-control" not in v_args:
+            errors.append(
+                f"ctrl+v launch lacks --allow-remote-control: {v_args!r} -- "
+                "without it the script has no channel back to its own kitty "
+                "and every paste is a silent no-op"
+            )
+        prog = v_args[-1] if v_args else ""
+        if not prog.startswith("/"):
+            errors.append(
+                f"ctrl+v launch target {prog!r} is not an absolute path"
+            )
+        elif not os.path.exists(prog):
+            errors.append(
+                f"ctrl+v launch target {prog} does not exist, so the key is "
+                "swallowed with no error anywhere"
+            )
+        elif not os.access(prog, os.X_OK):
+            errors.append(
+                f"ctrl+v launch target {prog} is not executable, so the key "
+                "is swallowed with no error anywhere"
+            )
+
+    # Same pipeline on both keys, asserted by comparing them rather than
+    # by restating it: ctrl+c must put the unwrapped text on the clipboard,
+    # not the raw selection copy_or_noop leaves there first.
+    cc_args = None
+    for a in resolved.get("ctrl+c") or ():
+        if a.func == "pass_selection_to_program":
+            cc_args = a.args
+    cs_args = None
+    for a in resolved.get("ctrl+shift+c") or ():
+        if a.func == "pass_selection_to_program":
+            cs_args = a.args
+    if cs_args is None:
+        errors.append(
+            "ctrl+shift+c no longer runs pass_selection_to_program, so the "
+            "unwrap filter is gone"
+        )
+    elif cc_args != cs_args:
+        errors.append(
+            f"ctrl+c pipes the selection through {cc_args!r} but "
+            f"ctrl+shift+c uses {cs_args!r} -- the two copy keys would put "
+            "different text on the clipboard"
+        )
+
+    if errors:
+        for e in errors:
+            print("FAIL: " + e, file=sys.stderr)
+        sys.exit(1)
+    print(
+        "keymap correct: kitty_mod+arrows move pane focus, ctrl+tab and "
+        "ctrl+shift+tab still switch tabs, plain ctrl+arrows free for the "
+        "shell, font-zoom steps disabled, reset still reachable, both "
+        "ctrl+< and ctrl+* vsplit -- the latter checked by dispatching a "
+        "real ctrl+shift+' keypress -- and ctrl+c / ctrl+v copy and paste "
+        "through dispatchable actions, ctrl+c keeping its interrupt and "
+        "ctrl+v launching an executable decider that can reach its own kitty"
+    )
   '';
 
   # A real long-lived foreground process named `codex`. A shell wrapper
@@ -152,14 +704,10 @@ let
   # Keep this parent shell alive while its foreground Codex child runs. The
   # background Claude child is forked first, giving live `kitty @ ls` the
   # observed order: headless Claude before root Codex in one pane.
-  testMixedAgentPane = pkgs.writeShellScriptBin "mixed-agent-pane" ''
-    set -eu
-    ${testClaude}/bin/claude \
-      --model haiku --max-turns 20 --print score-proposals &
-    claude_pid=$!
-    trap 'kill "$claude_pid" 2>/dev/null || true' EXIT
-    ${testCodex}/bin/codex resume "$1"
-  '';
+  testMixedAgentPane = pkgs.writeShellScriptBin "mixed-agent-pane" (import ../lib/script.nix ./mixed-agent-pane.sh {
+    testClaude = testClaude;
+    testCodex = testCodex;
+  });
 in
 (import ./lib/common.nix { inherit pkgs inputs; }).mkFeatureTest {
   name = "vm-kitty";
@@ -274,6 +822,35 @@ in
     workstation.succeed(
         "su jonathan -c 'DISPLAY=:0 ${testCopyPipeline}'"
     )
+
+    # === ctrl+v decision (Phase A2 — which way the decider decides) ===
+    # The config probe proves ctrl+v launches a runnable decider. This proves
+    # it decides correctly: an image clipboard must hand the real keypress to
+    # the application (only the application can paste an image — claude-code's
+    # chat:imagePaste reads the clipboard itself), and a text clipboard must
+    # paste the text. Inverting those two would leave the config probe green.
+    print("[paste-decision]\n" + workstation.succeed(
+        "su jonathan -c 'DISPLAY=:0 ${pasteDecisionTest}'"
+    ))
+
+    # === ctrl+c interrupt (Phase A3 — the key still reaches the program) ===
+    # Claiming ctrl+c for copy is the riskiest half of this binding: a
+    # terminal that silently stops interrupting is worse than one that misses
+    # an image paste. The chain comparison in the config probe cannot see
+    # this, because whether the interrupt survives depends on copy_or_noop's
+    # return value and kitty's passthrough protocol, not on the config.
+    print("[interrupt]\n" + workstation.succeed(
+        "su jonathan -c 'DISPLAY=:0 ${interruptTest}'"
+    ))
+
+    # === ctrl+c after a copy (Phase A4 — clear_selection earns its place) ===
+    # The other half of the same guarantee: a selection makes ctrl+c copy, and
+    # the NEXT ctrl+c must interrupt again. Without clear_selection the second
+    # press is swallowed too (measured on the host as the control), and stays
+    # swallowed until something else clears the selection.
+    print("[selection-interrupt]\n" + workstation.succeed(
+        "su jonathan -c 'DISPLAY=:0 ${selectionTest}'"
+    ))
 
     # Helper: glob discovers the live socket regardless of kitty's PID.
     sock_cmd = (

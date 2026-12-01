@@ -68,61 +68,27 @@ let
   failureNotify = pkgs.writeShellApplication {
     name = "nix-gc-failure-notify";
     runtimeInputs = [ pkgs.jq pkgs.coreutils ];
-    text = ''
-      result="''${MONITOR_SERVICE_RESULT:-unknown}"
-      status="''${MONITOR_EXIT_STATUS:-unknown}"
-      echo "nix-gc FAILED (result=$result status=$status): scheduled GC did not run; inspect: journalctl -u nix-gc.service -n 100"
-
-      mkdir -p -- ${failuresDir}
-      chmod 0755 -- ${failuresDir}
-      tmp=$(mktemp ${failuresDir}/.nix-gc.XXXXXX)
-      jq -n \
-        --arg unit nix-gc.service \
-        --arg result "$result" \
-        --arg status "$status" \
-        --arg invocation "''${MONITOR_INVOCATION_ID:-}" \
-        --arg failed_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        --arg summary "Scheduled Nix garbage collection failed; no scheduled GC runs until this is fixed (the keep-recent pin step fails closed)." \
-        --arg inspect "journalctl -u nix-gc.service -n 100" \
-        '{unit: $unit, result: $result, exit_status: $status, invocation_id: $invocation, failed_at: $failed_at, summary: $summary, inspect: $inspect}' \
-        > "$tmp"
-      chmod 0644 -- "$tmp"
-      mv -f -- "$tmp" ${record}
-      echo "nix-gc-failure-notify: recorded ${record}"
-    '';
+    text = import ../../lib/script.nix ./nix-gc-failure-notify.sh {
+      failuresDir = failuresDir;
+      record = record;
+    };
   };
 
   # Runs on success and failure alike; only a successful run clears the
   # failure record.
-  postStop = pkgs.writeShellScript "nix-gc-post-stop" ''
-    ${pkgs.coreutils}/bin/rm -rf -- ${rootsDir}
-    if [ "''${SERVICE_RESULT:-}" = success ]; then
-      ${pkgs.coreutils}/bin/rm -f -- ${record}
-    fi
-  '';
+  postStop = pkgs.writeShellScript "nix-gc-post-stop" (import ../../lib/script.nix ./nix-gc-post-stop.sh {
+    coreutils = pkgs.coreutils;
+    rootsDir = rootsDir;
+    record = record;
+  });
 
   pinRecent = pkgs.writeShellApplication {
     name = "nix-gc-pin-recent";
     runtimeInputs = [ config.nix.package pkgs.jq pkgs.coreutils pkgs.findutils ];
-    text = ''
-      days=${toString cfg.days}
-      cutoff=$(( $(date +%s) - days * 86400 ))
-
-      rm -rf -- ${rootsDir}
-      mkdir -p -- ${rootsDir}
-
-      # registrationTime is when the path became valid in this store
-      # (built or substituted). `nix path-info --all` is the supported
-      # read of it; no direct db.sqlite access.
-      nix --extra-experimental-features nix-command \
-        path-info --all --json --json-format 1 \
-        | jq -r --argjson cutoff "$cutoff" \
-            'to_entries[] | select(.value.registrationTime >= $cutoff) | .key' \
-        | xargs -r ln -s -t ${rootsDir} --
-
-      pinned=$(find ${rootsDir} -mindepth 1 -maxdepth 1 | wc -l)
-      echo "nix-gc-pin-recent: rooted $pinned paths registered in the last $days days"
-    '';
+    text = import ../../lib/script.nix ./nix-gc-pin-recent.sh {
+      days = toString cfg.days;
+      rootsDir = rootsDir;
+    };
   };
 in
 {
@@ -171,12 +137,10 @@ in
       description = "Desktop notification: scheduled Nix GC failed";
       serviceConfig = {
         Type = "oneshot";
-        ExecStart = pkgs.writeShellScript "nix-gc-failure-toast" ''
-          [ -e ${record} ] || exit 0
-          ${pkgs.libnotify}/bin/notify-send -u critical "nix-gc FAILED" \
-            "Scheduled Nix GC failed; no scheduled GC runs until fixed. Inspect: journalctl -u nix-gc.service -n 100" \
-            || echo "notify-send failed (no session bus?); ${record} still reaches Claude"
-        '';
+        ExecStart = pkgs.writeShellScript "nix-gc-failure-toast" (import ../../lib/script.nix ./nix-gc-failure-toast.sh {
+          record = record;
+          libnotify = pkgs.libnotify;
+        });
       };
     };
   };
