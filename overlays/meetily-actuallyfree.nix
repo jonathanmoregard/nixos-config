@@ -108,6 +108,12 @@ let
     '';
 
     preBuild = ''
+      # ggml's Vulkan shader generator drops a shader whose compile fails and
+      # still exits 0, so a busy builder links a binary missing them (PR CI:
+      # 471 undefined matmul_* symbols). Retry, and fail loudly instead.
+      ${prev.python3.interpreter} -I ${./meetily-actuallyfree/vulkan-shaders-gen-fail-loud.py} \
+        "$NIX_BUILD_TOP/$(stripHash "$cargoDeps")"
+
       export CMAKE_PREFIX_PATH="${prev.spirv-headers}''${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
       export NIX_CFLAGS_COMPILE="-isystem ${prev.spirv-headers}/include ''${NIX_CFLAGS_COMPILE:-}"
 
