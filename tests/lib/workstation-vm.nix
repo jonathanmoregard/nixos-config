@@ -73,6 +73,10 @@ in
   # voquill bug, reported separately; the guest only made it visible.
   home-manager.users.jonathan.systemd.user.services.voquill.Install.WantedBy =
     lib.mkForce [ ];
+  # Same for Meetily (home/meetily.nix): it needs a mic, a GPU and a real X
+  # session; its end-to-end check is `nix run .#meetily-actuallyfree-smoke`.
+  home-manager.users.jonathan.systemd.user.services.meetily.Install.WantedBy =
+    lib.mkForce [ ];
 
   # The NixOS test framework turns the manual off for every node
   # (nixos/lib/testing/nixos-test-base.nix, "no-manual"), so

@@ -268,6 +268,11 @@
         # copied '&' or '<' reached Pango unescaped. See
         # overlays/cinnamon-tooltip-markup.nix.
         (import ./overlays/cinnamon-tooltip-markup.nix)
+        # `pkgs.meetily-actuallyfree` — local meeting transcription with
+        # speaker labels, built from source with Linux meeting detection and
+        # an echo-cancelled mic. Started at login by home/meetily.nix. See
+        # overlays/meetily-actuallyfree.nix.
+        (import ./overlays/meetily-actuallyfree.nix)
         # Native Codex CLI package with prebuilt store paths from the
         # codex-cli Cachix cache.
         codex-cli-nix.overlays.default
@@ -777,6 +782,9 @@
       check-signal-expiry = pkgsLinux.signal-expiry-check;
       add-secret = import ./home/add-secret.nix { pkgs = pkgsLinux; };
       inherit (pkgsLinux) mcp-server-reddit ha-mcp-unwrapped github-mux;
+      # `nix run .#meetily-actuallyfree-smoke` — Meetily end-to-end check
+      # (detection → consent prompt → recording) in a throwaway profile.
+      inherit (pkgsLinux) meetily-actuallyfree meetily-actuallyfree-smoke;
       # `nix run .#security-static [-- --self-test]` — fast offline security
       # scanners, pinned via flake.lock. CI job `security-static`.
       security-static = pkgsLinux.writeShellApplication {
