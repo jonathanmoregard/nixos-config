@@ -7,6 +7,12 @@
 #     a restart trigger of research-broker.service, so a rotation changes
 #     the unit; the unit stays reloadIfChanged, so the switch reloads it
 #     and the broker hands over to a successor started with the new keys.
+#   drained roll (roll-harness.sh): the generated research-vm-roll script
+#     run against a private file tree with systemctl/curl/ssh stubbed. A VM
+#     start that fails is reset-failed and retried with back-off; past
+#     readyTimeoutSeconds the roll releases every slot and the marker,
+#     notifies and exits 1, and the watchdog (skipping while the roll
+#     ran) restarts the VM.
 #
 # vm-egress-switchover replays the switchover end to end; this check holds
 # the parts that lane cannot reach (a key rotation) or reaches only slowly.
@@ -85,7 +91,18 @@ let
   unitOf = c: c.systemd.units."research-broker.service".unit;
 
   expectedTriggers = map (n: base.age.secrets.${n}.file) credentials;
+
+  # The roll script exactly as the unit runs it, and the research-agent
+  # watchdog's script as its module fills it.
+  rollExec = base.systemd.services."research-vm-roll@".serviceConfig.ExecStart;
+  roll = lib.removeSuffix " %i" rollExec;
+  healthcheck = pkgs.writeText "research-agent-healthcheck.sh"
+    (import ../../lib/script.nix ../../modules/nixos/research-agent-healthcheck.sh {
+      keyscanTypes = "ed25519";
+    });
 in
+assert lib.assertMsg (roll != rollExec && lib.hasSuffix "/bin/research-vm-roll" roll)
+  "research-vm-roll@'s ExecStart is no longer `<script> %i`: ${rollExec}";
 assert lib.assertMsg ((brokerOf base).reloadIfChanged)
   "research-broker.service must stay reloadIfChanged: a restart is the terminal stop, a reload the handover";
 assert lib.assertMsg ((brokerOf base).restartTriggers == expectedTriggers) ''
@@ -102,6 +119,8 @@ pkgs.runCommand "research-egress-units"
   rotatedUnit = "${unitOf rotated}/research-broker.service";
   expected = lib.concatStringsSep "\n" expectedTriggers;
   rotatedFile = rotated.age.secrets.tradera-app-key.file;
+  inherit roll healthcheck;
+  nativeBuildInputs = with pkgs; [ bash coreutils util-linux gnused gnugrep ];
 } ''
   fail() { echo "FAIL: $*"; exit 1; }
   # The rendered unit, as the switch reads it.
@@ -120,5 +139,6 @@ pkgs.runCommand "research-egress-units"
     grep -q "^LoadCredential=$n:/run/agenix/$n\$" "$unit" || fail "unit does not load credential $n"
   done
   echo "broker key-rotation triggers: ok"
+  bash ${./roll-harness.sh}
   touch $out
 ''

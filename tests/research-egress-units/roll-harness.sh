@@ -1,0 +1,211 @@
+# The GENERATED research-vm-roll script (the unit's own ExecStart), run
+# against a private file tree with systemctl, curl, ssh-keyscan, ssh and
+# sleep stubbed; and the research-agent watchdog script beside it. Time is
+# real; the timings are shrunk by rewriting their assignments in a copy.
+#
+# Inputs (env): roll (the generated script), healthcheck (the watchdog's
+# filled script text).
+set -uo pipefail
+
+fail() {
+  echo "FAIL: $*"
+  for f in "${W:-/nonexistent}"/{out.log,calls.log,hc.log}; do
+    [ -f "$f" ] && { echo "=== $f ==="; cat "$f"; }
+  done
+  exit 1
+}
+
+REALSLEEP=$(command -v sleep)
+BASH_BIN=$(command -v bash)
+OWNER=$(id -un)
+
+# rewrite <src> <dst> <fs>: the production paths moved under <fs>. Refuses
+# to run a copy that still names a production path (a pattern that stopped
+# matching would otherwise aim the harness at the host's real files).
+rewrite() {
+  local src=$1 dst=$2 fs=$3
+  sed -e "s|/var/lib/microvms|$fs/var/lib/microvms|g" \
+      -e "s|/home/jonathan/.cache/research-agent|$fs/lock|g" \
+      -e "s|/run/research-agent/|$fs/run/research-agent/|g" \
+      -e "s|/run/research-agent-healthcheck|$fs/run/hc|g" \
+      -e "s|/run/research-vm-roll/|$fs/run/research-vm-roll/|g" \
+      -e "s|/run/microvm-healthcheck-notify/|$fs/run/notify/|g" \
+      -e "s|/nix/var/nix/gcroots/|$fs/gcroots/|g" \
+      -e "s|/var/lib/research-vm-roll/|$fs/var/lib/research-vm-roll/|g" \
+      -e "s|/var/lib/research-agent/|$fs/var/lib/research-agent/|g" \
+      "$src" > "$dst"
+  if grep -nE '(^|[^a-z])/(var/lib/microvms|run/research-agent|home/jonathan|nix/var/nix/gcroots|run/microvm-healthcheck-notify|var/lib/research-vm-roll|run/research-vm-roll|var/lib/research-agent)' "$dst" \
+      | grep -vE '^[0-9]+: *#'; then
+    fail "$src: production path left after the rewrite (above)"
+  fi
+}
+
+# set_var <file> <NAME> <value>: rewrite the one `NAME=...` line.
+set_var() {
+  [ "$(grep -c "^ *$2=" "$1")" = 1 ] || fail "expected exactly one '$2=' line in the roll script"
+  sed -i "s|^\( *\)$2=.*|\1$2=$3|" "$1"
+}
+
+# ws <name> <inst>: a fresh workspace W with fs FS, the rewritten roll at
+# $W/roll and stubs in $W/stubs. Behaviour files:
+#   vmstate         microvm@<inst> ActiveState
+#   restart-plan    one word per `systemctl restart microvm@`: ok | fail
+#                   (the last word repeats)
+#   up              exists once a restart succeeded: the guest answers
+#   health-pre      /health before `up` (while active): `unreachable` or JSON
+#   health-post     /health after `up` (default: ok and idle)
+ws() {
+  W=$PWD/ws/$1
+  INST=$2
+  FS=$W/fs
+  mkdir -p "$W/stubs" "$FS"/{var/lib/microvms/$INST,lock,run/research-agent,run/research-vm-roll/$INST,run/notify,run/hc,var/lib/research-vm-roll,var/lib/research-agent,gcroots,store-a,store-b}
+  local orig_path
+  orig_path=$(sed -n 's/^export PATH="\(.*\):\$PATH"$/\1/p' "$roll")
+  [ -n "$orig_path" ] || fail "roll script has no 'export PATH=\"...:\$PATH\"' line"
+  rewrite "$roll" "$W/roll" "$FS"
+  sed -i "s|^export PATH=.*|export PATH=\"$W/stubs:$orig_path:\$PATH\"|" "$W/roll"
+  [ "$(grep -c '"$owner" != jonathan' "$W/roll")" = 1 ] || fail "roll script's slot-owner check changed shape"
+  sed -i "s|\"\$owner\" != jonathan|\"\$owner\" != $OWNER|" "$W/roll"
+  set_var "$W/roll" QUIET 2
+  set_var "$W/roll" READY_TIMEOUT 4
+  set_var "$W/roll" RESTART_BACKOFF 1
+  set_var "$W/roll" RESTART_BACKOFF_MAX 2
+  ln -s "$FS/store-a" "$FS/var/lib/microvms/$INST/current"
+  ln -s "$FS/store-b" "$FS/var/lib/microvms/$INST/booted"
+  : > "$FS/lock/agent.lock.0"
+  : > "$FS/lock/agent.lock.1"
+  echo active > "$W/vmstate"
+  echo ok > "$W/restart-plan"
+  echo unreachable > "$W/health-pre"
+  echo '{"status":"ok","open_sessions":0,"pending_artifacts":0}' > "$W/health-post"
+  : > "$W/calls.log"
+
+  cat > "$W/stubs/systemctl" <<EOF
+#!$BASH_BIN
+echo "systemctl \$*" >> "$W/calls.log"
+case "\$*" in
+  "show -P ActiveState microvm@$INST.service") cat "$W/vmstate" ;;
+  "show -P ActiveState research-vm-roll@$INST.service") cat "$W/rollstate" ;;
+  "is-active microvm@$INST.service") cat "$W/vmstate" ;;
+  "reset-failed microvm@$INST.service")
+    if [ "\$(cat "$W/vmstate")" = failed ]; then echo inactive > "$W/vmstate"; fi ;;
+  "restart microvm@$INST.service")
+    n=\$(grep -c "^systemctl restart microvm@" "$W/calls.log")
+    w=\$(sed -n "\${n}p" "$W/restart-plan"); [ -n "\$w" ] || w=\$(tail -n 1 "$W/restart-plan")
+    if [ "\$w" = ok ]; then echo active > "$W/vmstate"; : > "$W/up"; exit 0; fi
+    echo failed > "$W/vmstate"; exit 1 ;;
+  *) exit 0 ;;
+esac
+EOF
+  cat > "$W/stubs/ssh-keyscan" <<EOF
+#!$BASH_BIN
+echo "ssh-keyscan \$*" >> "$W/calls.log"
+[ -e "$W/up" ] || exit 1
+echo "[127.0.0.1]:2223 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHarness"
+EOF
+  cat > "$W/stubs/ssh" <<EOF
+#!$BASH_BIN
+echo "ssh \$*" >> "$W/calls.log"
+[ -e "$W/up" ] || exit 255
+EOF
+  cat > "$W/stubs/curl" <<EOF
+#!$BASH_BIN
+echo "curl \$*" >> "$W/calls.log"
+[ "\$(cat "$W/vmstate")" = active ] || exit 7
+if [ -e "$W/up" ]; then f="$W/health-post"; else f="$W/health-pre"; fi
+[ "\$(cat "\$f")" = unreachable ] && exit 7
+cat "\$f"
+EOF
+  cat > "$W/stubs/journalctl" <<EOF
+#!$BASH_BIN
+exit 0
+EOF
+  # Every sleep is 0.02 s; `date` stays real, so the timings above hold in
+  # real seconds while the polling loops spin fast.
+  cat > "$W/stubs/sleep" <<EOF
+#!$BASH_BIN
+exec $REALSLEEP 0.02
+EOF
+  chmod +x "$W"/stubs/*
+}
+
+# run_roll [timeout]: run it to completion; sets RC and ELAPSED.
+run_roll() {
+  local t0
+  t0=$(date +%s)
+  timeout "${1:-30}" bash "$W/roll" "$INST" > "$W/out.log" 2>&1
+  RC=$?
+  ELAPSED=$(( $(date +%s) - t0 ))
+}
+
+calls() { grep -c "^systemctl $1" "$W/calls.log" || true; }
+held() { ! flock -n "$FS/lock/agent.lock.$1" true; }
+marker() { [ -e "$FS/run/research-agent/rolling" ]; }
+logs() { grep -qF "$1" "$W/out.log"; }
+
+# The research-agent watchdog, paths moved under this workspace's fs.
+hc() {
+  rewrite "$healthcheck" "$W/hc.sh" "$FS"
+  PATH="$W/stubs:$PATH" bash "$W/hc.sh" >> "$W/hc.log" 2>&1
+}
+
+# ---- F6: a failed VM start during a roll ---------------------------------
+
+# Dead: every start fails. The roll re-starts it with back-off while it holds
+# every slot and the marker (the watchdog skips meanwhile), and at the
+# ceiling gives both back, notifies and exits 1; the watchdog then restarts
+# the failed VM itself.
+ws f6-dead research-agent
+echo fail > "$W/restart-plan"
+set_var "$W/roll" READY_TIMEOUT 6
+timeout 30 bash "$W/roll" "$INST" > "$W/out.log" 2>&1 &
+pid=$!
+for _ in $(seq 100); do marker && break; "$REALSLEEP" 0.05; done
+"$REALSLEEP" 1
+marker || fail "f6-dead: no marker while the roll waits"
+held 0 && held 1 || fail "f6-dead: the roll must hold every slot while within its ceiling"
+echo active > "$W/rollstate"
+hc
+grep -q 'drained roll in progress' "$W/hc.log" || fail "f6-dead: the watchdog probed during the roll"
+grep -q 'restart --no-block' "$W/calls.log" && fail "f6-dead: the watchdog restarted the VM during the roll"
+wait "$pid"
+RC=$?
+[ "$RC" = 1 ] || fail "f6-dead: a roll past its ceiling must exit 1, got rc=$RC"
+marker && fail "f6-dead: marker left after the roll gave up"
+held 0 || held 1 && fail "f6-dead: a slot is still held after the roll gave up"
+logs "released every slot and the marker" || fail "f6-dead: no give-up notice"
+[ -s "$FS/run/notify/roll-research-agent" ] || fail "f6-dead: no notification written"
+n=$(calls "restart microvm@research-agent.service")
+r=$(calls "reset-failed microvm@research-agent.service")
+[ "$n" -ge 3 ] || fail "f6-dead: expected the first restart and >=2 retries, got $n restarts"
+[ "$r" -ge 2 ] || fail "f6-dead: every retry must reset-failed first, got $r"
+# Back-off: 1 s, then 2 s (the cap); a 6 s ceiling admits at most 4 retries.
+[ "$n" -le 5 ] || fail "f6-dead: $n restarts within 6 s: no back-off"
+echo failed > "$W/rollstate"
+: > "$W/hc.log"
+hc
+grep -q 'unit is failed; restarting' "$W/hc.log" || fail "f6-dead: after the roll gave up the watchdog must restart the failed VM"
+grep -q 'restart --no-block microvm@research-agent.service' "$W/calls.log" || fail "f6-dead: watchdog issued no restart"
+echo "f6-dead: rc=1 restarts=$n reset-failed=$r; watchdog skipped during, restarted after: ok"
+
+# Recovers: the first start fails, the retry succeeds; the roll completes.
+ws f6-recover research-agent
+printf 'fail\nok\n' > "$W/restart-plan"
+run_roll
+[ "$RC" = 0 ] || fail "f6-recover: rc=$RC"
+[ "$(calls "restart microvm@research-agent.service")" = 2 ] || fail "f6-recover: expected 2 starts"
+[ "$(calls "reset-failed microvm@research-agent.service")" = 1 ] || fail "f6-recover: expected 1 reset-failed"
+logs ": ready" && logs ": released" || fail "f6-recover: not ready/released"
+marker && fail "f6-recover: marker left"
+echo "f6-recover: rc=0 after one retry: ok"
+
+# The scraper instance takes the same path (its readiness is /health).
+ws f6-scraper scraper
+echo fail > "$W/restart-plan"
+echo '{"status":"ok","open_sessions":0,"pending_artifacts":0}' > "$W/health-pre"
+run_roll
+[ "$RC" = 1 ] || fail "f6-scraper: rc=$RC"
+[ "$ELAPSED" -le 12 ] || fail "f6-scraper: took ${ELAPSED}s against a 4 s ceiling"
+[ "$(calls "reset-failed microvm@scraper.service")" -ge 1 ] || fail "f6-scraper: no reset-failed"
+marker && fail "f6-scraper: marker left"
+echo "f6-scraper: rc=1 in ${ELAPSED}s: ok"

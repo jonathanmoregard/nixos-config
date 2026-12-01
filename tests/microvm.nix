@@ -322,7 +322,7 @@ pkgs.testers.runNixOSTest {
       (fakeVmDropin "FAKE") noopDropin pkgs.python3 pkgs.curl
     ];
     researchAgent.roll.scraperQuietSeconds = 10;
-    researchAgent.roll.readyTimeoutSeconds = 15;
+    researchAgent.roll.readyTimeoutSeconds = 60;
   };
 
   # The research-agent guest's egress policy, run for real. Same module
@@ -1148,15 +1148,18 @@ pkgs.testers.runNixOSTest {
     workstation.wait_until_succeeds("test $(cat /run/fake-scraper/boots | wc -l) -eq 5", timeout=120)
     wait_state("research-vm-roll@scraper.service", "inactive", 60)
 
-    # 7. A guest that does not come back: the roll keeps the marker and
-    #    every slot (queued calls wait rather than dial a dead VM),
-    #    notifies, and the scraper watchdog does not count the dead probe
-    #    as a strike meanwhile. When the guest answers, it releases.
+    # 7. A guest that does not come back: within readyTimeoutSeconds the
+    #    roll keeps the marker and every slot (queued calls wait rather
+    #    than dial a dead VM), the scraper watchdog does not count the dead
+    #    probe as a strike, and a VM left `failed` is the ROLL's to start
+    #    again (reset-failed, back-off), never the watchdog's. Past the
+    #    ceiling the roll gives both back, notifies and exits 1; from then
+    #    on the watchdog's own logic applies.
     workstation.succeed("touch /run/fake-scraper/broken", "rm -f /run/microvm-healthcheck-notify/roll-scraper")
     pend("scraper")
-    workstation.wait_until_succeeds("test -s /run/microvm-healthcheck-notify/roll-scraper", timeout=120)
+    workstation.wait_until_succeeds("test -e /run/research-agent/rolling", timeout=120)
+    workstation.wait_until_succeeds("test $(cat /run/fake-scraper/boots | wc -l) -eq 6", timeout=60)
     assert unit_state("research-vm-roll@scraper.service") == "active"
-    workstation.succeed("test -e /run/research-agent/rolling")
     assert not slot_free(0) and not slot_free(1), "slots must stay held while the guest is down"
     workstation.succeed("echo 0 > /run/scraper-healthcheck/fail-count")
     workstation.succeed("systemctl start scraper-healthcheck.service")
@@ -1165,10 +1168,10 @@ pkgs.testers.runNixOSTest {
     workstation.succeed(
         "journalctl -u scraper-healthcheck.service -o cat | grep -q 'drained roll in progress'"
     )
-    # The same roll with the scraper it restarted now `failed` (Restart=no
-    # drop-in, SIGKILL): the watchdog's `failed` arm must not issue a
-    # competing restart while the roll holds the slots. Cooldown and burst
-    # zeroed, so only the roll guard can stop it.
+    # The scraper it restarted now `failed` (Restart=no drop-in, SIGKILL):
+    # the watchdog's `failed` arm must not issue a competing restart while
+    # the roll holds the slots (cooldown and burst zeroed, so only the roll
+    # guard can stop it); the roll itself starts it again.
     workstation.succeed(
         "mkdir -p /run/systemd/system/microvm@scraper.service.d",
         "printf '[Service]\\nRestart=no\\n' > /run/systemd/system/microvm@scraper.service.d/zz-norestart.conf",
@@ -1188,22 +1191,22 @@ pkgs.testers.runNixOSTest {
     hj = workstation.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={inv} -o cat")
     assert "drained roll in progress" in hj and "restarting" not in hj, \
         f"scraper watchdog fought its drained roll over a failed VM: {hj!r}"
-    workstation.sleep(3)
-    assert boots("scraper") == n_boots, "scraper watchdog restarted the VM during its drained roll"
-    assert unit_state("microvm@scraper.service") == "failed"
-    workstation.succeed(
-        "rm /run/systemd/system/microvm@scraper.service.d/zz-norestart.conf",
-        "systemctl daemon-reload",
-        "systemctl reset-failed microvm@scraper.service",
+    workstation.wait_until_succeeds(f"test $(cat /run/fake-scraper/boots | wc -l) -eq {n_boots + 1}", timeout=40)
+    assert "reset-failed and start attempt 2" in roll_journal("scraper"), roll_journal("scraper")
+    # The ceiling: every slot and the marker back, a notification, exit 1.
+    workstation.wait_until_succeeds(
+        "systemctl show -P Result research-vm-roll@scraper.service | grep -qx exit-code", timeout=120
     )
-    workstation.succeed("rm /run/fake-scraper/broken", "systemctl restart microvm@scraper.service")
-    wait_state("research-vm-roll@scraper.service", "inactive", 60)
     workstation.succeed("test ! -e /run/research-agent/rolling")
-    assert slot_free(0) and slot_free(1)
-    # Control: with no roll running, the same dead probe IS a strike.
+    assert slot_free(0) and slot_free(1), "a roll past its ceiling must give every slot back"
+    workstation.succeed("test -s /run/microvm-healthcheck-notify/roll-scraper")
+    assert "released every slot and the marker" in roll_journal("scraper"), roll_journal("scraper")
+    # From here the watchdog's: with no roll running, the dead probe IS a
+    # strike.
+    workstation.succeed("echo 0 > /run/scraper-healthcheck/fail-count")
     workstation.succeed("systemctl start scraper-healthcheck.service")
     cnt = workstation.succeed("cat /run/scraper-healthcheck/fail-count").strip()
-    assert cnt == "1", f"control: a failed probe outside a roll must count, got {cnt}"
+    assert cnt == "1", f"after the roll gave up, a failed probe must count, got {cnt}"
     # A marker without a running roll (stale, or planted by a jonathan
     # process: the dir is jonathan's) does not silence the watchdog.
     workstation.succeed(as_jonathan("touch /run/research-agent/rolling"))
@@ -1211,6 +1214,16 @@ pkgs.testers.runNixOSTest {
     cnt = workstation.succeed("cat /run/scraper-healthcheck/fail-count").strip()
     assert cnt == "2", f"a stale marker silenced the watchdog: fail-count={cnt}"
     workstation.succeed("rm /run/research-agent/rolling")
+    workstation.succeed(
+        "rm /run/systemd/system/microvm@scraper.service.d/zz-norestart.conf",
+        "systemctl daemon-reload",
+        "systemctl reset-failed research-vm-roll@scraper.service",
+    )
+    workstation.succeed("rm /run/fake-scraper/broken", "systemctl restart microvm@scraper.service")
+    workstation.wait_until_succeeds("${pkgs.curl}/bin/curl -sf -m 2 http://127.0.0.1:8123/health")
+    wait_state("research-vm-roll@scraper.service", "inactive", 60)
+    workstation.succeed("test ! -e /run/research-agent/rolling")
+    assert slot_free(0) and slot_free(1)
 
     # ---------------------------------------------------------------
     # Drained roll, research-agent instance: current != booted is the
@@ -1261,7 +1274,10 @@ pkgs.testers.runNixOSTest {
     workstation.succeed("systemctl start research-vm-roll-research-agent.path")
 
     # The research watchdog honours the marker of its own roll only.
-    workstation.succeed("touch /run/fake-vm/broken", f"ln -sfn /var/empty {STATE}/booted")
+    workstation.succeed(
+        "touch /run/fake-vm/broken", f"ln -sfn /var/empty {STATE}/booted",
+        "rm -f /run/microvm-healthcheck-notify/roll-research-agent",
+    )
     workstation.succeed("systemctl start research-vm-roll@research-agent.service")
     workstation.wait_until_succeeds("test -e /run/research-agent/rolling", timeout=60)
     workstation.wait_until_succeeds("test $(cat /run/fake-vm/boots | wc -l) -eq 4", timeout=60)
@@ -1275,8 +1291,9 @@ pkgs.testers.runNixOSTest {
 
     # The same roll, with the VM it restarted now `failed` (Restart=no
     # through a runtime drop-in, then SIGKILL): the watchdog's `failed` arm
-    # must not issue a competing restart while the roll holds the slots.
-    # Cooldown and burst zeroed, so only the roll guard can stop it.
+    # must not issue a competing restart while the roll holds the slots
+    # (cooldown and burst zeroed, so only the roll guard can stop it); the
+    # roll itself resets and starts it again, with back-off.
     workstation.succeed(
         "mkdir -p /run/systemd/system/microvm@research-agent.service.d",
         "printf '[Service]\\nRestart=no\\n' > /run/systemd/system/microvm@research-agent.service.d/zz-norestart.conf",
@@ -1287,24 +1304,51 @@ pkgs.testers.runNixOSTest {
     roll_st = unit_state("research-vm-roll@research-agent.service")
     assert roll_st in ("active", "activating"), f"precondition: the roll must still run, got {roll_st}"
     n_boots = boots("research-agent")
-    workstation.succeed(
-        "echo 0 > /run/research-agent-healthcheck/last-restart-epoch",
-        "echo 0 > /run/research-agent-healthcheck/restart-burst-count",
-    )
-    workstation.succeed("systemctl start research-agent-healthcheck.service")
-    inv = workstation.succeed("systemctl show -P InvocationID research-agent-healthcheck.service").strip()
-    hj = workstation.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={inv} -o cat")
+
+    def zero_watchdog_budget():
+        workstation.succeed(
+            "echo 0 > /run/research-agent-healthcheck/last-restart-epoch",
+            "echo 0 > /run/research-agent-healthcheck/restart-burst-count",
+        )
+
+    def watchdog_journal():
+        workstation.succeed("systemctl start research-agent-healthcheck.service")
+        inv = workstation.succeed("systemctl show -P InvocationID research-agent-healthcheck.service").strip()
+        return workstation.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={inv} -o cat")
+
+    zero_watchdog_budget()
+    hj = watchdog_journal()
     assert "drained roll in progress" in hj and "restarting" not in hj, \
         f"research watchdog fought its drained roll over a failed VM: {hj!r}"
-    workstation.sleep(3)
-    assert boots("research-agent") == n_boots, "research watchdog restarted the VM during its drained roll"
-    assert unit_state("microvm@research-agent.service") == "failed"
+    workstation.wait_until_succeeds(f"test $(cat /run/fake-vm/boots | wc -l) -eq {n_boots + 1}", timeout=40)
+    assert "reset-failed and start attempt 2" in roll_journal("research-agent"), roll_journal("research-agent")
+
+    # The ceiling: every slot and the marker back, a notification, exit 1.
+    workstation.wait_until_succeeds(
+        "systemctl show -P Result research-vm-roll@research-agent.service | grep -qx exit-code", timeout=120
+    )
+    workstation.succeed("test ! -e /run/research-agent/rolling")
+    assert slot_free(0) and slot_free(1), "a roll past its ceiling must give every slot back"
+    workstation.succeed("test -s /run/microvm-healthcheck-notify/roll-research-agent")
+    assert "released every slot and the marker" in roll_journal("research-agent"), roll_journal("research-agent")
+
+    # From here the watchdog's: the VM failed again, no roll running, so
+    # its `failed` arm restarts it.
+    workstation.succeed("systemctl kill -s KILL microvm@research-agent.service")
+    wait_state("microvm@research-agent.service", "failed", 30)
+    n_boots = boots("research-agent")
+    zero_watchdog_budget()
+    hj = watchdog_journal()
+    assert "unit is failed; restarting" in hj, f"after the roll gave up the watchdog must restart the VM: {hj!r}"
+    workstation.wait_until_succeeds(f"test $(cat /run/fake-vm/boots | wc -l) -eq {n_boots + 1}", timeout=30)
+
     workstation.succeed(
         "rm /run/systemd/system/microvm@research-agent.service.d/zz-norestart.conf",
         "systemctl daemon-reload",
-        "systemctl reset-failed microvm@research-agent.service",
+        "systemctl reset-failed research-vm-roll@research-agent.service",
     )
     workstation.succeed("rm /run/fake-vm/broken", "systemctl restart microvm@research-agent.service")
+    workstation.wait_until_succeeds("ssh-keyscan -t ed25519 -p 2223 127.0.0.1 | grep -q ed25519")
     wait_state("research-vm-roll@research-agent.service", "inactive", 120)
     workstation.succeed("test ! -e /run/research-agent/rolling")
     assert slot_free(0) and slot_free(1)

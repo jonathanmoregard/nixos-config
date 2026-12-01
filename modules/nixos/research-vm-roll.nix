@@ -26,6 +26,8 @@
 #   3. mark:    /run/research-agent/rolling — the watchdogs skip their
 #               probe while it exists AND this unit is running;
 #   4. restart: systemctl restart microvm@<vm> (its own graceful ExecStop);
+#               a start that leaves the unit failed or inactive is
+#               reset-failed and restarted, with back-off;
 #   5. ready:   research VM: sshd answers for `agent`; scraper: /health ok;
 #   6. release: marker and slots.
 # Every run also points /nix/var/nix/gcroots/research-vm-<vm>-booted-src at
@@ -33,9 +35,11 @@
 # with the store context dropped, so once a bump's switch has moved the
 # profile on and the old generations are collected, nothing else pins the
 # source a not-yet-rolled guest still runs from.
-# A guest that never comes back keeps the marker and the slots (queued
-# calls wait instead of dialling a dead VM) and notifies; the roll keeps
-# polling and releases as soon as it answers.
+# A guest that does not come back keeps the marker and the slots (queued
+# calls wait instead of dialling a dead VM) for at most readyTimeoutSeconds
+# from the restart. Past that the roll releases both, notifies and exits 1:
+# the VM's watchdog, which skips its probe only while a roll runs, then
+# restarts it under its own cooldown and give-up rules.
 let
   cfg = config.researchAgent;
   lockDir = "/home/jonathan/.cache/research-agent";
@@ -236,18 +240,46 @@ let
         fi
       }
 
+      # Give every slot and the marker back and fail the unit: the VM's own
+      # watchdog (which skips its probe only while a roll runs) then takes
+      # it over with its restart, cooldown and give-up logic.
+      give_up() {
+        unmark
+        release_all
+        notify "$1"
+        exit 1
+      }
+
+      # Restart, then wait for readiness, bounded by READY_TIMEOUT from the
+      # first restart. Nothing else restarts the VM meanwhile (its watchdog
+      # skips while the marker is set), so a start that leaves the unit
+      # failed or inactive is retried here: reset-failed and restart,
+      # backing off RESTART_BACKOFF s, doubling, at most RESTART_BACKOFF_MAX.
+      RESTART_BACKOFF=10
+      RESTART_BACKOFF_MAX=120
       roll() {
-        local deadline notified=0
+        local deadline now st next backoff=$RESTART_BACKOFF attempts=1
         mark
         log "all $SLOTS slots held; restarting microvm@$inst ($REASON)"
         CUR_AT_RESTART=$(link current)
+        deadline=$(( $(date +%s) + READY_TIMEOUT ))
         timeout "$READY_TIMEOUT" systemctl restart "microvm@$inst.service" \
           || log "restart job did not finish cleanly; waiting for readiness anyway"
-        deadline=$(( $(date +%s) + READY_TIMEOUT ))
+        next=$(( $(date +%s) + backoff ))
         until ready; do
-          if [ "$notified" = 0 ] && [ "$(date +%s)" -ge "$deadline" ]; then
-            notify "microvm@$inst not ready ''${READY_TIMEOUT}s after a drained restart; holding every slot and the marker until it is"
-            notified=1
+          now=$(date +%s)
+          if [ "$now" -ge "$deadline" ]; then
+            give_up "microvm@$inst not ready ''${READY_TIMEOUT}s after a drained restart ($attempts start attempt(s)); released every slot and the marker, its watchdog takes over"
+          fi
+          st=$(vm_state || true)
+          if { [ "$st" = failed ] || [ "$st" = inactive ]; } && [ "$now" -ge "$next" ]; then
+            attempts=$((attempts + 1))
+            log "microvm@$inst is $st; reset-failed and start attempt $attempts"
+            systemctl reset-failed "microvm@$inst.service" 2>/dev/null || true
+            timeout "$((deadline - now))" systemctl restart "microvm@$inst.service" \
+              || log "start attempt $attempts did not finish cleanly"
+            backoff=$(( backoff * 2 > RESTART_BACKOFF_MAX ? RESTART_BACKOFF_MAX : backoff * 2 ))
+            next=$(( $(date +%s) + backoff ))
           fi
           sleep 5
         done
@@ -488,9 +520,10 @@ in
         type = lib.types.ints.positive;
         default = 600;
         description = ''
-          After a drained restart, how long until a VM that is still not
-          ready raises a notification. The roll keeps holding the slots
-          and keeps waiting either way.
+          Ceiling on a drained restart: how long after it the roll keeps
+          every slot and the marker while the VM is not ready (re-starting
+          a unit that failed, with back-off). Past it the roll releases
+          both, notifies and exits 1, and the VM's watchdog takes over.
         '';
       };
     };
@@ -604,7 +637,7 @@ in
           Type = "oneshot";
           ExecStart = pkgs.writeShellScript "research-vm-roll-notify-${vm}" ''
             ${pkgs.libnotify}/bin/notify-send -u critical "${vm} VM roll stuck" \
-              "Research calls are queued behind a drained restart of ${vm}. Inspect: journalctl -u research-vm-roll@${vm}.service"
+              "A drained restart of ${vm} did not complete: the VM did not come back (its watchdog has it now), the roll is pending past 24 h, or a slot file is wrong. Inspect: journalctl -u research-vm-roll@${vm}.service"
           '';
         };
       });
