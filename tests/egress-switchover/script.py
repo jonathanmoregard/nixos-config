@@ -686,28 +686,42 @@ with subtest("T4k: a key rotation alone reloads the broker; it hands over with i
     # successor must serve the value of the phase it was started in: every
     # eBay token minted after the switch carries that secret (the broker
     # caches tokens in memory only, so a new process mints afresh).
+    #
+    # Which mints are the successor's: the cut-off is the upstream log's
+    # length before the switch, not after the handover. The successor serves
+    # the background load from its first second, and the broker mints on the
+    # first eBay call and then reuses the token, so a background call that
+    # reaches the successor before the test reads anything takes the mint,
+    # and the T4k call after it mints nothing (three lanes failed that way).
+    # Before the switch, one eBay call through the predecessor leaves it
+    # holding a token (7200 s, reused for 7140 s), so it cannot mint while it
+    # drains: every token request logged after the cut-off is the successor's.
     set_step("T4k")
     links = {vm: (link(vm, "current"), link(vm, "booted")) for vm in ("research-agent", "scraper")}
     n_rel = {vm: released(vm) for vm in ("research-agent", "scraper")}
+
+    def t4k_ebay(phase, when):
+        name = f"t4k-ebay-{when}-{phase}"
+        req("new-mcp", name, {"v": "ebay", "canary": False, "envcheck": False, "nonce": f"t4k{when}{phase}"})
+        r = wait_req(name)
+        assert r["ok"] and r["mode"] == "broker", f"T4k {phase}: eBay call {when} the rotation: {r}"
+
     for phase, secret in (("contract-new-rot", EBAY["rotatedSecret"]), ("contract-new", EBAY["secret"])):
+        t4k_ebay(phase, "before")
+        n_logged = int(upstream.succeed("wc -l < /var/log/upstream/requests.jsonl").strip())
         pid0, ho0 = broker_pid(), handovers()
         loaded0 = journal_count("research-broker.service", "state loaded")
         ok0 = len([r for r in records() if r["step"] == "T4k" and r["ok"] and not r.get("req")])
         out = switch(phase)
         assert_handover(f"T4k {phase}", out, "code same", pid0, ho0, loaded0)
-        # The predecessor has exited (one MainPID per service): every mint
-        # from here on is the successor's.
-        t_handover = now()
         assert units_in(out, RELOADING) == ["research-broker.service"], \
             f"T4k {phase}: a rotation must reload the broker and nothing else: {units_in(out, RELOADING)}"
-        req("new-mcp", f"t4k-ebay-{phase}", {"v": "ebay", "canary": False, "envcheck": False, "nonce": f"t4k{phase}"})
-        r = wait_req(f"t4k-ebay-{phase}")
-        assert r["ok"] and r["mode"] == "broker", f"T4k {phase}: eBay call after the rotation: {r}"
-        reqs = [json.loads(x) for x in upstream.succeed("cat /var/log/upstream/requests.jsonl").splitlines() if x]
-        mints = [x for x in reqs if x["host"] == "api.ebay.com" and x["path"] == "/identity/v1/oauth2/token"
-                 and x["ts"] > t_handover]
+        t4k_ebay(phase, "after")
+        logged = upstream.succeed("cat /var/log/upstream/requests.jsonl").splitlines()[n_logged:]
+        reqs = [json.loads(x) for x in logged if x]
+        mints = [x for x in reqs if x["host"] == "api.ebay.com" and x["path"] == "/identity/v1/oauth2/token"]
         want = ebay_auth_sha(secret)
-        say(f"T4k {phase}: eBay token mints since the handover: {[x.get('auth_sha') for x in mints]}; want {want}")
+        say(f"T4k {phase}: eBay token mints since the switch: {[x.get('auth_sha') for x in mints]}; want {want}")
         assert mints, f"T4k {phase}: the successor minted no eBay token"
         assert all(x.get("auth_sha") == want for x in mints), \
             f"T4k {phase}: an eBay token minted with another secret than this phase's: {mints}"
