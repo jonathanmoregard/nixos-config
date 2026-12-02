@@ -1229,7 +1229,6 @@ with subtest("T6c: back to base (nixos-A reverted), drained by hand first (§12.
     # facts are asserted apart: a restart is EXPECTED (False would mean
     # something still drains, i.e. the mechanism changed); a failed call is
     # downtime. b12 had both at once: restart True, 0 failed calls.
-    set_step("T6c")
     pause("new-mcp")  # the only MCP alive here (legacy-mcp ended at T3)
     out = switch("base")
     restarted = restarted_by_switch(out, "microvm@research-agent.service")
@@ -1239,6 +1238,11 @@ with subtest("T6c: back to base (nixos-A reverted), drained by hand first (§12.
     host.wait_for_unit("microvm@research-agent.service", timeout=600)
     agent_phase("base")
     host.succeed("test ! -e /etc/research-agent/egress-era")
+    # The step starts here, not before the drain: a worker that passed its
+    # pause check as pause() began reads the step when its call starts, so
+    # with T6c set first, a pre-switch call (era=legacy-ok) could be the
+    # first T6c record the dial-line assertion reads.
+    set_step("T6c")
     resume("new-mcp")
     rs = wait_ok("T6c", 3, mcp="new-mcp", mode="legacy")
     # What the retired T2c asserted (new code on a pre-nixos-A host), reached
