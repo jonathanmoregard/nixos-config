@@ -86,10 +86,11 @@ let
     expand-new = { era = "expand"; code = "new"; };
     expand-new2 = { era = "expand"; code = "new2"; };
     contract-new = { era = "contract"; code = "new"; };
-    # contract-new after a key rotation: one broker credential's encrypted
-    # store file moves (agenix-rekey renames it on every rekey), its value
-    # and everything else stay. T4k switches in and back out: the broker
-    # reloads with its code unchanged.
+    # contract-new after a key rotation of ebay-client-secret: its
+    # encrypted store file moves (agenix-rekey renames it on every rekey)
+    # and its value changes; everything else stays. T4k switches in and
+    # back out: the broker reloads with its code unchanged, and the
+    # upstream stub sees which secret the successor mints eBay tokens with.
     contract-new-rot = { era = "contract"; code = "new"; rotated = true; };
     contract-old = { era = "contract"; code = "old"; };
   };
@@ -125,6 +126,8 @@ let
   # envcheck looks for; the testScript greps for the exact values
   # (LANE.keyValues).
   keyValue = n: "LANEKEY-${n}-5b1d";
+  # ebay-client-secret's value in contract-new-rot.
+  rotatedEbaySecret = "LANEKEY-ebay-client-secret-rotated-7c2e";
 
   upstreamNames = [
     "api.exa.ai"
@@ -280,8 +283,16 @@ let
   } // lib.optionalAttrs (era != "base") {
     researchAgent.legacyPaths = era == "expand";
   } // lib.optionalAttrs rotated {
-    age.secrets.tradera-app-key.file = lib.mkForce
-      (builtins.toFile "lane-tradera-app-key-rotated.age" "tradera-app-key rotated");
+    age.secrets.ebay-client-secret.file = lib.mkForce
+      (builtins.toFile "lane-ebay-client-secret-rotated.age" "ebay-client-secret rotated");
+  } // {
+    # Where agenix decrypts: in activation, before the switch reloads any
+    # unit (lane-secrets, a boot-time oneshot, only seeds the first boot).
+    system.activationScripts.lane-ebay-client-secret = ''
+      install -d -m 0755 /run/lane-secrets
+      printf %s '${if rotated then rotatedEbaySecret else keyValue "ebay-client-secret"}' > /run/lane-secrets/ebay-client-secret
+      chmod 0400 /run/lane-secrets/ebay-client-secret
+    '';
   };
 
   # The lane's half of an MCP process (sitecustomize.py + loadgen.py), on
@@ -634,6 +645,13 @@ pkgs.testers.runNixOSTest {
       keyValues = map keyValue keyNames;
       inherit keyedHosts;
       inherit (ip) agentGlobal;
+    }}
+    # T4k: the eBay keyset before and after the rotation (its own name: one
+    # value type, for the driver's type check).
+    LANE_EBAY = ${builtins.toJSON {
+      id = keyValue "ebay-client-id";
+      secret = keyValue "ebay-client-secret";
+      rotatedSecret = rotatedEbaySecret;
     }}
   '' + builtins.readFile ./egress-switchover/script.py;
 }

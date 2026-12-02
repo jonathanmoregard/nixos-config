@@ -1,16 +1,20 @@
 # testScript of vm-egress-switchover (tests/egress-switchover.nix). The .nix
 # file prepends `LANE_SRCS` ({"old"|"new"|"new2": <the pin's research-agent
 # src>}) and `LANE` ({"keyValues": [8 test key values], "keyedHosts": [...],
-# "agentGlobal": <agent's address towards the internet>}).
+# "agentGlobal": <agent's address towards the internet>}) and `LANE_EBAY`
+# ({"id", "secret", "rotatedSecret"}: T4k's eBay keyset).
 #
 # Code moves as in production (§12.5, store-pinned lane spec): every code
 # step is a switch into the host specialisation <era>-<code>, and a guest
 # sees the new src only at its roll.
+import base64
+import hashlib
 import json
 import time
 
 C = LANE  # noqa: F821 (defined by the prelude)
 SRC = LANE_SRCS  # noqa: F821
+EBAY = LANE_EBAY  # noqa: F821
 KEYED = set(C["keyedHosts"])
 # The 8 exact test key values. Never grep for the bare `LANEKEY-` prefix:
 # fake_agent.py carries it as KEY_MARK and sits in the src the agent
@@ -18,7 +22,8 @@ KEYED = set(C["keyedHosts"])
 # definition (b10 T5). -a: /proc/*/environ is NUL-separated.
 KEYS = C["keyValues"]
 assert len(KEYS) == 8, KEYS
-KEYGREP = "grep -lsaF " + " ".join(f"-e {k}" for k in KEYS)
+# T4k's rotated eBay secret is a key value too, wherever the jail looks.
+KEYGREP = "grep -lsaF " + " ".join(f"-e {k}" for k in [*KEYS, EBAY["rotatedSecret"]])
 REPORTS = "/home/jonathan/Repos/research-agent/reports"
 LOG = "/home/jonathan/.cache/research-agent/server.log"
 ADMIN = "/run/research-broker/admin.sock"
@@ -252,6 +257,13 @@ def assert_handover(step, out, why, pid0, before, saved0):
     assert journal_count("research-broker.service", "DROPPING") == 0, f"{step}: the handover dropped a run"
     say(f"{step}: `{HANDOVER.format(why)}`; MainPID {pid0} -> {pid}")
     return pid
+
+
+def ebay_auth_sha(secret):
+    """upstream.py's digest of the Authorization header the broker sends
+    when it mints an eBay token with this client secret."""
+    basic = base64.b64encode(f"{EBAY['id']}:{secret}".encode()).decode()
+    return hashlib.sha256(f"Basic {basic}".encode()).hexdigest()[:16]
 
 
 def link(vm, which):
@@ -583,21 +595,39 @@ with subtest("T4: switch into contract-new; drained roll; zero failed calls"):
     MARK["T4done"] = now()
 
 with subtest("T4k: a key rotation alone reloads the broker; it hands over with its code unchanged"):
-    # contract-new-rot differs from contract-new in one credential's
+    # contract-new-rot differs from contract-new in ebay-client-secret: its
     # encrypted store file (a restart trigger of research-broker.service)
-    # and nothing else: no guest change, so no roll. Under broker-only every
-    # keyed call depends on the broker, so the handover must cost no call.
+    # and its value (written by activation, before the reload); nothing
+    # else, so no guest change and no roll. Under broker-only every keyed
+    # call depends on the broker, so the handover must cost no call. The
+    # successor must serve the value of the phase it was started in: every
+    # eBay token minted after the switch carries that secret (the broker
+    # caches tokens in memory only, so a new process mints afresh).
     set_step("T4k")
     links = {vm: (link(vm, "current"), link(vm, "booted")) for vm in ("research-agent", "scraper")}
     n_rel = {vm: released(vm) for vm in ("research-agent", "scraper")}
-    for phase in ("contract-new-rot", "contract-new"):
+    for phase, secret in (("contract-new-rot", EBAY["rotatedSecret"]), ("contract-new", EBAY["secret"])):
         pid0, ho0 = broker_pid(), handovers()
         loaded0 = journal_count("research-broker.service", "state loaded")
         ok0 = len([r for r in records() if r["step"] == "T4k" and r["ok"] and not r.get("req")])
         out = switch(phase)
         assert_handover(f"T4k {phase}", out, "code same", pid0, ho0, loaded0)
+        # The predecessor has exited (one MainPID per service): every mint
+        # from here on is the successor's.
+        t_handover = now()
         assert units_in(out, RELOADING) == ["research-broker.service"], \
             f"T4k {phase}: a rotation must reload the broker and nothing else: {units_in(out, RELOADING)}"
+        req("new-mcp", f"t4k-ebay-{phase}", {"v": "ebay", "canary": False, "envcheck": False, "nonce": f"t4k{phase}"})
+        r = wait_req(f"t4k-ebay-{phase}")
+        assert r["ok"] and r["mode"] == "broker", f"T4k {phase}: eBay call after the rotation: {r}"
+        reqs = [json.loads(x) for x in upstream.succeed("cat /var/log/upstream/requests.jsonl").splitlines() if x]
+        mints = [x for x in reqs if x["host"] == "api.ebay.com" and x["path"] == "/identity/v1/oauth2/token"
+                 and x["ts"] > t_handover]
+        want = ebay_auth_sha(secret)
+        say(f"T4k {phase}: eBay token mints since the handover: {[x.get('auth_sha') for x in mints]}; want {want}")
+        assert mints, f"T4k {phase}: the successor minted no eBay token"
+        assert all(x.get("auth_sha") == want for x in mints), \
+            f"T4k {phase}: an eBay token minted with another secret than this phase's: {mints}"
         wait_ok("T4k", ok0 + 3, mcp="new-mcp", mode="broker")
         check_no_failures(f"T4k {phase}")
     assert {vm: (link(vm, "current"), link(vm, "booted")) for vm in links} == links, "T4k: a rotation moved a guest"

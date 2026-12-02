@@ -14,11 +14,13 @@ serves stub APIs and pages by Host header:
   api.anthropic.com            200 for the jail's TLS probe
 
 Every request is logged as one JSON line to /var/log/upstream/requests.jsonl
-(client address, host, method, path) so the lane can prove which keyed host
-was reached from where. No real external service is ever contacted.
+(client address, host, method, path, and a digest of any Authorization
+header) so the lane can prove which keyed host was reached from where, and
+with which credential. No real external service is ever contacted.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import ssl
 import sys
@@ -105,6 +107,10 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         rec = {"ts": time.time(), "client": self.client_address[0], "host": host,
                "method": self.command, "path": path}
+        # Which credential, never the credential: a digest of the header.
+        auth = self.headers.get("Authorization")
+        if auth:
+            rec["auth_sha"] = hashlib.sha256(auth.encode()).hexdigest()[:16]
         _append(LOG, rec)
         if host == "canary.test":
             _append(CANARY, rec)
