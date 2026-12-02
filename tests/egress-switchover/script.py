@@ -1114,15 +1114,15 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     bad = [r for r in window if failed(r)]
     stopping = int(host.succeed(
         f"grep -c 'mode=legacy reason=broker-stopping era=legacy-ok' {LOG} || true").strip() or 0)
-    say(f"T6b serve-out window: {len(window)} call(s), {len(bad)} failed; "
-        f"{stopping} dial(s) took legacy reason=broker-stopping")
+    background = [w for w in window if not w.get("req")]
+    say(f"T6b serve-out window: {len(window)} call(s), {len(background)} of them background (worker), "
+        f"{len(bad)} failed; {stopping} dial(s) took legacy reason=broker-stopping")
     assert not bad, (f"T6b: zero downtime broken at code^-1: {len(bad)} call(s) failed during the "
                      f"broker's serve-out: {json.dumps(bad[:3])}")
     assert stopping >= 1, "T6b: no dial took legacy reason=broker-stopping during the serve-out"
     # The workers were paused for the driven dial's slot: zero downtime
     # under load needs at least one background (worker) call inside the
     # window too, or `not bad` above would be vacuous for the load.
-    background = [w for w in window if not w.get("req")]
     assert background, ("T6b: no background worker call ran during the serve-out (only driven "
                         f"requests: {[w.get('req') for w in window]}); the window was not under load")
     # T2c's stale-socket assertion, moved here (§12.5): the removed socket
