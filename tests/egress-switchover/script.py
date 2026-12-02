@@ -696,19 +696,16 @@ with subtest("T4k: a key rotation alone reloads the broker; it hands over with i
         out = switch(phase)
         assert_handover(f"T4k {phase}", out, "code same", pid0, ho0, loaded0)
         # The predecessor has exited (one MainPID per service): every mint
-        # the upstream logs from here on is the successor's. By position in
-        # its log, not by time: its `ts` is the upstream VM's clock, which
-        # drifts from the host's (a mint a second after the handover read
-        # as before it, failing two lanes).
-        n_logged = int(upstream.succeed("wc -l < /var/log/upstream/requests.jsonl").strip())
+        # from here on is the successor's.
+        t_handover = now()
         assert units_in(out, RELOADING) == ["research-broker.service"], \
             f"T4k {phase}: a rotation must reload the broker and nothing else: {units_in(out, RELOADING)}"
         req("new-mcp", f"t4k-ebay-{phase}", {"v": "ebay", "canary": False, "envcheck": False, "nonce": f"t4k{phase}"})
         r = wait_req(f"t4k-ebay-{phase}")
         assert r["ok"] and r["mode"] == "broker", f"T4k {phase}: eBay call after the rotation: {r}"
-        logged = upstream.succeed("cat /var/log/upstream/requests.jsonl").splitlines()[n_logged:]
-        reqs = [json.loads(x) for x in logged if x]
-        mints = [x for x in reqs if x["host"] == "api.ebay.com" and x["path"] == "/identity/v1/oauth2/token"]
+        reqs = [json.loads(x) for x in upstream.succeed("cat /var/log/upstream/requests.jsonl").splitlines() if x]
+        mints = [x for x in reqs if x["host"] == "api.ebay.com" and x["path"] == "/identity/v1/oauth2/token"
+                 and x["ts"] > t_handover]
         want = ebay_auth_sha(secret)
         say(f"T4k {phase}: eBay token mints since the handover: {[x.get('auth_sha') for x in mints]}; want {want}")
         assert mints, f"T4k {phase}: the successor minted no eBay token"
