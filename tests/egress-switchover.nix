@@ -198,12 +198,28 @@ let
   # Pre-nixos-A guest egress: nixos-A's module minus exactly its :8124 rule.
   realEgress = ../modules/nixos/research-agent-egress.nix;
   rule8124 = "ip daddr 10.0.2.2 tcp dport 8124 accept\n";
-  egressSrc = builtins.readFile realEgress;
-  preAEgress =
-    assert lib.assertMsg (lib.hasInfix rule8124 egressSrc)
-      "vm-egress-switchover: research-agent-egress.nix no longer has the :8124 rule the base phase removes";
-    builtins.toFile "research-agent-egress-pre-a.nix"
-      (builtins.replaceStrings [ rule8124 ] [ "" ] egressSrc);
+  # The module is applied and its ruleset string edited, not its source
+  # rewritten into a builtins.toFile and imported: under `flake check
+  # --no-build` Determinate Nix does not materialise that file, and the
+  # import fails with "path ... is not valid".
+  preAEgress = lib.setFunctionArgs
+    (args:
+      let
+        m = import realEgress args;
+        rs = m.config.networking.nftables.ruleset;
+      in
+      m // {
+        _file = "${toString realEgress} (pre-nixos-A, :8124 rule removed)";
+        config = lib.recursiveUpdate m.config {
+          # Checked inside the value: the ruleset reads config, so an
+          # assert at the module's top level would recurse.
+          networking.nftables.ruleset =
+            assert lib.assertMsg (lib.hasInfix rule8124 rs)
+              "vm-egress-switchover: research-agent-egress.nix no longer has the :8124 rule the base phase removes";
+            builtins.replaceStrings [ rule8124 ] [ "" ] rs;
+        };
+      })
+    (lib.functionArgs (import realEgress));
 
   # agenix, replaced: same option shape the modules read, test files behind it.
   ageStub = { lib, ... }: {
