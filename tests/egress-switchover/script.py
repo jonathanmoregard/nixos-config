@@ -1119,6 +1119,12 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     assert not bad, (f"T6b: zero downtime broken at code^-1: {len(bad)} call(s) failed during the "
                      f"broker's serve-out: {json.dumps(bad[:3])}")
     assert stopping >= 1, "T6b: no dial took legacy reason=broker-stopping during the serve-out"
+    # The workers were paused for the driven dial's slot: zero downtime
+    # under load needs at least one background (worker) call inside the
+    # window too, or `not bad` above would be vacuous for the load.
+    background = [w for w in window if not w.get("req")]
+    assert background, ("T6b: no background worker call ran during the serve-out (only driven "
+                        f"requests: {[w.get('req') for w in window]}); the window was not under load")
     # T2c's stale-socket assertion, moved here (§12.5): the removed socket
     # unit leaves its file, and a surviving new-code MCP must read that as
     # no broker.
