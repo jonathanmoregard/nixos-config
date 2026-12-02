@@ -65,22 +65,26 @@ def records():
     # line, and fail only if it persists, with what the files themselves
     # hold (a line in the files = a producer bug; none = the read was bad).
     for attempt in range(3):
-        out = host.succeed("cat /var/log/switchover/*.jsonl 2>/dev/null || true")
+        # base64 of our own: the driver decodes output with errors="replace",
+        # and an odd line's exact bytes are the evidence.
+        raw = base64.b64decode(host.succeed("{ cat /var/log/switchover/*.jsonl 2>/dev/null || true; } | base64 -w 0"))
         rs, odd = [], []
-        for line in out.splitlines():
+        for line in raw.split(b"\n"):
             try:
                 r = json.loads(line)
             except ValueError:
-                continue  # a line being appended right now
+                continue  # a line being appended right now (or the empty tail)
             if isinstance(r, dict) and REC_KEYS <= r.keys():
                 rs.append(r)
             else:
                 odd.append(line)
         if not odd:
             return rs
-        on_disk = host.execute("grep -Hn -v '\"step\": ' /var/log/switchover/*.jsonl | cut -c1-600 | head -5")[1]
-        say(f"records: read {attempt + 1} holds {len(odd)} line(s) that parse but are no loadgen record: "
-            + "; ".join(repr(x[:600]) for x in odd[:3]) + f" | on disk without \"step\": {on_disk.strip()!r}")
+        on_disk = base64.b64decode(host.execute(
+            "{ grep -Hn -v '\"step\": ' /var/log/switchover/*.jsonl || true; } | head -c 4000 | base64 -w 0")[1])
+        say(f"records: read {attempt + 1} holds {len(odd)} line(s) that parse but are no loadgen record "
+            f"(raw bytes): " + "; ".join(f"len={len(x)} {x[:1200]!r}" for x in odd[:3])
+            + f" | on disk without \"step\" (raw bytes): {on_disk!r}")
     raise AssertionError("records: lines that are no loadgen record in 3 reads running (see the say lines above)")
 
 
@@ -1006,6 +1010,16 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     serving0 = journal_count("research-broker.service", "terminal stop: serving")
     idle0 = journal_count("research-vm-roll@scraper.service", "scraper idle: 0 open sessions, 0 pending artifacts")
     set_step("T6b")
+    # The serve-out lasts only as long as t6b-long's run, and _vm_lock's
+    # admission is not fair (#52): with the workers polling, the dial driven
+    # into the window can wait for the free slot until the window has
+    # closed. So every worker that could take that slot is drained first
+    # (new-mcp's: the only MCP with workers here; g2inv-mcp is requests
+    # only, and its workers must stay paused, as a keyless MCP fails any
+    # legacy dial), t6b-long takes one slot and t6b-stopping finds the other
+    # free. The workers resume once t6b-stopping holds its slot, so the rest
+    # of the serve-out runs under load.
+    pause("new-mcp")
     # §12.4's backwards mixing, driven: a broker-token run deliberately in
     # flight, its session open, when code^-1 lands and stops the broker.
     req("new-mcp", "t6b-long", {"v": "long", "long_s": 60, "canary": False, "envcheck": False, "nonce": "t6b"})
@@ -1025,11 +1039,27 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     host.wait_until_succeeds(
         f"test $(journalctl -u research-broker.service -o cat | grep -c 'terminal stop: serving') -gt {serving0}",
         timeout=300)
+    locked0 = progress("new-mcp").get("locked", 0)
     req("new-mcp", "t6b-stopping", {"v": "exa", "canary": False, "envcheck": False, "nonce": "t6bs"})
+    # Its slot: the only call that can be waiting for one now.
+    t6b_deadline = time.time() + 120
+    while True:
+        try:
+            if progress("new-mcp").get("locked", 0) > locked0:
+                break
+        except ValueError:
+            pass  # the progress file being rewritten right now
+        assert time.time() < t6b_deadline, "T6b: t6b-stopping found no free slot in 120 s with every worker drained"
+        time.sleep(0.5)
+    resume("new-mcp")
     r = wait_req("t6b-stopping")
     line = dial_line(r["id"])
-    say(f"T6b dial driven into the serve-out: {line!r}")
+    say(f"T6b dial driven into the serve-out: {line!r} (slot wait {r.get('t_lock', 0) - r['t0']:.1f}s)")
     assert r["ok"] and r["mode"] == "legacy", f"T6b: a dial during the serve-out must take legacy: {r}"
+    # A dial that read no broker at all came after the serve-out: the step
+    # never reached its precondition, which must not read as a pass.
+    assert "reason=no-broker" not in line, \
+        f"T6b: the driven dial MISSED the serve-out window (the broker had drained before it dialled): {line!r}"
     assert "mode=legacy reason=broker-stopping era=legacy-ok" in line, f"T6b serve-out dial: {line!r}"
     host.wait_until_succeeds("systemctl show -P SubState lane-switch-t6b.service | grep -qx exited", timeout=600)
     out = host.succeed("journalctl -u lane-switch-t6b.service -o cat")
