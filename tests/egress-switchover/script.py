@@ -114,16 +114,36 @@ def check_no_failures(where):
     assert not bad, f"{where}: {len(bad)} failed call(s): " + json.dumps(bad[:4], indent=1)
 
 
-def wait_ok(step, n, mcp=None, mode=None, timeout=900):
+def wait_ok(step, n, mcp=None, mode=None, timeout=900, starve_s=None):
     deadline = time.time() + timeout
     t_start = time.time()
     attempted0 = progress(mcp).get("attempted", 0) if mcp else None
+    locked_seen, starve_since = None, time.time()
     while True:
         rs = [r for r in records() if r["step"] == step and r["ok"] and not r.get("req")
               and (mcp is None or r["mcp"] == mcp) and (mode is None or r.get("mode") == mode)]
         if len(rs) >= n:
             return rs
         check_no_failures(f"{step} (waiting for {n} ok calls)")
+        if mcp and starve_s:
+            # Starvation, named apart from a wrong answer and from a hung
+            # dial: calls of `mcp` wait for a VM slot and none is granted to
+            # it for `starve_s` (the clock restarts whenever one is, or none waits).
+            try:
+                p = progress(mcp)
+            except ValueError:
+                p = None  # the progress file being rewritten right now
+            if p is not None:
+                locked, waiting = p.get("locked", 0), p.get("attempted", 0) - p.get("locked", 0)
+                if locked != locked_seen or waiting <= 0:
+                    locked_seen, starve_since = locked, time.time()
+                elif time.time() - starve_since > starve_s:
+                    state = host.succeed("grep -H . /var/log/switchover/*.inflight "
+                                         "/var/log/switchover/*.progress || true").strip()
+                    raise AssertionError(
+                        f"{step}: {mcp} STARVED by unfair admission (research-agent#52): {waiting} call(s) "
+                        f"waited over {starve_s}s for a VM slot and none was granted to {mcp} "
+                        f"(not a wrong answer: no call ran); per-MCP in flight and progress: {state!r}")
         # Precondition of this 120 s fast-fail: no concurrent step may hold
         # every worker idle for >120 s while a wait_ok(mcp=...) runs (a
         # request's or a pause's hold.* file does exactly that), or this
@@ -587,11 +607,23 @@ with subtest("T2r: the research VM's roll; new-mcp broker, legacy-mcp legacy gue
     wait_released("research-agent", n_agent)
     agent_phase("expand-new")
     set_step("T2r")
+    T2R_STARVE_S = 300  # vs. 95 s, the longest T2r slot wait seen in a green run
     # server.log's G3 window (T3) starts here: every new-mcp dial before the
     # research roll was a designed legacy skew dial.
     MARK["log"] = now()
-    new = wait_ok("T2r", 3, mcp="new-mcp", mode="broker")
-    old = wait_ok("T2r", 3, mcp="legacy-mcp")
+    # The step's own calls, each MCP's with the other's workers drained:
+    # _vm_lock's admission is not fair (#52), and a worker that just freed a
+    # slot re-enters at 0.5 s while the other MCP's waiters back off to 5 s,
+    # so one MCP's workers can starve the other's for the whole step (seen:
+    # 608 legacy-mcp calls, new-mcp 0 in 900 s). A call that gets its slot
+    # runs on regardless, so once the 3 have run the competitor resumes and
+    # the rest of the step runs under load from both.
+    pause("legacy-mcp")
+    new = wait_ok("T2r", 3, mcp="new-mcp", mode="broker", starve_s=T2R_STARVE_S)
+    resume("legacy-mcp")
+    pause("new-mcp")
+    old = wait_ok("T2r", 3, mcp="legacy-mcp", starve_s=T2R_STARVE_S)
+    resume("new-mcp")
     for r in new[:3]:
         line = dial_line(r["id"])
         assert "mode=broker reason=broker-present era=legacy-ok" in line, f"new-mcp dial: {line!r}"
