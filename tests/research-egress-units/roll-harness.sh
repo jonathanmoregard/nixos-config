@@ -344,6 +344,10 @@ echo "a-unreadable: deferred: ok"
 # (while the roll waits for slot 1) its booted runner goes back to OLD; the
 # roll that wins every slot must defer, not boot NEW ahead of it.
 ws a-recheck research-agent
+# SLOT_WAIT counts whole seconds, so 2 can leave as little as ~1 s of wait:
+# under load the 1.2 s holder could outlast it and the roll defer on the
+# slot wait instead of at the re-check. 4 leaves at least 3 s.
+set_var "$W/roll" SLOT_WAIT 4
 flock "$FS/lock/agent.lock.1" bash -c "'$REALSLEEP' 0.6; ln -sfn '$FS/store-b-scraper' '$FS/var/lib/microvms/scraper/booted'; '$REALSLEEP' 0.6" &
 holder=$!
 source_file "$FS/store-b-scraper" "$OLD/scraper"
