@@ -2,10 +2,8 @@
 # One per line, with the reason; a PR adding a line is the review of it.
 #   CVE-2025-12345                 build-only dependency, not in the guest
 #   microvm@scraper.service 9.6    upstream microvm.nix default, see #NNN
-CVE-2026-119741   rsync: sender DoS needs an rsync daemon module; neither guest runs rsyncd, rsync is only on PATH
-CVE-2026-11979    libxml2 2.13.9: overflow is in the xmlcatalog --shell CLI; only playwright-webkit links the library, nothing runs xmlcatalog
-CVE-2026-119586   sqlite: .recover injection is in the sqlite3 CLI; the CLI (sqlite -bin output) is in neither closure
-CVE-2026-119379   sqlite: session-extension sqlite3changeset_apply; nothing in either guest applies changesets
-CVE-2026-119373   sqlite: FTS5 detail=none tables only; the guests' FTS5 tables (research-agent shims) use default detail over trusted bulk data
-CVE-2026-119374   sqlite: needs FTS5 secure-delete on an attacker-supplied database file; no guest opens untrusted database files
-CVE-2026-58016    glib: DoS-only, needs a malicious D-Bus peer's introspection XML; nothing in either guest or the qemu runner introspects untrusted D-Bus peers
+CVE-2026-119741   rsync: sender DoS needs a client pulling from an rsync daemon module; neither guest enables rsyncd, and the only forwarded guest ports (22, scraper 8000) listen on host loopback
+CVE-2026-11979    libxml2 2.13.9: overflow is in the xmlcatalog --shell CLI, not the library; xmlcatalog (libxml2 bin output) is in neither closure
+CVE-2026-119586   sqlite: .recover injection is in the sqlite3 CLI; the CLI (sqlite bin output) is in neither closure
+CVE-2026-119379   sqlite: needs a caller of sqlite3changeset_apply; its only importer in either closure is the scraper's node (node:sqlite), and no JS in that closure uses node:sqlite
+CVE-2026-58016    glib: DoS-only, needs a local D-Bus peer feeding introspection XML; the research-agent jail binds no bus socket, the scraper launches only chromium (does not import the parser), qemu runs -nographic
