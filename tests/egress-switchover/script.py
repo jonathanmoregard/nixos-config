@@ -1115,7 +1115,13 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     stopping = int(host.succeed(
         f"grep -c 'mode=legacy reason=broker-stopping era=legacy-ok' {LOG} || true").strip() or 0)
     background = [w for w in window if not w.get("req")]
+    # A worker call is stamped with the step when it starts, before its slot
+    # wait, so the label alone does not place its dial in the serve-out:
+    # only a dial that read the stopping broker does.
+    bg_stopping = [w for w in background
+                   if "mode=legacy reason=broker-stopping" in dial_line(w["id"])]
     say(f"T6b serve-out window: {len(window)} call(s), {len(background)} of them background (worker), "
+        f"{len(bg_stopping)} of those dialled the stopping broker, "
         f"{len(bad)} failed; {stopping} dial(s) took legacy reason=broker-stopping")
     assert not bad, (f"T6b: zero downtime broken at code^-1: {len(bad)} call(s) failed during the "
                      f"broker's serve-out: {json.dumps(bad[:3])}")
@@ -1123,8 +1129,8 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     # The workers were paused for the driven dial's slot: zero downtime
     # under load needs at least one background (worker) call inside the
     # window too, or `not bad` above would be vacuous for the load.
-    assert background, ("T6b: no background worker call ran during the serve-out (only driven "
-                        f"requests: {[w.get('req') for w in window]}); the window was not under load")
+    assert bg_stopping, ("T6b: no background worker call dialled during the serve-out (window: "
+                         f"{[(w.get('req'), dial_line(w['id'])) for w in window]}); the window was not under load")
     # T2c's stale-socket assertion, moved here (§12.5): the removed socket
     # unit leaves its file, and a surviving new-code MCP must read that as
     # no broker.
