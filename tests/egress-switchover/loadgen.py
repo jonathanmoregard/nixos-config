@@ -61,8 +61,13 @@ def plan_prompt(plan: dict) -> str:
     blob = base64.urlsafe_b64encode(json.dumps(plan).encode()).decode().rstrip("=")
     # The entry URLs are plain text so the broker ledgers them from the
     # prompt; the plan (canary URLs included) is not URL-shaped.
+    # `ledger`: that many more prompt URLs, ~240 bytes each, so the run's
+    # nav_policy outgrows a pre-broker scraper's 64 KiB body cap (T7).
+    pad = "k" * 200
+    extra = "".join(f" https://shop.test/lane-ledger/{i:04d}/{pad}"
+                    for i in range(int(plan.get("ledger", 0))))
     return ("Lane research call: compare kettles. Start at https://shop.test/store "
-            f"and https://shop.test/spa . LANEPLAN:{blob}")
+            f"and https://shop.test/spa .{extra} LANEPLAN:{blob}")
 
 
 def main() -> None:
