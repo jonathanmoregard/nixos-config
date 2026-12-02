@@ -12,11 +12,17 @@ serves stub APIs and pages by Host header:
                                browse sessions, an XHR SPA for intercept_page
   canary.test                  anything; every hit is appended to /var/log/canary
   api.anthropic.com            200 for the jail's TLS probe
+  a.lane.test, b.lane.test     T5p, the scraper's real chromium: pages on A that
+                               open B in a popup or navigate to B while
+                               loading; B is never in the run's ledger, so
+                               any request reaching it is a leak
 
 Every request is logged as one JSON line to /var/log/upstream/requests.jsonl
 (client address, host, method, path, and a digest of any Authorization
 header) so the lane can prove which keyed host was reached from where, and
-with which credential. No real external service is ever contacted.
+with which credential. *.lane.test lines also carry the raw query and
+body, so T5p can prove that no typed form value left the scraper. No real
+external service is ever contacted.
 """
 from __future__ import annotations
 
@@ -77,6 +83,24 @@ function search() {
 """
 
 
+# T5p's pages on a.lane.test. Every one is ledgered; every SECRET URL is on
+# b.lane.test, which is not, and the popups/navigations to it must be refused
+# by the scraper's guard and must end promptly.
+SECRET = "https://b.lane.test/secret?k="
+LANE_PAGES = {
+    "/opener-js": f"<script>window.open('{SECRET}JSPOPUP')</script><p>opener</p>",
+    "/opener-link": f"<a id=a target=_blank href='{SECRET}LINKBLANK'>x</a>",
+    "/opener-form": (f"<form method=POST target=_blank action='{SECRET}FORMPOST'>"
+                     "<input name=typed value=TYPEDTEXT><button id=go>go</button></form>"),
+    "/opener-ok": "<script>window.open('/ok')</script><p>opener</p>",
+    "/ok": "<p>ok</p>",
+    "/stall": f"<script>location.href='{SECRET}ONLOAD'</script><p>after</p>",
+    "/stall-rs": (f"<script>location.href='{SECRET}RS';"
+                  "setTimeout(()=>history.replaceState({},'','/x'),50)</script>"),
+    "/stall-hang": f"<img src='/hangs'><script>location.href='{SECRET}HANG'</script>",
+}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -111,6 +135,9 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization")
         if auth:
             rec["auth_sha"] = hashlib.sha256(auth.encode()).hexdigest()[:16]
+        if host.endswith(".lane.test"):
+            rec["query"] = parts.query
+            rec["body"] = raw.decode("utf-8", errors="replace")[:500]
         _append(LOG, rec)
         if host == "canary.test":
             _append(CANARY, rec)
@@ -166,6 +193,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"query": q, "hits": ["kettle-a", "kettle-b"]})
         if host == "api.anthropic.com":
             return self._json({"lane": "tls-probe-ok"})
+        if host == "a.lane.test" and path == "/hangs":
+            # Never answers: the page's load event never fires on its own.
+            threading.Event().wait()
+        if host == "a.lane.test" and path in LANE_PAGES:
+            return self._html(f"lane {path}", LANE_PAGES[path])
+        if host == "b.lane.test":
+            return self._html("secret", "<p>off-ledger page</p>")
         return self._html("not found", "<p>no such page</p>", 404)
 
     do_GET = do_POST = do_HEAD = _route

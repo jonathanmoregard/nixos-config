@@ -774,6 +774,136 @@ with subtest("T5: final state"):
     assert from_host and all(x["client"] != C["agentGlobal"] for x in from_host), \
         "T5: keyed calls must still happen, from the broker"
 
+# ---------------------------------------------------------------- T5p
+# The scraper's real chromium in the final state (broker-only, the pin's
+# scraper code booted): a popup or a navigation that a ledgered page starts
+# towards an off-ledger site is refused, and the call still ends promptly.
+# Called the way the broker calls the scraper (its bearer, a `nav_policy`
+# holding the run's snapshot), straight at :8123, so each reply's own
+# fields can be asserted. The pages are upstream.py's LANE_PAGES: every one
+# on a.lane.test and ledgered, every SECRET URL on b.lane.test and not; two
+# sites, because the scraper lets a page navigate within its own site.
+LANE_A = "https://a.lane.test"
+
+
+def lane_secret(k):
+    return f"https://b.lane.test/secret?k={k}"
+
+
+def scraper_post(path, body):
+    """(http status, reply without its screenshot, seconds) of one call."""
+    blob = base64.b64encode(json.dumps(body).encode()).decode()
+    out = host.succeed(
+        f"echo {blob} | base64 -d > /tmp/t5p-req.json; rm -f /tmp/t5p-reply.json; "
+        "curl -sS -m 60 -o /tmp/t5p-reply.json -w '%{http_code} %{time_total}' "
+        "-H \"Authorization: Bearer $(cat /var/lib/scraper-bearer/token)\" "
+        "-H 'Content-Type: application/json' --data-binary @/tmp/t5p-req.json "
+        f"http://127.0.0.1:8123{path} || true").split()
+    raw = host.succeed("cat /tmp/t5p-reply.json 2>/dev/null || true").strip()
+    try:
+        reply = json.loads(raw) if raw else {}
+    except ValueError:
+        reply = {"status": "unparsed", "error": raw[:200]}
+    for k in ("screenshot_b64", "snapshot", "links", "captured"):
+        reply.pop(k, None)
+    return int(out[0]), reply, float(out[1])
+
+
+with subtest("T5p: real chromium, final state: refused popups and navigations end promptly"):
+    set_step("T5p")
+    # The scraper serves one session op at a time: no background browse may
+    # queue ahead of a timed call.
+    pause("new-mcp")
+    n_up = int(upstream.succeed("wc -l < /var/log/upstream/requests.jsonl").strip())
+    pages = ("/opener-js", "/opener-link", "/opener-form", "/opener-ok", "/stall", "/stall-rs", "/stall-hang")
+    policy = {"urls": [LANE_A + p for p in pages]}
+    bad: list[str] = []
+
+    def t5p_check(case, code, reply, secs, final=None, blocked=None, may_block=None):
+        """`blocked`: the reply must name exactly this refused URL; `may_block`:
+        it may name this one and no other; neither: it must name none."""
+        got = reply.get("blocked_navigation")
+        say(f"T5p {case}: http {code} in {secs:.2f}s status={reply.get('status')} "
+            f"final_url={reply.get('final_url')} blocked_navigation={got} error={reply.get('error')}")
+        if code != 200 or reply.get("status") != "ok":
+            bad.append(f"{case}: http {code} status={reply.get('status')} error={reply.get('error')}")
+        if secs >= 5:
+            bad.append(f"{case}: took {secs:.2f}s, want under 5 s")
+        fu = reply.get("final_url") or ""
+        if final is not None and fu != final:
+            bad.append(f"{case}: final_url {fu}, want {final}")
+        if not fu.startswith(LANE_A + "/"):
+            bad.append(f"{case}: final_url {fu} is not on site A")
+        if blocked is not None and got != blocked:
+            bad.append(f"{case}: blocked_navigation {got!r}, want {blocked!r}")
+        if blocked is None and got is not None and got != may_block:
+            bad.append(f"{case}: blocked_navigation {got!r}, want {'none' if may_block is None else repr(may_block)}")
+
+    def t5p_intercept(case, page, actions, **want):
+        code, reply, secs = scraper_post("/intercept", {
+            "url": LANE_A + page, "actions": actions, "capture_patterns": [],
+            "timeout_ms": 20000, "nav_policy": policy})
+        t5p_check(case, code, reply, secs, **want)
+
+    def t5p_session(case, page, actions=None, **want):
+        """Open (gated); then, given `actions`, one act whose reply is the one
+        checked against `want`. The open alone is checked against `want`
+        otherwise. Always closed."""
+        code, reply, secs = scraper_post("/session/open", {
+            "url": LANE_A + page, "timeout_ms": 20000, "nav_policy": policy})
+        sid = reply.get("session_id")
+        if actions is None:
+            t5p_check(f"{case} open", code, reply, secs, **want)
+        else:
+            t5p_check(f"{case} open", code, reply, secs, final=LANE_A + page)
+            if sid:
+                code, reply, secs = scraper_post(f"/session/{sid}/act", {
+                    "actions": actions, "timeout_ms": 20000, "nav_policy": policy})
+                t5p_check(f"{case} act", code, reply, secs, **want)
+        if sid:
+            scraper_post(f"/session/{sid}/close", {})
+
+    wait1s = [{"type": "wait_for_timeout_ms", "ms": 1000}]
+    # Popups: a script's window.open, a target=_blank link, a target=_blank
+    # POST form (its typed value must not leave), and a same-site control.
+    t5p_intercept("popup window.open", "/opener-js", wait1s,
+                  final=LANE_A + "/opener-js", blocked=lane_secret("JSPOPUP"))
+    t5p_session("popup target=_blank link", "/opener-link",
+                [{"type": "click", "target": {"selector": "#a"}}, {"type": "wait_ms", "ms": 1000}],
+                final=LANE_A + "/opener-link", blocked=lane_secret("LINKBLANK"))
+    t5p_session("popup target=_blank POST form", "/opener-form",
+                [{"type": "click", "target": {"selector": "#go"}}, {"type": "wait_ms", "ms": 1000}],
+                final=LANE_A + "/opener-form", blocked=lane_secret("FORMPOST"))
+    t5p_intercept("popup same-site control", "/opener-ok", wait1s, final=LANE_A + "/opener-ok")
+    # Refused navigations while the page loads: a plain one, one the page
+    # follows with replaceState, one under a subresource that never answers.
+    # Each through a gated session open (whose reply never names the refusal)
+    # and through /intercept waiting for `load`.
+    for page, k in (("/stall", "ONLOAD"), ("/stall-rs", "RS"), ("/stall-hang", "HANG")):
+        t5p_session(f"{page} session open", page, may_block=lane_secret(k))
+        t5p_intercept(f"{page} intercept load", page, [{"type": "wait_for_load_state", "state": "load"}],
+                      blocked=lane_secret(k))
+
+    logged = upstream.succeed("cat /var/log/upstream/requests.jsonl").splitlines()[n_up:]
+    lane = [x for x in (json.loads(y) for y in logged if y) if x["host"].endswith(".lane.test")]
+    say(f"T5p stub log, *.lane.test: {[(x['method'], x['host'], x['path'], x.get('query')) for x in lane]}")
+    leaks = [x for x in lane if x["host"] == "b.lane.test" or x["path"] == "/secret"]
+    if leaks:
+        bad.append(f"stub: an off-ledger request reached the upstream: {leaks}")
+    posts = [x for x in lane if x["method"] == "POST"]
+    if posts:
+        bad.append(f"stub: a POST reached the upstream: {posts}")
+    typed = [x for x in lane if "TYPEDTEXT" in x.get("query", "") + x.get("body", "")]
+    if typed:
+        bad.append(f"stub: the form's typed value reached the upstream: {typed}")
+    oks = [x for x in lane if x["method"] == "GET" and x["host"] == "a.lane.test" and x["path"] == "/ok"]
+    if len(oks) != 1:
+        bad.append(f"stub: {len(oks)} GET /ok from the same-site popup, want exactly 1")
+    resume("new-mcp")
+    for b in bad:
+        say(f"T5p FAIL {b}")
+    assert not bad, f"T5p: {len(bad)} failure(s): {bad}"
+
 # G2^-1 (§12.6 step 2 rollback, §12.7): an MCP spawned while nixos-B's wrapper
 # exports no keys keeps an empty key environment for life. It is fine in
 # broker mode; at code^-1 it goes legacy with no keys and fails closed until

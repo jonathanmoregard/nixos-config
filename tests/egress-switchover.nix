@@ -26,7 +26,8 @@
 #             pinned source with Playwright + chromium and the real
 #             scraper-egress.nix.
 #   upstream  plays the internet: dnsmasq + one HTTPS stub (test CA) for Exa,
-#             Tavily, eBay, Tradera, IKEA, shop.test and canary.test.
+#             Tavily, eBay, Tradera, IKEA, shop.test, canary.test and
+#             a/b.lane.test.
 #
 # SLIRP is emulated on the test vlan: host owns 10.0.2.2 (nft DNAT of :8123/:8124
 # to its loopback, as SLIRP maps the gateway), upstream owns 10.0.2.3 (SLIRP's
@@ -140,6 +141,10 @@ let
     "shop.test"
     "canary.test"
     "api.anthropic.com"
+    # T5p: two sites, so the scraper's same-site allowance cannot let the
+    # popup and stall navigations through (a ledgered, b never).
+    "a.lane.test"
+    "b.lane.test"
   ];
   keyedHosts = [ "api.exa.ai" "mcp.exa.ai" "api.tavily.com" "api.ebay.com" "api.tradera.com" ];
 
