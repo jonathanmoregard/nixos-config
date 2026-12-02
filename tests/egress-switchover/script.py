@@ -270,6 +270,44 @@ def link(vm, which):
     return host.succeed(f"readlink /var/lib/microvms/{vm}/{which} || echo none").strip()
 
 
+def last_ts(unit, pattern):
+    """Epoch seconds of the unit's last journal line holding `pattern`."""
+    ts = host.succeed(f"journalctl -u {unit} -o short-unix | grep -F -- {json.dumps(pattern)} "
+                      "| tail -n 1 | cut -d' ' -f1").strip()
+    assert ts, f"no {pattern!r} in {unit}'s journal"
+    return float(ts)
+
+
+NAV_PRESENT = "[broker] scraper nav-gate=present policy-body-max=4194304"
+
+
+def broker_browse_meets_gated_scraper(step, since):
+    """Drive two broker browses, one after the other. The broker reads the
+    scraper's capability once per incarnation, and a reply from a new boot
+    drops it, so the first call after a scraper roll may still go out on the
+    previous read; the read of THIS scraper (nav-gate present) is logged by
+    the next call at the latest: before the second browse's session opened.
+    Never absent or unknown in the window (at or after `since`)."""
+    rids = []
+    for i in (1, 2):
+        name = f"{step.lower()}-browse{i}"
+        req("new-mcp", name, {"v": "browse", "canary": False, "envcheck": False, "nonce": name})
+        r = wait_req(name)
+        assert r["ok"] and r["mode"] == "broker", f"{step}: driven broker browse {i}: {r}"
+        rids.append(r["id"])
+    lines = host.succeed(
+        f"journalctl -u research-broker.service -o cat --since @{since} "
+        "| grep -E 'scraper (nav-gate|capability)=|POST /v1/scraper/' || true").splitlines()
+    opened = [i for i, l in enumerate(lines) if f"run={rids[1]} POST /v1/scraper/session/open 200" in l]
+    assert opened, f"{step}: no session/open 200 for run {rids[1]} since @{since}: {lines[-20:]}"
+    probes = [l for l in lines[:opened[0]] if "scraper nav-gate=" in l or "scraper capability=" in l]
+    say(f"{step}: broker capability reads up to the second browse (run {rids[1]}): {probes}")
+    assert any(NAV_PRESENT in l for l in probes), \
+        f"{step}: no nav-gate=present read by the second browse: {probes}"
+    bad = [l for l in lines if "scraper nav-gate=absent" in l or "scraper capability=unknown" in l]
+    assert not bad, f"{step}: the broker met a scraper without the nav gate, or could not read it: {bad}"
+
+
 def journal_count(unit, pattern):
     return int(host.succeed(
         f"journalctl -u {unit} -o cat | grep -c -- {json.dumps(pattern)} || true").strip() or 0)
@@ -422,6 +460,7 @@ with subtest("T2: pin bump (expand-old -> expand-new): sockets start, `current` 
                  f"flock -x {SLOT0} sh -c 'touch /run/lane-ctl/slot-held; exec sleep infinity'")
     host.wait_until_succeeds("test -e /run/lane-ctl/slot-held", timeout=600)
     set_step("T2")
+    T2_SWITCH = int(now())
     out = switch("expand-new")
     for s in ("research-broker.socket", "research-broker-admin.socket"):
         started = units_in(out, STARTING) + units_in(out, NEW_STARTED)
@@ -438,11 +477,37 @@ with subtest("T2: pin bump (expand-old -> expand-new): sockets start, `current` 
         assert after[vm][0] != before[vm][0], \
             f"T2 DESIGN HOLE: a pure pin bump left /var/lib/microvms/{vm}/current at {after[vm][0]}"
         assert after[vm][1] == before[vm][1], f"T2: {vm} was booted again by the switch"
-        host.wait_until_succeeds(
-            f"journalctl -u research-vm-roll@{vm}.service -o cat | grep -q 'waiting for slot 0'", timeout=120)
-    # Hold the research VM's roll (§12.5): it would otherwise win slot 0
-    # next and roll the guest before any skew call. It holds no slot yet.
-    host.succeed("systemctl stop research-vm-roll@research-agent.service")
+    # Roll order (research-vm-roll.nix, `order`): the scraper's roll queues
+    # for slot 0; the research VM's does NOT drain at all. Its new guest
+    # would dial the broker, and the scraper still runs the old pin (64 KiB
+    # body cap, no nav gate), so it defers before taking any slot.
+    host.wait_until_succeeds(
+        "journalctl -u research-vm-roll@scraper.service -o cat | grep -q 'waiting for slot 0'", timeout=120)
+    gated = (f"the scraper still runs {SRC['old']}, not {SRC['new']}; the research VM rolls after it")
+    host.wait_until_succeeds(
+        f"journalctl -u research-vm-roll@research-agent.service -o cat | grep -qF {json.dumps(gated)}",
+        timeout=120)
+    # Again on demand, deterministically: still deferred, still no slot.
+    wait_roll_done("research-agent", timeout=120)
+    host.succeed("systemctl start research-vm-roll@research-agent.service")
+    wait_roll_done("research-agent", timeout=120)
+    ra_log = host.succeed(f"journalctl -u research-vm-roll@research-agent.service -o cat --since @{T2_SWITCH}")
+    say(f"T2 research roll, gated on the scraper:\n{ra_log}")
+    assert ra_log.count(gated) >= 2, f"T2: the research roll did not defer on the scraper's code: {ra_log}"
+    assert "holding slot" not in ra_log and "waiting for slot" not in ra_log, \
+        f"T2: the research roll drained for a roll the scraper's code forbids: {ra_log}"
+    assert link("research-agent", "booted") == before["research-agent"][1], "T2: the research VM rolled first"
+    assert released("research-agent") == n_agent, "T2: the research VM rolled ahead of the scraper"
+    # G3 refuses broker-only while the scraper runs older code than current.
+    rc, out = host.execute(f"runuser -u jonathan -- env XDG_RUNTIME_DIR=/run/user/{UID} "
+                           "research-mcp-protocheck --window-hours 1")
+    say(f"G3 with the scraper un-rolled: rc={rc}\n{out}")
+    assert rc == 1 and f"FAIL scraper: booted code {SRC['old']} != current {SRC['new']}" in out, \
+        f"T2: G3 must refuse while the scraper runs the old pin: {out}"
+    # Test scaffolding, not the mechanism: in production the scraper's roll
+    # starts the research roll the moment it ends; T2gc and T2d need the
+    # window between the two, so the research roll is masked until T2r.
+    host.succeed("systemctl mask --runtime research-vm-roll@research-agent.service")
     agent_phase("expand-old")
     env = spawn("new-mcp")
     assert env["keys"] == 8, f"T2: new-mcp must hold all 8 keys: {env}"
@@ -491,6 +556,8 @@ with subtest("T2r: the research VM's roll; new-mcp broker, legacy-mcp legacy gue
     # Calls that start before the roll takes its slots still run on the old
     # guest: they are `T2roll`; `T2r` starts once the roll has released.
     set_step("T2roll")
+    T2R_START = int(now())
+    host.succeed("systemctl unmask --runtime research-vm-roll@research-agent.service")
     host.succeed("systemctl start research-vm-roll@research-agent.service")
     wait_released("research-agent", n_agent)
     agent_phase("expand-new")
@@ -512,6 +579,8 @@ with subtest("T2r: the research VM's roll; new-mcp broker, legacy-mcp legacy gue
         "every browse call's screenshot artifact must reach the host: " + json.dumps(browse)
     assert gcroot("research-agent") == SRC["new"], f"T2r: booted-src GC root: {gcroot('research-agent')}"
     assert gcroot("scraper") == SRC["new"], f"T2r: scraper booted-src GC root: {gcroot('scraper')}"
+    # The broker's first scraper traffic ever: it meets the rolled scraper.
+    broker_browse_meets_gated_scraper("T2r", T2R_START)
     check_no_failures("T2r")
 
 with subtest("T2b: code2 bump reloads the broker (never restarts it); a long browse run spans it"):
@@ -550,6 +619,15 @@ with subtest("T2b: code2 bump reloads the broker (never restarts it); a long bro
     assert r["ok"] and r["mode"] == "broker", f"T2b: the long run spanning the reload failed: {r}"
     wait_released("research-agent", n_agent)
     wait_released("scraper", n_scraper)
+    # The roll order, unheld (no lane scaffolding here): the research VM
+    # restarts onto new2 only after the scraper is ready on it.
+    scraper_ready = last_ts("research-vm-roll@scraper.service", "research-vm-roll@scraper: ready")
+    agent_restart = last_ts("research-vm-roll@research-agent.service", "; restarting microvm@research-agent")
+    gated_t2b = journal_count("research-vm-roll@research-agent.service", "the research VM rolls after it")
+    say(f"T2b roll order: scraper ready at {scraper_ready}, research VM restart at {agent_restart}; "
+        f"research roll deferrals on the scraper's code so far: {gated_t2b}")
+    assert scraper_ready < agent_restart, \
+        f"T2b: the research VM restarted onto new2 ({agent_restart}) before the scraper ran it ({scraper_ready})"
     agent_phase("expand-new2")
     wait_ok("T2b", 3)
     check_no_failures("T2b")
@@ -573,6 +651,7 @@ with subtest("T3: G3 gate fails while legacy-mcp lives, passes once it has stopp
     rc, out = host.execute(gate)
     say(f"G3 after legacy-mcp stopped: rc={rc}\n{out}")
     assert rc == 0, "T3: G3 must pass once every MCP process runs new code"
+    assert f"ok   scraper runs current code {SRC['new2']}" in out, f"T3: G3 did not check the scraper's code: {out}"
 
 # ---------------------------------------------------------------- T4
 with subtest("T4: switch into contract-new; drained roll; zero failed calls"):
@@ -581,6 +660,7 @@ with subtest("T4: switch into contract-new; drained roll; zero failed calls"):
     n_scraper = released("scraper")
     pid0, ho0 = broker_pid(), handovers()
     loaded0 = journal_count("research-broker.service", "state loaded")
+    T4_SWITCH = int(now())
     out = switch("contract-new")
     assert not restarted_by_switch(out, "microvm@research-agent.service"), \
         "T4: switch-to-configuration restarted microvm@research-agent (undrained)"
@@ -591,6 +671,9 @@ with subtest("T4: switch into contract-new; drained roll; zero failed calls"):
     agent_phase("contract-new")
     wait_released("scraper", n_scraper)  # code2 -> new: the scraper's src moves too
     wait_ok("T4", 3, mcp="new-mcp", mode="broker")
+    # After the broker-only flip: the successor broker reads the scraper
+    # afresh and finds the nav gate.
+    broker_browse_meets_gated_scraper("T4", T4_SWITCH)
     check_no_failures("T4")
     MARK["T4done"] = now()
 
@@ -804,13 +887,15 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     # G3's positive control for its log half: T3's rc=0 proved only the
     # marker half (server.log had no mode=legacy line yet). Here every live
     # MCP is new code with a marker and server.log now holds legacy dials,
-    # so G3 must fail, and for that reason alone.
+    # so G3 must fail, and for that reason alone (the scraper's roll back
+    # to the old pin done first, so its code check passes).
+    wait_released("scraper", n_scraper)
     hours = (now() - MARK["log"] - 5) / 3600
     rc, out = host.execute(f"runuser -u jonathan -- env XDG_RUNTIME_DIR=/run/user/{UID} "
                            f"research-mcp-protocheck --window-hours {hours:.4f}")
     say(f"G3 at T6b (legacy dials in server.log, every MCP marked): rc={rc}\n{out}")
     assert rc == 1 and "mode=legacy dial inside the window" in out, "T6b: G3 must fail on the legacy dials"
-    assert "no protocol marker" not in out and "not the whole" not in out, \
+    assert "no protocol marker" not in out and "not the whole" not in out and "FAIL scraper" not in out, \
         f"T6b: G3 failed for a reason other than the legacy dials: {out}"
     # Both guests roll back to the old pin.
     wait_released("research-agent", n_agent)
@@ -939,6 +1024,12 @@ with subtest("End: aggregate"):
     bad = [r for r in rs if failed(r)]
     say(f"total calls={len(rs)} failed={len(bad)}")
     assert not bad, json.dumps(bad[:5])
+    # The roll order means the broker never meets an older scraper: across
+    # the whole lane, no nav-gate=absent and no unreadable capability.
+    caps = host.succeed("journalctl -u research-broker.service -o cat "
+                        "| grep -E 'scraper (nav-gate|capability)=' || true").splitlines()
+    say(f"broker capability reads, whole lane: {len(caps)}; distinct: {sorted(set(caps))}")
+    assert caps and set(caps) == {NAV_PRESENT}, f"the broker met a scraper without the nav gate: {sorted(set(caps))}"
     # Fail-closed only where designed: every `research-broker unavailable` is
     # one of the driven xfail- requests, for its expected reason.
     unavailable = {r.get("req"): r.get("reason") for r in rs if r.get("error") == "research-broker unavailable"}

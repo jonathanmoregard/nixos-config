@@ -15,7 +15,12 @@
 #     ran) restarts the VM. A scraper whose /health is unreachable or
 #     malformed for the whole quiet cap (never busy) is rolled anyway; a
 #     busy one defers; a slot a run holds past slotWaitSeconds makes the
-#     roll give every slot back and defer.
+#     roll give every slot back and defer. The research VM rolls only onto
+#     code the scraper already runs (checked before the drain and with
+#     every slot held, fail closed), and every scraper roll run that ends
+#     starts the research roll.
+#   G3 (g3-harness.sh): the installed research-mcp-protocheck refuses
+#     while the scraper's booted code is not its current code.
 #
 # vm-egress-switchover replays the switchover end to end; this check holds
 # the parts that lane cannot reach (a key rotation) or reaches only slowly.
@@ -99,6 +104,10 @@ let
   # watchdog's script as its module fills it.
   rollExec = base.systemd.services."research-vm-roll@".serviceConfig.ExecStart;
   roll = lib.removeSuffix " %i" rollExec;
+  # G3, the package the host installs.
+  protocheck = lib.findFirst (p: (p.name or "") == "research-mcp-protocheck")
+    (throw "research-mcp-protocheck is no longer in environment.systemPackages")
+    base.environment.systemPackages;
   healthcheck = pkgs.writeText "research-agent-healthcheck.sh"
     (import ../../lib/script.nix ../../modules/nixos/research-agent-healthcheck.sh {
       keyscanTypes = "ed25519";
@@ -122,7 +131,7 @@ pkgs.runCommand "research-egress-units"
   rotatedUnit = "${unitOf rotated}/research-broker.service";
   expected = lib.concatStringsSep "\n" expectedTriggers;
   rotatedFile = rotated.age.secrets.tradera-app-key.file;
-  inherit roll healthcheck;
+  inherit roll healthcheck protocheck;
   nativeBuildInputs = with pkgs; [ bash coreutils util-linux gnused gnugrep ];
 } ''
   fail() { echo "FAIL: $*"; exit 1; }
@@ -143,5 +152,6 @@ pkgs.runCommand "research-egress-units"
   done
   echo "broker key-rotation triggers: ok"
   bash ${./roll-harness.sh}
+  bash ${./g3-harness.sh}
   touch $out
 ''

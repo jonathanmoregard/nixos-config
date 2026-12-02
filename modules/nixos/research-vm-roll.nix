@@ -15,6 +15,17 @@
 #               code is its share source, a pinned store path that changes
 #               only with a switch, which re-links `current`, so this is the
 #               only trigger, for both VMs;
+#      order:   research VM only: the scraper must already RUN the code this
+#               roll would boot (its booted runner's workspace source is the
+#               store path `current` mounts), checked before the drain and
+#               again with every slot held. A rolled guest dials the broker,
+#               and the broker must never meet a scraper older than it (a
+#               pre-broker scraper has a 64 KiB body cap and no nav gate).
+#               Otherwise the roll defers (below), holding nothing; every
+#               scraper roll run that ends starts this one again. A scraper
+#               whose roll keeps failing keeps the research VM on the guest
+#               it booted, which goes on serving, retried every
+#               scraperQuietSeconds and notified past 24 h pending;
 #   2. drain:   flock every research slot, keeping each one won while it
 #               waits for the next (research() callers poll their slot for
 #               up to 1800 s, so held slots delay calls, never fail them),
@@ -177,6 +188,35 @@ let
           ln -sfnT "$src" "$GCROOT.tmp" && mv -fT "$GCROOT.tmp" "$GCROOT" \
             && log "GC root $GCROOT -> $src (what the booted guest mounts)"
         fi
+      }
+
+      # The store path a runner's guest mounts as /workspace (the scraper's
+      # share is <src>/scraper), or nothing when it names none.
+      src_of() {
+        local s
+        s=$(cat "$1/share/microvm/virtiofs/workspace/source" 2>/dev/null || true)
+        case "$s" in
+          /nix/store/?*) printf '%s\n' "$s" | cut -d/ -f1-4 ;;
+        esac
+      }
+
+      # Research VM: does the scraper already run the code `current` would
+      # boot? Fail closed: a source that cannot be read is not reached.
+      GATE=""
+      scraper_reached() {
+        local want have
+        want=$(src_of "$STATE/current")
+        have=$(src_of /var/lib/microvms/scraper/booted)
+        if [ -z "$want" ]; then
+          GATE="current ($(link current)) names no store workspace source"
+        elif [ -z "$have" ]; then
+          GATE="the scraper's booted runner names no store workspace source"
+        elif [ "$want" != "$have" ]; then
+          GATE="the scraper still runs $have, not $want; the research VM rolls after it"
+        else
+          return 0
+        fi
+        return 1
       }
 
       REASON=""
@@ -344,7 +384,11 @@ let
       while need; do
         rolls=$((rolls + 1))
         log "roll needed: $REASON"
+        # Before the drain (no slot taken for a roll that cannot happen),
+        # and again with every slot held (what is booted is decided now).
+        if [ "$inst" = research-agent ] && ! scraper_reached; then defer "$GATE"; fi
         if ! acquire_all; then defer "a run held a slot for ''${SLOT_WAIT}s"; fi
+        if [ "$inst" = research-agent ] && ! scraper_reached; then defer "$GATE"; fi
         if [ "$inst" = scraper ] && ! scraper_idle; then defer "the scraper reported work for ''${QUIET}s"; fi
         roll
         # Re-check only for a change that landed during this roll (its
@@ -358,6 +402,12 @@ let
         fi
       done
       rm -f "$PENDING_SINCE" "$PENDING_NOTIFIED"
+      # The scraper now runs what it will run: a research VM roll deferred
+      # on it (see scraper_reached) goes now, not at its next retry.
+      if [ "$inst" = scraper ]; then
+        systemctl start --no-block research-vm-roll@research-agent.service \
+          || log "could not start research-vm-roll@research-agent; its retry timer or next trigger runs it"
+      fi
     '';
   };
 
@@ -381,7 +431,12 @@ let
          server.py; a pre-pull process writes none; a missing, unreadable,
          malformed or mismatching marker fails),
       2. server.log (with its rotations) reaches back over the whole window
-         and holds no `mode=legacy` dial inside it.
+         and holds no `mode=legacy` dial inside it,
+      3. the scraper microVM runs the code the host is switched to: its
+         booted runner's workspace source is the store path its current
+         runner names. broker-only sends every call through the broker, which
+         must not meet an older scraper (a pre-broker one has a 64 KiB body
+         cap and no nav gate); its drained roll may be deferred for a while.
     Run as jonathan.
     """
     import argparse
@@ -491,6 +546,30 @@ let
         failures.append(f"{log}: covers {'nothing' if oldest is None else 'only since ' + oldest}, not the whole {args.window_hours:g} h window (since {cutoff})")
     for h in hits:
         failures.append(f"mode=legacy dial inside the window: {h}")
+
+
+    def scraper_src(runner):
+        # The store path the scraper's <runner> mounts as /workspace (its
+        # share is <src>/scraper); the same reading as the roll's src_of.
+        path = f"/var/lib/microvms/scraper/{runner}/share/microvm/virtiofs/workspace/source"
+        try:
+            with open(path, encoding="utf-8") as f:
+                parts = f.read().strip().split("/")
+        except (OSError, UnicodeDecodeError) as e:
+            return None, f"{path} unreadable ({type(e).__name__})"
+        if len(parts) < 4 or parts[:3] != ["", "nix", "store"] or not parts[3]:
+            return None, f"{path} names no store path"
+        return "/".join(parts[:4]), None
+
+
+    booted, err_b = scraper_src("booted")
+    current, err_c = scraper_src("current")
+    if err_b or err_c:
+        failures.append(f"scraper: cannot prove it runs current code: {err_b or err_c}")
+    elif booted != current:
+        failures.append(f"scraper: booted code {booted} != current {current} (its drained roll has not run; the broker would meet an older scraper)")
+    else:
+        print(f"ok   scraper runs current code {current}")
 
     for p in passed:
         print(f"ok   pid {p}: protocol marker present")
@@ -650,8 +729,9 @@ in
         };
       });
 
-    # Retry for a deferred roll (a slot held past slotWaitSeconds, or the
-    # scraper busy for the whole cap). Not wanted by anything: only the
+    # Retry for a deferred roll (a slot held past slotWaitSeconds, the
+    # scraper busy for the whole cap, or the research VM waiting for the
+    # scraper to run its code). Not wanted by anything: only the
     # roll arms it (`systemctl restart` re-arms OnActiveSec), so an idle
     # host runs no periodic checks.
     systemd.timers = lib.genAttrs (map (vm: "research-vm-roll-retry-${vm}") vms) (name:

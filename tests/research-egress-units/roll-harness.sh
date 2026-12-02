@@ -46,6 +46,24 @@ set_var() {
   sed -i "s|^\( *\)$2=.*|\1$2=$3|" "$1"
 }
 
+NEW=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-research-agent-src
+OLD=/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-research-agent-src
+
+# source_file <runner dir> <text>: the runner's workspace share source.
+source_file() {
+  mkdir -p "$1/share/microvm/virtiofs/workspace"
+  printf '%s\n' "$2" > "$1/share/microvm/virtiofs/workspace/source"
+}
+
+# scraper_at <text>|none: what the scraper's booted runner names (research VM
+# workspaces only); `none` is a runner that names no source.
+scraper_at() {
+  local d
+  d=$(mktemp -d "$FS/store-s.XXXXXX")
+  [ "$1" = none ] || source_file "$d" "$1"
+  ln -sfn "$d" "$FS/var/lib/microvms/scraper/booted"
+}
+
 # ws <name> <inst>: a fresh workspace W with fs FS, the rewritten roll at
 # $W/roll and stubs in $W/stubs. Behaviour files:
 #   vmstate         microvm@<inst> ActiveState
@@ -73,6 +91,18 @@ ws() {
   set_var "$W/roll" SLOT_WAIT 2
   ln -s "$FS/store-a" "$FS/var/lib/microvms/$INST/current"
   ln -s "$FS/store-b" "$FS/var/lib/microvms/$INST/booted"
+  # Runners name their /workspace share source (the scraper's is
+  # <src>/scraper): current mounts NEW, booted OLD. For the research VM the
+  # scraper has already rolled to NEW, so the ordering gate passes unless a
+  # case says otherwise (scraper_at).
+  local sub=""
+  [ "$INST" = scraper ] && sub=/scraper
+  source_file "$FS/store-a" "$NEW$sub"
+  source_file "$FS/store-b" "$OLD$sub"
+  if [ "$INST" = research-agent ]; then
+    mkdir -p "$FS/var/lib/microvms/scraper"
+    scraper_at "$NEW/scraper"
+  fi
   : > "$FS/lock/agent.lock.0"
   : > "$FS/lock/agent.lock.1"
   echo active > "$W/vmstate"
@@ -280,3 +310,76 @@ held 0 && fail "slot-wait: slot 0 still held"
 [ "$ELAPSED" -le 8 ] || fail "slot-wait: took ${ELAPSED}s against a 2 s slot wait"
 [ -s "$FS/var/lib/research-vm-roll/research-agent.pending-since" ] || fail "slot-wait: pending-since not recorded"
 echo "slot-wait: deferred in ${ELAPSED}s: ok"
+
+# ---- Ordering: the research VM rolls only onto code the scraper runs -----
+
+GATE_MSG="the research VM rolls after it"
+
+# The scraper still runs OLD: the research roll defers before the drain (no
+# slot taken, so no call queues behind a roll that cannot happen), restarts
+# nothing, arms its retry and records the pending time.
+ws a-gated research-agent
+scraper_at "$OLD/scraper"
+run_roll
+[ "$RC" = 0 ] || fail "a-gated: rc=$RC"
+[ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "a-gated: rolled the research VM ahead of the scraper"
+logs "deferred; every slot released" && logs "the scraper still runs $OLD, not $NEW; $GATE_MSG" \
+  || fail "a-gated: no deferral naming the scraper's code"
+logs "holding slot" && fail "a-gated: took a slot for a roll the scraper's code forbids"
+[ "$(calls "restart research-vm-roll-retry-research-agent.timer")" = 1 ] || fail "a-gated: retry timer not armed"
+[ -s "$FS/var/lib/research-vm-roll/research-agent.pending-since" ] || fail "a-gated: pending-since not recorded"
+held 0 || held 1 && fail "a-gated: a slot is still held"
+echo "a-gated: deferred before the drain: ok"
+
+# The scraper's booted runner names no source: not proven, fail closed.
+ws a-unreadable research-agent
+scraper_at none
+run_roll
+[ "$RC" = 0 ] || fail "a-unreadable: rc=$RC"
+[ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "a-unreadable: rolled on an unreadable scraper source"
+logs "the scraper's booted runner names no store workspace source" || fail "a-unreadable: no deferral reason"
+echo "a-unreadable: deferred: ok"
+
+# Re-checked with every slot held: the scraper passes the first check, then
+# (while the roll waits for slot 1) its booted runner goes back to OLD; the
+# roll that wins every slot must defer, not boot NEW ahead of it.
+ws a-recheck research-agent
+flock "$FS/lock/agent.lock.1" bash -c "'$REALSLEEP' 0.6; ln -sfn '$FS/store-b-scraper' '$FS/var/lib/microvms/scraper/booted'; '$REALSLEEP' 0.6" &
+holder=$!
+source_file "$FS/store-b-scraper" "$OLD/scraper"
+for _ in $(seq 100); do held 1 && break; "$REALSLEEP" 0.05; done
+run_roll
+wait "$holder" 2>/dev/null
+[ "$RC" = 0 ] || fail "a-recheck: rc=$RC"
+logs "waiting for slot 1" || fail "a-recheck: precondition: the first check must pass and the roll wait for slot 1"
+[ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "a-recheck: rolled after the scraper went back to OLD"
+logs "the scraper still runs $OLD, not $NEW" || fail "a-recheck: no deferral at the held-slots check"
+held 0 || held 1 && fail "a-recheck: a slot is still held"
+echo "a-recheck: deferred with every slot held: ok"
+
+# The scraper at NEW: the research roll goes (f6-recover rolls the same way).
+ws a-reached research-agent
+run_roll
+[ "$RC" = 0 ] || fail "a-reached: rc=$RC"
+[ "$(calls "restart microvm@research-agent.service")" = 1 ] || fail "a-reached: did not roll with the scraper at NEW"
+logs "$GATE_MSG" && fail "a-reached: deferred although the scraper runs NEW"
+echo "a-reached: rolled: ok"
+
+# Every scraper roll run that ends starts the research roll: after a roll,
+# and on a run that finds nothing to do.
+ws a-kick scraper
+echo '{"status":"ok","open_sessions":0,"pending_artifacts":0}' > "$W/health-pre"
+run_roll
+[ "$RC" = 0 ] || fail "a-kick: rc=$RC"
+[ "$(calls "restart microvm@scraper.service")" = 1 ] || fail "a-kick: precondition: the scraper must roll"
+grep -qx "systemctl start --no-block research-vm-roll@research-agent.service" "$W/calls.log" \
+  || fail "a-kick: the scraper's roll did not start the research roll"
+ws a-kick-idle scraper
+rm "$FS/var/lib/microvms/scraper/booted"
+ln -s "$FS/store-a" "$FS/var/lib/microvms/scraper/booted"
+run_roll
+[ "$RC" = 0 ] || fail "a-kick-idle: rc=$RC"
+logs "not needed: booted == current" || fail "a-kick-idle: precondition: nothing to roll"
+grep -qx "systemctl start --no-block research-vm-roll@research-agent.service" "$W/calls.log" \
+  || fail "a-kick-idle: a scraper run with nothing to do did not start the research roll"
+echo "a-kick: the scraper's roll starts the research roll: ok"

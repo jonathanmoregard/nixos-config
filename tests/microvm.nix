@@ -1524,8 +1524,17 @@ pkgs.testers.runNixOSTest {
         f"sh -c 'printf \"%s.000 INFO pid=1 research-agent dial mode=broker era=legacy-ok\\n\" {old_ts} > {LOG}'"
     ))
     workstation.wait_until_succeeds(f"test -d {RUN}")
+    # Check 3, the scraper runs current code, reads both of its runners'
+    # workspace source as jonathan. The scraper VM is stopped here (its
+    # :8123 is a stand-in, above), so no booted runner names a source: G3
+    # refuses. Then `booted` -> `current`, as its start would link it.
+    rc, out = protocheck()
+    assert rc == 1 and "FAIL scraper: cannot prove it runs current code" in out, \
+        f"a scraper with no readable booted runner must fail the gate: {out}"
+    workstation.succeed("ln -sfn $(readlink /var/lib/microvms/scraper/current) /var/lib/microvms/scraper/booted")
     rc, out = protocheck()
     assert rc == 0, f"no MCP process, clean log: gate must pass: {out}"
+    assert f"ok   scraper runs current code {pinned}" in out, f"G3 must report the scraper's code: {out}"
     # Zero is a legitimate count, but it must be VISIBLE: a run that
     # inspected nothing must not read like one that inspected everything.
     assert "examined 0 MCP process(es)" in out, f"the gate must state how many MCP processes it examined: {out}"
