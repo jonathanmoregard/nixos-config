@@ -53,15 +53,35 @@ def set_step(s):
     say(f"step {s}")
 
 
+REC_KEYS = {"mcp", "id", "step", "ok"}  # loadgen's emit() writes these on every path
+
+
 def records():
-    out = host.succeed("cat /var/log/switchover/*.jsonl 2>/dev/null || true")
-    rs = []
-    for line in out.splitlines():
-        try:
-            rs.append(json.loads(line))
-        except ValueError:
-            pass  # a line being appended right now
-    return rs
+    # Once (0788b68 gate run 2, T6c) a read held a line that parsed as a dict
+    # without "step" (KeyError in wait_ok). No producer writes one: emit() is
+    # the only writer, one O_APPEND write per record, every record carries
+    # REC_KEYS, and a torn tail cannot parse (it lacks the closing brace).
+    # Cause unproven, so: keep the evidence, retry a read that has such a
+    # line, and fail only if it persists, with what the files themselves
+    # hold (a line in the files = a producer bug; none = the read was bad).
+    for attempt in range(3):
+        out = host.succeed("cat /var/log/switchover/*.jsonl 2>/dev/null || true")
+        rs, odd = [], []
+        for line in out.splitlines():
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue  # a line being appended right now
+            if isinstance(r, dict) and REC_KEYS <= r.keys():
+                rs.append(r)
+            else:
+                odd.append(line)
+        if not odd:
+            return rs
+        on_disk = host.execute("grep -Hn -v '\"step\": ' /var/log/switchover/*.jsonl | cut -c1-600 | head -5")[1]
+        say(f"records: read {attempt + 1} holds {len(odd)} line(s) that parse but are no loadgen record: "
+            + "; ".join(repr(x[:600]) for x in odd[:3]) + f" | on disk without \"step\": {on_disk.strip()!r}")
+    raise AssertionError("records: lines that are no loadgen record in 3 reads running (see the say lines above)")
 
 
 def xfail(r):
@@ -1174,14 +1194,18 @@ with subtest("T6c: back to base (nixos-A reverted), drained by hand first (§12.
 # watchdog's recovery (research-agent-healthcheck.sh: `systemctl restart
 # --no-block microvm@research-agent.service` after 3 failed probes, and its
 # give-up text's advice to the operator) does so while the scraper's roll is
-# deferred, so a broker-era guest runs ahead of a pre-broker scraper. Not
+# deferred, so a broker-era guest runs ahead of a pre-broker scraper (the
+# real watchdog unit issues the restart here: the host imports its module
+# with the timer off, and T7 fails the probe and runs it 3 times). Not
 # refused on purpose (refusing a watchdog restart is an outage): the broker
 # meets that scraper, reads `nav-gate=absent` and sends it a nav_policy
 # trimmed to its 64 KiB body cap, which it ignores (ungated, as before the
 # switchover). Here, from base, which every VM runs on the old pin: into
 # expand-new with the scraper's roll held, the watchdog's restart, a broker
 # browse load whose runs carry a 300+ URL ledger (a nav_policy over 64 KiB
-# untrimmed), then the scraper's roll.
+# untrimmed), a legacy-protocol MCP spawned in base (the bump-1 case: an
+# old server still serving when the new guest meets the old scraper), then
+# the scraper's roll.
 NAV_ABSENT = "[broker] scraper nav-gate=absent"
 T7_LEDGER = 320  # prompt URLs of ~240 bytes: ~77 KB of nav_policy untrimmed
 
@@ -1193,6 +1217,11 @@ with subtest("T7: a watchdog restart boots the research guest ahead of a deferre
         f"T7 precondition: the scraper must run the old pin: {booted_src('scraper')}"
     n_scraper = released("scraper")
     n_agent = released("research-agent")
+    # The old server, from base's wrapper (old pin, legacy protocol only):
+    # requests only, so nothing of it is in flight across the restart.
+    host.succeed("touch /run/lane-ctl/t7-old-mcp.pause")
+    env = spawn("t7-old-mcp")
+    assert env["keys"] == 8, f"T7: the old MCP must hold all 8 keys: {env}"
     host.succeed("systemd-run --unit=lane-slot-hold-t7 --setenv=PATH=/run/current-system/sw/bin "
                  f"flock -x {SLOT0} sh -c 'touch /run/lane-ctl/slot-held-t7; exec sleep infinity'")
     host.wait_until_succeeds("test -e /run/lane-ctl/slot-held-t7", timeout=600)
@@ -1205,11 +1234,20 @@ with subtest("T7: a watchdog restart boots the research guest ahead of a deferre
     host.wait_until_succeeds(
         f"journalctl -u research-vm-roll@research-agent.service -o cat --since @{T7_START} | grep -qF {json.dumps(gated)}",
         timeout=120)
-    # The watchdog's command, on a drained VM: what is under test is the
-    # skew, not the calls a restart of a busy VM kills.
+    # The watchdog, on a drained VM (what is under test is the skew, not
+    # the calls a restart of a busy VM kills): the guest's sshd goes down,
+    # and research-agent-healthcheck.service, run as its timer would, fails
+    # its probe 3 times and issues the restart itself.
     pause("new-mcp")
     ready0 = journal_count("microvm@research-agent.service", "research-agent reachable; READY")
-    host.succeed("systemctl restart --no-block microvm@research-agent.service")
+    T7_WATCHDOG = int(now())
+    agent.succeed("systemctl stop sshd.service")
+    for _ in range(3):
+        host.succeed("systemctl start research-agent-healthcheck.service")
+    wd = host.succeed(f"journalctl -u research-agent-healthcheck.service -o cat --since @{T7_WATCHDOG}")
+    say(f"T7 watchdog:\n{wd}")
+    assert "restarting microvm@research-agent.service after 3 consecutive failures" in wd, \
+        f"T7: the watchdog did not issue its restart: {wd}"
     host.wait_until_succeeds(
         "test $(journalctl -u microvm@research-agent.service -o cat | grep -c 'research-agent reachable; READY') "
         f"-gt {ready0}", timeout=600)
@@ -1238,6 +1276,13 @@ with subtest("T7: a watchdog restart boots the research guest ahead of a deferre
                               f"'run={r['id']} POST /v1/scraper/' || true").strip()
         assert int(opened or 0) > 0, f"T7: run {r['id']} sent nothing to the scraper"
     wait_ok("T7", 3, mcp="new-mcp", mode="broker")
+    # The old server on the new guest and the old scraper: legacy protocol,
+    # the guest's own shims straight to :8123, no broker.
+    for v in ("browse", "exa"):
+        name = f"t7-old-{v}"
+        req("t7-old-mcp", name, {"v": v, "canary": False, "envcheck": False, "nonce": name})
+        r = wait_req(name)
+        assert r["ok"] and r["mode"] == "legacy", f"T7: the old MCP's {v} call with the guest ahead of the scraper: {r}"
     caps = host.succeed(f"journalctl -u research-broker.service -o cat --since @{T7_START} "
                         "| grep -E 'scraper (nav-gate|capability)=' || true").splitlines()
     say(f"T7 broker capability reads with the scraper un-rolled: {caps}")
@@ -1246,14 +1291,17 @@ with subtest("T7: a watchdog restart boots the research guest ahead of a deferre
     # The scraper's roll: the broker re-reads it and finds the gate.
     host.succeed("systemctl stop lane-slot-hold-t7.service")
     wait_released("scraper", n_scraper)
-    time.sleep(1)
-    MARK["T7rolled"] = int(now()) + 1
-    time.sleep(1)
+    # The window ends at the scraper's restart, read off the roll: it holds
+    # every slot from before it until the scraper is ready, so no broker
+    # call (no capability read) falls between this second and the restart,
+    # and every read after it is of the new scraper.
+    MARK["T7rolled"] = int(last_ts("research-vm-roll@scraper.service", "; restarting microvm@scraper"))
     broker_browse_meets_gated_scraper("T7", MARK["T7rolled"])
     # Its kick starts the research roll, which finds nothing to do.
     wait_roll_done("research-agent", timeout=300)
     assert released("research-agent") == n_agent, "T7: the research VM rolled again (it already runs current)"
     check_no_failures("T7")
+    host.succeed("systemctl stop lane-t7-old-mcp.service")
 
 # ---------------------------------------------------------------- End
 with subtest("End: aggregate"):

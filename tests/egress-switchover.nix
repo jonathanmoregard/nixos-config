@@ -273,6 +273,11 @@ let
     ] ++ (if era == "base" then [ preALegacyOption ] else [
       ../modules/nixos/research-broker.nix
       ../modules/nixos/research-vm-roll.nix
+      # T7: the real watchdog issues the restart that boots the guest ahead
+      # of the scraper. Its timer stays off: T7 runs the unit by hand, and
+      # no other step may meet a watchdog restart.
+      ../modules/nixos/research-agent-microvm-healthcheck.nix
+      { systemd.timers.research-agent-healthcheck.wantedBy = lib.mkForce [ ]; }
       rollTimings
     ]);
     nixpkgs.pkgs = lib.mkForce pkgsFor.${code};
