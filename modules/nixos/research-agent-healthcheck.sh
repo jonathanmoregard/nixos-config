@@ -134,6 +134,9 @@ restart_or_give_up() {
   # budget. The guest console lives in the HOST journal, which the
   # qemu restart does not erase, so snapshotting after the restart
   # loses no evidence while removing any risk of blocking recovery.
+  # The restart boots `current`, outside the drained roll's scraper order:
+  # with the scraper's roll deferred, the new guest runs ahead of it, which
+  # the broker tolerates (research-vm-roll.nix, `order`).
   systemctl restart --no-block microvm@research-agent.service
   snapshot_console "$why"
   exit 0

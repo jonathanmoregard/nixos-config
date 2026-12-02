@@ -18,14 +18,21 @@
 #      order:   research VM only: the scraper must already RUN the code this
 #               roll would boot (its booted runner's workspace source is the
 #               store path `current` mounts), checked before the drain and
-#               again with every slot held. A rolled guest dials the broker,
-#               and the broker must never meet a scraper older than it (a
-#               pre-broker scraper has a 64 KiB body cap and no nav gate).
-#               Otherwise the roll defers (below), holding nothing; every
-#               scraper roll run that ends starts this one again. A scraper
-#               whose roll keeps failing keeps the research VM on the guest
-#               it booted, which goes on serving, retried every
-#               scraperQuietSeconds and notified past 24 h pending;
+#               again with every slot held. Otherwise the roll defers
+#               (below), holding nothing; every scraper roll run that ends
+#               starts this one again, and a deferred one is retried every
+#               scraperQuietSeconds and notified past 24 h pending. This
+#               orders the code the ROLL moves, nothing more: any other start
+#               of microvm@research-agent (its watchdog's restart after
+#               failed probes, Restart=always, an operator's restart, a host
+#               boot) boots `current` whatever the scraper runs, so a new
+#               guest can run ahead of a scraper whose roll is deferred. The
+#               broker tolerates that skew: it reads the scraper's
+#               capability per scraper boot and sends a pre-broker scraper a
+#               nav_policy trimmed to its 64 KiB body cap, which that
+#               scraper ignores (ungated, as before the switchover).
+#               vm-egress-switchover T7 drives it. G3 refuses broker-only
+#               until the scraper runs current code;
 #   2. drain:   flock every research slot, keeping each one won while it
 #               waits for the next (research() callers poll their slot for
 #               up to 1800 s, so held slots delay calls, never fail them),
@@ -202,6 +209,8 @@ let
 
       # Research VM: does the scraper already run the code `current` would
       # boot? Fail closed: a source that cannot be read is not reached.
+      # This gates the roll only; a start outside it boots `current`
+      # regardless (header, `order`).
       GATE=""
       scraper_reached() {
         local want have
@@ -223,8 +232,12 @@ let
       need() {
         local st
         st=$(vm_state)
+        # A VM that is not running boots `current` at its next start, and
+        # nothing here orders that start against the scraper (header,
+        # `order`): whatever starts it next (its watchdog, an operator, a
+        # boot) may run a research guest ahead of the scraper.
         if [ "$st" != active ]; then
-          log "not needed: microvm@$inst is $st (it boots current when started)"
+          log "not needed: microvm@$inst is $st (it boots current when started, unordered)"
           return 1
         fi
         if [ "$(link current)" != "$(link booted)" ]; then
