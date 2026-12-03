@@ -22,7 +22,9 @@
 #     the roll holds none while it waits for it (calls keep the others),
 #     then keeps it and takes the rest; one slotWaitSeconds bounds both
 #     waits; a kill or deferral gives every slot back; and the roll drains
-#     against a slot-only server cycling short runs.
+#     against a slot-only server cycling short runs. Two rolls started
+#     together take the roll lock in turn: the second holds no slot until
+#     the first releases, and defers past slotWaitSeconds.
 #   G3 (g3-harness.sh): the installed research-mcp-protocheck refuses
 #     while the scraper's booted code is not its current code.
 #

@@ -510,29 +510,35 @@ at_restart "0 held" && at_restart "1 held" || fail "$CASE: at the restart the ro
 [ "$(line_of "holding slot 1")" -lt "$(line_of "holding slot 0")" ] || fail "$CASE: slot 1 (the one waited for) must be won first"
 echo "$CASE: won the busy slot, then drained the rest: ok"
 
-# One deadline: slot 1 busy ~2 s, then slot 0 (taken by a call meanwhile)
-# for good; SLOT_WAIT 4 defers ~4 s after the start, not 2 + 4.
+# One deadline: slot 1 busy 4 s, then slot 0 (taken by a call meanwhile)
+# for good; SLOT_WAIT 6 defers ~6 s after the start, not 4 + 6.
+# The roll counts whole seconds (deadline = start second + SLOT_WAIT, and a
+# flock -w on the seconds left can run up to 1 s past it), so one budget
+# ends between SLOT_WAIT - 1 and SLOT_WAIT + 1 s after the start: 5-7 s
+# here, plus process overhead. Two budgets end over 4 + 5 = 9 s. Measured in
+# milliseconds; 8 s splits the two with margin on both sides.
 CASE=probe-deadline
 ws "$CASE" research-agent
-set_var "$W/roll" SLOT_WAIT 4
-flock -x "$FS/lock/agent.lock.1" "$REALSLEEP" 2 &
+set_var "$W/roll" SLOT_WAIT 6
+flock -x "$FS/lock/agent.lock.1" "$REALSLEEP" 4 &
 h1=$!
 for _ in $(seq 100); do held 1 && break; "$REALSLEEP" 0.05; done
-t0=$(date +%s)
+t0=$(date +%s%N)
 bg_roll
 wait_log "waiting for slot 1"
 hold_until "$FS/lock/agent.lock.0" "$W/release-0"
 wait "$ROLL"; RC=$?
-ELAPSED=$(( $(date +%s) - t0 ))
+ELAPSED_MS=$(( ($(date +%s%N) - t0) / 1000000 ))
 wait "$h1"
 [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
-logs "slot 0 still held by a run after 4s" || fail "$CASE: no bounded wait notice for slot 0"
+logs "slot 0 still held by a run after 6s" || fail "$CASE: no bounded wait notice for slot 0 (the slot-1 wait must end inside the budget)"
 logs "deferred; every slot released" || fail "$CASE: did not defer"
 [ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "$CASE: restarted without every slot"
-[ "$ELAPSED" -le 5 ] || fail "$CASE: took ${ELAPSED}s: both waits must share the 4 s SLOT_WAIT"
+[ "$ELAPSED_MS" -ge 5000 ] || fail "$CASE: deferred after ${ELAPSED_MS} ms: under SLOT_WAIT - 1 (6 s budget)"
+[ "$ELAPSED_MS" -le 8000 ] || fail "$CASE: took ${ELAPSED_MS} ms: both waits must share the 6 s SLOT_WAIT"
 held 1 && fail "$CASE: slot 1 still held after the deferral"
 touch "$W/release-0"; wait "$HOLDER"
-echo "$CASE: one ${ELAPSED}s budget: ok"
+echo "$CASE: one budget, ${ELAPSED_MS} ms: ok"
 
 # Kill (SIGTERM and SIGKILL to the whole group, as a systemd stop) and defer
 # while the roll holds slot 1 and waits for slot 0: every slot comes back.
@@ -585,3 +591,79 @@ for _ in $(seq 100); do [ "$(admitted)" -gt "$n2" ] && break; "$REALSLEEP" 0.05;
 [ "$(admitted)" -gt "$n2" ] || fail "$CASE: the server admitted nothing after the roll released"
 touch "$W/stop"; wait "$SERVER"
 echo "$CASE: drained ($((n1 - n0)) admission(s) in 1 s of the wait): ok"
+
+# ---- Two rolls at once: one roll lock --------------------------------------
+#
+# One switch that changes both guests starts both rolls together, and they
+# share the slots. Probe-first alone lets them take the slots in different
+# orders (each holds one slot waiting for the other's: zero capacity until a
+# deadline, one roll deferred). A root-owned roll lock in the shared state
+# dir, taken before the slots under the same SLOT_WAIT budget, serialises
+# them: the second roll holds no slot until the first has released.
+
+# two_ws <name>: workspace A (scraper, rolls: idle) in W/FS, and B
+# (research-agent) in WB, pointed at A's slots and A's roll lock, as both
+# instances share /home/jonathan/.cache/research-agent and
+# /var/lib/research-vm-roll in production.
+two_ws() {
+  ws "$1-b" research-agent; WB=$W; local fsb=$FS
+  ws "$1-a" scraper; WA=$W; FSA=$FS
+  echo '{"status":"ok","open_sessions":0,"pending_artifacts":0}' > "$WA/health-pre"
+  set_var "$WB/roll" LOCK_DIR "$FSA/lock"
+  set_var "$WB/roll" ROLL_LOCK "$FSA/var/lib/research-vm-roll/roll.lock"
+  # B's stub records the slots it holds at its restart: the shared ones.
+  sed -i "s|$fsb/lock/|$FSA/lock/|g" "$WB/stubs/systemctl"
+}
+# as_a / as_b: point the helpers (W, INST) at one roll.
+as_a() { W=$WA; INST=scraper; }
+as_b() { W=$WB; INST=research-agent; }
+
+# A waits for slot 1 (a run holds it); a call takes slot 0 meanwhile; B
+# starts and must wait for A, not for slot 0. When the call on slot 0 ends,
+# slot 0 must stay free for calls (B takes nothing); then A rolls, releases,
+# and B rolls after it.
+CASE=two-rolls
+two_ws "$CASE"
+set_var "$WA/roll" SLOT_WAIT 20
+set_var "$WB/roll" SLOT_WAIT 20
+as_a
+hold_until "$FS/lock/agent.lock.1" "$WA/release-1"; h1=$HOLDER
+bg_roll; RA=$ROLL
+wait_log "waiting for slot 1"
+hold_until "$FS/lock/agent.lock.0" "$WA/release-0"; h0=$HOLDER
+as_b; bg_roll; RB=$ROLL
+wait_log "waiting for"
+touch "$WA/release-0"; wait "$h0"
+"$REALSLEEP" 0.5
+held 0 && fail "$CASE: slot 0 taken while the other roll still waits for slot 1 (the second roll must hold no slot until the first releases)"
+as_b; logs "holding slot" && fail "$CASE: the second roll took a slot before the first released"
+touch "$WA/release-1"; wait "$h1"
+wait "$RA"; rca=$?
+wait "$RB"; rcb=$?
+[ "$rca" = 0 ] && [ "$rcb" = 0 ] || fail "$CASE: rc A=$rca B=$rcb"
+as_a; [ "$(calls "restart microvm@scraper.service")" = 1 ] || fail "$CASE: the first roll (scraper) did not roll"
+as_b; [ "$(calls "restart microvm@research-agent.service")" = 1 ] || fail "$CASE: the second roll (research-agent) did not roll after the first"
+logs "waiting for the roll lock" || fail "$CASE: the second roll did not wait for the roll lock"
+at_restart "0 held" && at_restart "1 held" || fail "$CASE: the second roll restarted without every slot: $(cat "$W/at-restart" 2>/dev/null)"
+held 0 || held 1 && fail "$CASE: a slot is still held after both rolls"
+echo "$CASE: the second roll waited for the first, holding no slot; both rolled: ok"
+
+# The roll lock held past SLOT_WAIT: the second roll defers holding nothing.
+CASE=roll-lock-wait
+two_ws "$CASE"
+set_var "$WA/roll" SLOT_WAIT 30
+set_var "$WB/roll" SLOT_WAIT 2
+as_a
+hold_until "$FS/lock/agent.lock.1" "$WA/release-1"; h1=$HOLDER
+bg_roll; RA=$ROLL
+wait_log "waiting for slot 1"
+as_b; run_roll
+[ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+logs "roll lock still held by another roll after 2s" || fail "$CASE: no bounded roll-lock wait notice"
+logs "deferred; every slot released" || fail "$CASE: did not defer"
+logs "holding slot" && fail "$CASE: took a slot without the roll lock"
+[ "$(calls "restart research-vm-roll-retry-research-agent.timer")" = 1 ] || fail "$CASE: retry timer not armed"
+held 0 && fail "$CASE: slot 0 held while one roll waits for slot 1 and the other deferred"
+as_a; kill -s TERM -- "-$RA"; wait "$RA"
+touch "$WA/release-1"; wait "$h1"
+echo "$CASE: deferred in ${ELAPSED}s holding nothing: ok"

@@ -33,7 +33,8 @@
 #               scraper ignores (ungated, as before the switchover).
 #               vm-egress-switchover T7 drives it. G3 refuses broker-only
 #               until the scraper runs current code;
-#   2. drain:   flock every research slot, probe first: all free, hold
+#   2. drain:   flock the roll lock (one roll at a time), then every
+#               research slot, probe first: all free, hold
 #               them; one busy, wait for it holding none (the others keep
 #               serving), then keep it and take the rest in order
 #               (research() callers poll their slot for up to 1800 s, so held
@@ -53,7 +54,7 @@
 #               a start that leaves the unit failed or inactive is
 #               reset-failed and restarted, with back-off;
 #   5. ready:   research VM: sshd answers for `agent`; scraper: /health ok;
-#   6. release: marker and slots.
+#   6. release: marker, slots, then the roll lock.
 # Every run also points /nix/var/nix/gcroots/research-vm-<vm>-booted-src at
 # the store path the BOOTED guest mounts: its runner names the share source
 # with the store context dropped, so once a bump's switch has moved the
@@ -91,6 +92,9 @@ let
       QUIET=${toString cfg.roll.scraperQuietSeconds}
       READY_TIMEOUT=${toString cfg.roll.readyTimeoutSeconds}
       SLOT_WAIT=${toString cfg.roll.slotWaitSeconds}
+      # One roll at a time: both instances share the slots (and this
+      # StateDirectory, root's, 0700, so root may create the file here).
+      ROLL_LOCK=/var/lib/research-vm-roll/roll.lock
       PENDING_NOTIFY_S=86400
       RESEARCH_VM_KEY=${config.age.secrets.research-agent-host-key.path}
       HOST_PUB=/var/lib/research-agent/vm-ssh/ssh_host_ed25519_key.pub
@@ -118,12 +122,18 @@ let
         if [ -e "$OWN" ]; then rm -f "$MARKER" "$OWN"; fi
       }
 
-      # ---- slots
+      # ---- roll lock and slots
       FDS=()
+      ROLL_FD=""
+      # The slots, then the roll lock: the next roll starts on free slots.
       release_all() {
         local fd
         for fd in "''${FDS[@]}"; do exec {fd}<&-; done
         FDS=()
+        if [ -n "$ROLL_FD" ]; then
+          exec {ROLL_FD}<&-
+          ROLL_FD=""
+        fi
       }
       cleanup() { unmark; release_all; }
       trap cleanup EXIT
@@ -171,7 +181,12 @@ let
         done
       }
 
-      # Every slot, probe first: holding slots while a long run finishes
+      # The roll lock first: two rolls at once (one switch changes both
+      # guests) would take the slots in different orders, each holding one
+      # while it waits for the other's: no capacity for calls until a
+      # deadline, and a roll deferred. With it, the second roll waits
+      # holding no slot until the first has released.
+      # Then every slot, probe first: holding slots while a long run finishes
       # would cut the capacity left to queued calls for the whole wait.
       #   1. probe each slot (LOCK_NB); all free: hold them all;
       #   2. one busy: give back what the probe took and block on that one
@@ -179,12 +194,29 @@ let
       #   3. once it is won, keep it and take the rest in order, keeping
       #      each one won while waiting for the next (a call may have taken
       #      one during step 2; it is a short wait behind it).
-      # Bounded: one deadline, SLOT_WAIT s from the start, covers steps 2
-      # and 3. Returns 1 past it (the caller gives every slot back and
-      # defers), so queued calls never wait behind a long run AND the roll.
+      # Bounded: one deadline, SLOT_WAIT s from the start, covers the roll
+      # lock and steps 2 and 3. Returns 1 past it (the caller gives the lock
+      # and every slot back and defers, DRAIN_WHY saying why), so queued
+      # calls never wait behind a long run AND the roll.
+      DRAIN_WHY=""
       acquire_all() {
-        local i busy=""
+        local i busy="" left
         DEADLINE=$(( $(date +%s) + SLOT_WAIT ))
+        DRAIN_WHY="a run held a slot for ''${SLOT_WAIT}s"
+        exec {ROLL_FD}>>"$ROLL_LOCK" || config_error "cannot open the roll lock $ROLL_LOCK"
+        if ! flock -n -x "$ROLL_FD"; then
+          log "waiting for the roll lock (another roll holds it; no slot taken)"
+          while :; do
+            left=$(( DEADLINE - $(date +%s) ))
+            if [ "$left" -le 0 ]; then
+              log "the roll lock still held by another roll after ''${SLOT_WAIT}s"
+              DRAIN_WHY="another roll held the roll lock for ''${SLOT_WAIT}s"
+              return 1
+            fi
+            flock -x -w "$(( left < 60 ? left : 60 ))" "$ROLL_FD" && break
+            log "still waiting for the roll lock"
+          done
+        fi
         for ((i = 0; i < SLOTS; i++)); do
           open_slot "$LOCK_DIR/agent.lock.$i"
           FDS+=("$SLOT_FD")
@@ -436,7 +468,7 @@ let
         # Before the drain (no slot taken for a roll that cannot happen),
         # and again with every slot held (what is booted is decided now).
         if [ "$inst" = research-agent ] && ! scraper_reached; then defer "$GATE"; fi
-        if ! acquire_all; then defer "a run held a slot for ''${SLOT_WAIT}s"; fi
+        if ! acquire_all; then defer "$DRAIN_WHY"; fi
         if [ "$inst" = research-agent ] && ! scraper_reached; then defer "$GATE"; fi
         if [ "$inst" = scraper ] && ! scraper_idle; then defer "the scraper reported work for ''${QUIET}s"; fi
         roll
@@ -673,8 +705,9 @@ in
         default = 600;
         description = ''
           How long the roll waits for slots runs still hold: one budget,
-          counted from the start of the drain, for the wait on the first
-          busy slot (holding none) and on the rest (keeping those won).
+          counted from the start of the drain, for the wait on the other
+          roll's lock (holding nothing), on the first busy slot (holding
+          none) and on the rest (keeping those won).
           Past it every slot goes back and the roll defers (exit 0,
           retried after scraperQuietSeconds).
         '';
