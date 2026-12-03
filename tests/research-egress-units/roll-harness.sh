@@ -105,6 +105,7 @@ ws() {
   fi
   : > "$FS/lock/agent.lock.0"
   : > "$FS/lock/agent.lock.1"
+  : > "$FS/lock/agent.lock.gate"
   echo active > "$W/vmstate"
   echo ok > "$W/restart-plan"
   echo unreachable > "$W/health-pre"
@@ -121,6 +122,10 @@ case "\$*" in
   "reset-failed microvm@$INST.service")
     if [ "\$(cat "$W/vmstate")" = failed ]; then echo inactive > "$W/vmstate"; fi ;;
   "restart microvm@$INST.service")
+    # What the roll holds at the restart (a new open conflicts with its locks).
+    for l in gate 0 1; do
+      if flock -n "$FS/lock/agent.lock.\$l" true; then echo "\$l free"; else echo "\$l held"; fi
+    done > "$W/at-restart"
     n=\$(grep -c "^systemctl restart microvm@" "$W/calls.log")
     w=\$(sed -n "\${n}p" "$W/restart-plan"); [ -n "\$w" ] || w=\$(tail -n 1 "$W/restart-plan")
     if [ "\$w" = ok ]; then echo active > "$W/vmstate"; : > "$W/up"; exit 0; fi
@@ -387,3 +392,235 @@ logs "not needed: booted == current" || fail "a-kick-idle: precondition: nothing
 grep -qx "systemctl start --no-block research-vm-roll@research-agent.service" "$W/calls.log" \
   || fail "a-kick-idle: a scraper run with nothing to do did not start the research roll"
 echo "a-kick: the scraper's roll starts the research roll: ok"
+
+# ---- Drain gate: agent.lock.gate, taken before slot 0 -------------------
+#
+# A gate-aware research server (research-agent #52) admits a call only under
+# LOCK_SH|LOCK_NB on the gate, so the roll's exclusive hold stops new
+# admissions while it drains; a slot-only (older) server ignores it and the
+# slots alone still bound the roll. The gate's wait counts against the same
+# SLOT_WAIT deadline as the slots.
+
+gate_held() { ! flock -n "$FS/lock/agent.lock.gate" true; }
+
+# bg_roll [timeout]: start the roll in the background as its own process
+# group (timeout(1) makes itself the group leader), so a kill reaches the
+# roll and every child it forked, as systemd's control-group stop does.
+bg_roll() {
+  timeout "${1:-60}" bash "$W/roll" "$INST" > "$W/out.log" 2>&1 &
+  ROLL=$!
+  local pgrp _
+  # timeout(1) calls setpgid once it runs, not at the fork.
+  for _ in $(seq 100); do
+    pgrp=$(cut -d' ' -f5 "/proc/$ROLL/stat" 2>/dev/null || true)
+    [ "$pgrp" = "$ROLL" ] && break
+    "$REALSLEEP" 0.02
+  done
+  [ "$pgrp" = "$ROLL" ] || fail "$CASE: precondition: the background roll is not its own process group ($pgrp != $ROLL)"
+}
+# wait_log <text>: up to 10 s for the roll to log <text>.
+wait_log() {
+  local _
+  for _ in $(seq 200); do logs "$1" && return 0; "$REALSLEEP" 0.05; done
+  fail "$CASE: the roll never logged '$1'"
+}
+# hold_until <lockfile> <flag>: a run holding <lockfile> until <flag> exists.
+hold_until() {
+  flock -x "$1" bash -c "until [ -e '$2' ]; do '$REALSLEEP' 0.05; done" &
+  HOLDER=$!
+  for _ in $(seq 100); do ! flock -n "$1" true && return 0; "$REALSLEEP" 0.05; done
+  fail "$CASE: precondition: could not hold $1"
+}
+at_restart() { grep -qx "$1" "$W/at-restart" 2>/dev/null; }
+
+# The gate before slot 0: while another holder has the gate, the roll takes
+# no slot and restarts nothing; once it is free, the roll drains and rolls.
+CASE=gate-first
+ws "$CASE" research-agent
+set_var "$W/roll" SLOT_WAIT 20
+hold_until "$FS/lock/agent.lock.gate" "$W/release-gate"
+bg_roll
+"$REALSLEEP" 1
+[ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "$CASE: rolled while another held the drain gate"
+held 0 && fail "$CASE: took slot 0 before the drain gate"
+held 1 && fail "$CASE: took slot 1 before the drain gate"
+touch "$W/release-gate"; wait "$HOLDER"
+wait "$ROLL"; RC=$?
+[ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+[ "$(calls "restart microvm@research-agent.service")" = 1 ] || fail "$CASE: did not roll once the gate was free"
+at_restart "gate held" && at_restart "0 held" && at_restart "1 held" || fail "$CASE: at the restart the roll must hold the gate and every slot: $(cat "$W/at-restart" 2>/dev/null)"
+gate_held && fail "$CASE: the gate is still held after the roll"
+echo "$CASE: no slot before the gate; rolled once it was free: ok"
+
+# Normal exit: the gate is held through the restart and released after.
+CASE=gate-exit
+ws "$CASE" research-agent
+run_roll
+[ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+at_restart "gate held" || fail "$CASE: the gate was not held at the restart: $(cat "$W/at-restart" 2>/dev/null)"
+gate_held && fail "$CASE: the gate is still held after a completed roll"
+held 0 || held 1 && fail "$CASE: a slot is still held after a completed roll"
+echo "$CASE: held through the restart, released at exit: ok"
+
+# Defer: a run holds slot 1 past SLOT_WAIT; the roll held the gate and slot 0
+# while it waited, and gives both back when it defers.
+CASE=gate-defer
+ws "$CASE" research-agent
+set_var "$W/roll" SLOT_WAIT 3
+hold_until "$FS/lock/agent.lock.1" "$W/release-1"
+bg_roll
+wait_log "waiting for slot 1"
+gate_held || fail "$CASE: the gate is not held while the roll waits for slot 1"
+wait "$ROLL"; RC=$?
+touch "$W/release-1"; wait "$HOLDER"
+[ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+logs "deferred; every slot released" || fail "$CASE: did not defer"
+gate_held && fail "$CASE: the gate is still held after a deferral"
+held 0 && fail "$CASE: slot 0 is still held after a deferral"
+echo "$CASE: released on defer: ok"
+
+# Kill (SIGTERM and SIGKILL to the whole group, as a systemd stop): the gate
+# and every slot come back while a run still holds slot 1.
+for sig in TERM KILL; do
+  CASE=gate-kill-$sig
+  ws "$CASE" research-agent
+  set_var "$W/roll" SLOT_WAIT 30
+  hold_until "$FS/lock/agent.lock.1" "$W/release-1"
+  bg_roll
+  wait_log "waiting for slot 1"
+  gate_held && held 0 || fail "$CASE: precondition: the roll must hold the gate and slot 0 while it waits"
+  kill -s "$sig" -- "-$ROLL"
+  wait "$ROLL"
+  gate_held && fail "$CASE: the gate is still held after SIG$sig"
+  held 0 && fail "$CASE: slot 0 is still held after SIG$sig"
+  held 1 || fail "$CASE: precondition: the run's slot 1 must survive the roll's kill"
+  touch "$W/release-1"; wait "$HOLDER"
+  echo "$CASE: released on SIG$sig: ok"
+done
+
+# One budget: the gate's wait and the slots' share SLOT_WAIT. The gate is
+# held 2 s, then slot 1 for good; SLOT_WAIT 4 defers ~4 s after the start
+# (two separate budgets would take 2 + 4 = 6 s or more).
+CASE=gate-budget
+ws "$CASE" research-agent
+set_var "$W/roll" SLOT_WAIT 4
+flock -x "$FS/lock/agent.lock.gate" "$REALSLEEP" 2 &
+gholder=$!
+for _ in $(seq 100); do gate_held && break; "$REALSLEEP" 0.05; done
+hold_until "$FS/lock/agent.lock.1" "$W/release-1"
+run_roll
+wait "$gholder"
+touch "$W/release-1"; wait "$HOLDER"
+[ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+logs "waiting for the drain gate" || fail "$CASE: precondition: the roll must have waited for the gate"
+logs "slot 1 still held by a run after 4s" || fail "$CASE: no bounded slot-wait notice"
+[ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "$CASE: restarted without every slot"
+[ "$ELAPSED" -le 5 ] || fail "$CASE: took ${ELAPSED}s: the gate's wait must count against the 4 s SLOT_WAIT, not add to it"
+gate_held && fail "$CASE: the gate is still held after a deferral"
+echo "$CASE: one ${ELAPSED}s budget for gate and slots: ok"
+
+# The gate held past SLOT_WAIT (another roll): defer holding nothing.
+CASE=gate-wait
+ws "$CASE" research-agent
+hold_until "$FS/lock/agent.lock.gate" "$W/release-gate"
+run_roll
+touch "$W/release-gate"; wait "$HOLDER"
+[ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+[ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "$CASE: rolled without the gate"
+logs "drain gate still held after 2s" || fail "$CASE: no bounded gate-wait notice"
+logs "deferred; every slot released" || fail "$CASE: did not defer"
+logs "holding slot" && fail "$CASE: took a slot without the gate"
+[ "$(calls "restart research-vm-roll-retry-research-agent.timer")" = 1 ] || fail "$CASE: retry timer not armed"
+[ "$ELAPSED" -le 6 ] || fail "$CASE: took ${ELAPSED}s against a 2 s SLOT_WAIT"
+echo "$CASE: deferred in ${ELAPSED}s: ok"
+
+# The gate file is jonathan's (tmpfiles); never created or followed by root.
+CASE=gate-missing
+ws "$CASE" research-agent
+rm "$FS/lock/agent.lock.gate"
+run_roll
+[ "$RC" = 1 ] || fail "$CASE: a missing gate file must be a configuration error (exit 1), got rc=$RC"
+[ -e "$FS/lock/agent.lock.gate" ] && fail "$CASE: the roll created the gate file"
+[ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "$CASE: rolled without the gate"
+[ -s "$FS/run/notify/roll-research-agent" ] || fail "$CASE: no notification written"
+logs "agent.lock.gate" || fail "$CASE: the error does not name the gate file"
+held 0 || held 1 && fail "$CASE: a slot is still held"
+echo "$CASE: configuration error, not created: ok"
+
+CASE=gate-symlink
+ws "$CASE" research-agent
+rm "$FS/lock/agent.lock.gate"
+: > "$FS/lock/elsewhere"
+ln -s "$FS/lock/elsewhere" "$FS/lock/agent.lock.gate"
+run_roll
+[ "$RC" = 1 ] || fail "$CASE: a symlinked gate file must be a configuration error (exit 1), got rc=$RC"
+[ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "$CASE: rolled through a symlinked gate"
+echo "$CASE: configuration error: ok"
+
+# ---- The roll drains against both server generations --------------------
+
+# start_server slots|gate: a research server's admission loop over the two
+# slots, a 0.05 s tick and 0.3 s runs. `slots` (pre-#52): LOCK_NB on each
+# slot. `gate` (#52): only under LOCK_SH|LOCK_NB on the gate, dropped once a
+# slot is won; a held gate is a refusal. Each admission is logged while the
+# gate is still held shared, so it happens before any exclusive gate holder.
+start_server() {
+  cat > "$W/server.sh" <<STUB
+mode=\$1
+while [ ! -e "$W/stop" ]; do
+  won=""
+  exec {g}<"$FS/lock/agent.lock.gate"
+  if [ "\$mode" = slots ] || flock -n -s "\$g"; then
+    for i in 0 1; do
+      exec {s}<"$FS/lock/agent.lock.\$i"
+      if flock -n -x "\$s"; then won=\$i; break; fi
+      exec {s}<&-
+    done
+    [ -n "\$won" ] && echo "\$won" >> "$W/admissions"
+  else
+    echo refused >> "$W/refusals"
+  fi
+  exec {g}<&-
+  if [ -n "\$won" ]; then "$REALSLEEP" 0.3; exec {s}<&-; fi
+  "$REALSLEEP" 0.05
+done
+STUB
+  : > "$W/admissions"
+  : > "$W/refusals"
+  bash "$W/server.sh" "$1" &
+  SERVER=$!
+  for _ in $(seq 100); do [ -s "$W/admissions" ] && return 0; "$REALSLEEP" 0.05; done
+  fail "$CASE: precondition: the stub server admitted nothing"
+}
+admitted() { wc -l < "$W/admissions"; }
+
+# A long run holds slot 0; the server cycles short runs on slot 1. The roll
+# waits for slot 0, then drains slot 1 and rolls.
+for mode in slots gate; do
+  CASE=drain-$mode
+  ws "$CASE" research-agent
+  set_var "$W/roll" SLOT_WAIT 20
+  hold_until "$FS/lock/agent.lock.0" "$W/release-0"
+  start_server "$mode"
+  bg_roll
+  wait_log "waiting for slot 0"
+  n0=$(admitted)
+  "$REALSLEEP" 1
+  n1=$(admitted)
+  if [ "$mode" = gate ]; then
+    [ "$n1" = "$n0" ] || fail "$CASE: the gate-aware server admitted $((n1 - n0)) run(s) while the roll held the gate"
+    [ -s "$W/refusals" ] || fail "$CASE: the gate-aware server was never refused"
+  else
+    [ "$n1" -gt "$n0" ] || fail "$CASE: precondition: a slot-only server ignores the gate and keeps serving slot 1"
+  fi
+  touch "$W/release-0"; wait "$HOLDER"
+  wait "$ROLL"; RC=$?
+  [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+  [ "$(calls "restart microvm@research-agent.service")" = 1 ] || fail "$CASE: did not drain and roll"
+  at_restart "gate held" && at_restart "0 held" && at_restart "1 held" || fail "$CASE: at the restart the roll must hold the gate and every slot: $(cat "$W/at-restart" 2>/dev/null)"
+  n2=$(admitted)
+  for _ in $(seq 100); do [ "$(admitted)" -gt "$n2" ] && break; "$REALSLEEP" 0.05; done
+  [ "$(admitted)" -gt "$n2" ] || fail "$CASE: the server admitted nothing after the roll released"
+  touch "$W/stop"; wait "$SERVER"
+  echo "$CASE: drained ($mode server: $((n1 - n0)) admission(s) in 1 s of the drain): ok"
+done

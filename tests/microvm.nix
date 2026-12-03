@@ -954,12 +954,14 @@ pkgs.testers.runNixOSTest {
     # The MCP opens them O_CREAT|O_RDWR 0600 (research-agent
     # mcp_server/server.py); a root-created one makes that open EACCES and
     # fails every research call.
-    for i in range(SLOTS):
-        st = workstation.succeed(f"stat -c '%a %U' {LOCKS}/agent.lock.{i}").strip()
-        assert st == "600 jonathan", f"agent.lock.{i}: expected '600 jonathan', got {st!r}"
+    # The drain gate the roll takes before slot 0 likewise (the MCP opens
+    # it O_CREAT too).
+    for name in [f"agent.lock.{i}" for i in range(SLOTS)] + ["agent.lock.gate"]:
+        st = workstation.succeed(f"stat -c '%a %U' {LOCKS}/{name}").strip()
+        assert st == "600 jonathan", f"{name}: expected '600 jonathan', got {st!r}"
         workstation.succeed(as_jonathan(
             "${pkgs.python3}/bin/python3 -c "
-            f"\"import os; os.close(os.open('{LOCKS}/agent.lock.{i}', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600))\""
+            f"\"import os; os.close(os.open('{LOCKS}/{name}', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600))\""
         ))
     st = workstation.succeed(f"stat -c '%U' {LOCKS} /home/jonathan/.cache").split()
     assert st == ["jonathan", "jonathan"], f"slot dir chain must stay jonathan's: {st}"
