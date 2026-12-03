@@ -954,14 +954,12 @@ pkgs.testers.runNixOSTest {
     # The MCP opens them O_CREAT|O_RDWR 0600 (research-agent
     # mcp_server/server.py); a root-created one makes that open EACCES and
     # fails every research call.
-    # The drain gate the roll takes before slot 0 likewise (the MCP opens
-    # it O_CREAT too).
-    for name in [f"agent.lock.{i}" for i in range(SLOTS)] + ["agent.lock.gate"]:
-        st = workstation.succeed(f"stat -c '%a %U' {LOCKS}/{name}").strip()
-        assert st == "600 jonathan", f"{name}: expected '600 jonathan', got {st!r}"
+    for i in range(SLOTS):
+        st = workstation.succeed(f"stat -c '%a %U' {LOCKS}/agent.lock.{i}").strip()
+        assert st == "600 jonathan", f"agent.lock.{i}: expected '600 jonathan', got {st!r}"
         workstation.succeed(as_jonathan(
             "${pkgs.python3}/bin/python3 -c "
-            f"\"import os; os.close(os.open('{LOCKS}/{name}', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600))\""
+            f"\"import os; os.close(os.open('{LOCKS}/agent.lock.{i}', os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600))\""
         ))
     st = workstation.succeed(f"stat -c '%U' {LOCKS} /home/jonathan/.cache").split()
     assert st == ["jonathan", "jonathan"], f"slot dir chain must stay jonathan's: {st}"
@@ -1065,8 +1063,8 @@ pkgs.testers.runNixOSTest {
     workstation.succeed(f"mv {LOCKS}/aside {LOCKS}/agent.lock.1")
     workstation.succeed("systemctl reset-failed research-vm-roll@scraper.service")
 
-    # 3. A busy slot is waited for while the slots already won are HELD
-    #    (never release-and-retry), and the scraper restarts only once its
+    # 3. A busy slot is waited for holding NO slot (probe first: the
+    #    others keep serving calls), and the scraper restarts only once its
     #    own /health reports idle. While it is not idle, the roll waits at
     #    most scraperQuietSeconds (10 s here), then releases every slot and
     #    EXITS 0 (deferred); the retry timer tries again later.
@@ -1097,7 +1095,7 @@ pkgs.testers.runNixOSTest {
     workstation.wait_until_fails(as_jonathan(f"flock -n -x {LOCKS}/agent.lock.1 true"))
     workstation.succeed("systemctl start research-vm-roll@scraper.service")
     workstation.wait_until_succeeds("journalctl -u research-vm-roll@scraper.service -o cat | grep -q 'waiting for slot 1'")
-    assert not slot_free(0), "roll must hold slot 0 while it waits for slot 1"
+    assert slot_free(0), "roll must hold no slot while it waits for slot 1 (slot 0 keeps serving)"
     workstation.succeed("test ! -e /run/research-agent/rolling")
     before = deferrals()
     workstation.succeed("systemctl stop hold-slot-1.service")

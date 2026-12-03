@@ -33,9 +33,9 @@
 #               scraper ignores (ungated, as before the switchover).
 #               vm-egress-switchover T7 drives it. G3 refuses broker-only
 #               until the scraper runs current code;
-#   2. drain:   flock the drain gate (agent.lock.gate: a gate-aware MCP
-#               admits no new call while it is held), then every research
-#               slot, keeping each one won while it waits for the next
+#   2. drain:   flock every research slot, probe first: all free, hold
+#               them; one busy, wait for it holding none (the others keep
+#               serving), then keep it and take the rest in order
 #               (research() callers poll their slot for up to 1800 s, so held
 #               slots delay calls, never fail them), for at most
 #               slotWaitSeconds in all; the scraper additionally waits
@@ -53,7 +53,7 @@
 #               a start that leaves the unit failed or inactive is
 #               reset-failed and restarted, with back-off;
 #   5. ready:   research VM: sshd answers for `agent`; scraper: /health ok;
-#   6. release: marker, slots, then the gate.
+#   6. release: marker and slots.
 # Every run also points /nix/var/nix/gcroots/research-vm-<vm>-booted-src at
 # the store path the BOOTED guest mounts: its runner names the share source
 # with the store context dropped, so once a bump's switch has moved the
@@ -118,20 +118,12 @@ let
         if [ -e "$OWN" ]; then rm -f "$MARKER" "$OWN"; fi
       }
 
-      # ---- drain gate and slots
+      # ---- slots
       FDS=()
-      DRAIN_FD=""
-      # The slots first, then the gate: a gate-aware server can be admitted
-      # only once both are back, and none waits on a free gate in front of
-      # slots the roll still holds.
       release_all() {
         local fd
         for fd in "''${FDS[@]}"; do exec {fd}<&-; done
         FDS=()
-        if [ -n "$DRAIN_FD" ]; then
-          exec {DRAIN_FD}<&-
-          DRAIN_FD=""
-        fi
       }
       cleanup() { unmark; release_all; }
       trap cleanup EXIT
@@ -142,79 +134,80 @@ let
         exit 1
       }
 
-      # open_lock <kind> <file>: open one of jonathan's lock files into
-      # LOCK_FD. Never create one: whoever creates it owns it, and the
-      # MCP's O_RDWR open of a root-owned 0600 file fails EACCES — every
-      # research call would fail. systemd-tmpfiles creates them owned by
-      # jonathan; a missing one is a configuration error.
-      LOCK_FD=""
-      open_lock() {
-        local kind=$1 f=$2 real owner
+      # open_slot <file>: open one of jonathan's slot files into SLOT_FD.
+      # Never create one: whoever creates it owns it, and the MCP's O_RDWR
+      # open of a root-owned 0600 file fails EACCES — every research call
+      # would fail. systemd-tmpfiles creates them owned by jonathan; a
+      # missing one is a configuration error.
+      SLOT_FD=""
+      open_slot() {
+        local f=$1 real owner
         if [ -L "$f" ] || [ ! -f "$f" ]; then
-          config_error "$kind file $f is missing or not a regular file (systemd-tmpfiles creates it, owned by jonathan); not creating it as root"
+          config_error "slot file $f is missing or not a regular file (systemd-tmpfiles creates it, owned by jonathan); not creating it as root"
         fi
         # O_RDONLY, no O_CREAT: flock needs no write access.
-        exec {LOCK_FD}<"$f" || config_error "cannot open $kind file $f"
+        exec {SLOT_FD}<"$f" || config_error "cannot open slot file $f"
         # Check what was actually opened, not the name: a swapped-in
         # symlink would have been followed by the open.
-        real=$(readlink "/proc/$$/fd/$LOCK_FD")
-        owner=$(stat -L -c %U "/proc/$$/fd/$LOCK_FD")
+        real=$(readlink "/proc/$$/fd/$SLOT_FD")
+        owner=$(stat -L -c %U "/proc/$$/fd/$SLOT_FD")
         if [ "$real" != "$f" ] || [ "$owner" != jonathan ]; then
-          config_error "$kind file $f resolves to $real owned by $owner; expected jonathan's own file"
+          config_error "slot file $f resolves to $real owned by $owner; expected jonathan's own file"
         fi
       }
 
-      # The drain gate, then every slot, in order, keeping each one won
-      # while waiting for the next. A gate-aware MCP admits a call only
-      # under a shared, non-blocking lock on the gate, so holding it
-      # exclusively stops new admissions: the roll waits only for runs
-      # already in flight. An MCP that ignores the gate is still bounded by
-      # the slots. Another roll holds the gate exclusively for its whole
-      # run; an MCP holds it shared only for one admission attempt.
-      # Bounded: one deadline, SLOT_WAIT s from the start, covers the gate
-      # and every slot (not one budget each: the caps' sum asserted below
-      # stays the longest a queued call waits). Returns 1 past it (the
-      # caller gives everything back and defers, DRAIN_WHY saying why), so
-      # queued calls never wait behind a long run AND the roll.
-      DRAIN_WHY=""
-      acquire_all() {
-        local i fd deadline left
-        deadline=$(( $(date +%s) + SLOT_WAIT ))
-        open_lock gate "$LOCK_DIR/agent.lock.gate"
-        DRAIN_FD=$LOCK_FD
-        if ! flock -n -x "$DRAIN_FD"; then
-          log "waiting for the drain gate (another roll, or an MCP admitting a call, holds it; no slot taken)"
-          while :; do
-            left=$(( deadline - $(date +%s) ))
-            if [ "$left" -le 0 ]; then
-              log "the drain gate still held after ''${SLOT_WAIT}s"
-              DRAIN_WHY="the drain gate was held for ''${SLOT_WAIT}s"
-              return 1
-            fi
-            flock -x -w "$(( left < 60 ? left : 60 ))" "$DRAIN_FD" && break
-            log "still waiting for the drain gate"
-          done
-        fi
-        log "holding the drain gate"
-        for ((i = 0; i < SLOTS; i++)); do
-          open_lock slot "$LOCK_DIR/agent.lock.$i"
-          fd=$LOCK_FD
-          FDS+=("$fd")
-          if ! flock -n -x "$fd"; then
-            log "waiting for slot $i (a run holds it; keeping slots 0..$((i - 1)))"
-            while :; do
-              left=$(( deadline - $(date +%s) ))
-              if [ "$left" -le 0 ]; then
-                log "slot $i still held by a run after ''${SLOT_WAIT}s"
-                DRAIN_WHY="a run held a slot for ''${SLOT_WAIT}s"
-                return 1
-              fi
-              flock -x -w "$(( left < 60 ? left : 60 ))" "$fd" && break
-              log "still waiting for slot $i"
-            done
+      # wait_slot <i>: block on slot i until DEADLINE; 1 past it.
+      DEADLINE=0
+      wait_slot() {
+        local i=$1 left
+        while :; do
+          left=$(( DEADLINE - $(date +%s) ))
+          if [ "$left" -le 0 ]; then
+            log "slot $i still held by a run after ''${SLOT_WAIT}s"
+            return 1
           fi
-          log "holding slot $i"
+          flock -x -w "$(( left < 60 ? left : 60 ))" "''${FDS[$i]}" && return 0
+          log "still waiting for slot $i"
         done
+      }
+
+      # Every slot, probe first: holding slots while a long run finishes
+      # would cut the capacity left to queued calls for the whole wait.
+      #   1. probe each slot (LOCK_NB); all free: hold them all;
+      #   2. one busy: give back what the probe took and block on that one
+      #      HOLDING NOTHING, so the other slots keep serving (N-1);
+      #   3. once it is won, keep it and take the rest in order, keeping
+      #      each one won while waiting for the next (a call may have taken
+      #      one during step 2; it is a short wait behind it).
+      # Bounded: one deadline, SLOT_WAIT s from the start, covers steps 2
+      # and 3. Returns 1 past it (the caller gives every slot back and
+      # defers), so queued calls never wait behind a long run AND the roll.
+      acquire_all() {
+        local i busy=""
+        DEADLINE=$(( $(date +%s) + SLOT_WAIT ))
+        for ((i = 0; i < SLOTS; i++)); do
+          open_slot "$LOCK_DIR/agent.lock.$i"
+          FDS+=("$SLOT_FD")
+        done
+        for ((i = 0; i < SLOTS; i++)); do
+          if ! flock -n -x "''${FDS[$i]}"; then busy=$i; break; fi
+        done
+        if [ -n "$busy" ]; then
+          for ((i = 0; i < busy; i++)); do flock -u "''${FDS[$i]}"; done
+          log "waiting for slot $busy (a run holds it; holding no slot meanwhile, the others keep serving)"
+          wait_slot "$busy" || return 1
+          log "holding slot $busy"
+          for ((i = 0; i < SLOTS; i++)); do
+            [ "$i" -eq "$busy" ] && continue
+            if ! flock -n -x "''${FDS[$i]}"; then
+              log "waiting for slot $i (a run holds it; keeping the slots won)"
+              wait_slot "$i" || return 1
+            fi
+            log "holding slot $i"
+          done
+          return 0
+        fi
+        for ((i = 0; i < SLOTS; i++)); do log "holding slot $i"; done
       }
 
       # ---- state probes
@@ -443,7 +436,7 @@ let
         # Before the drain (no slot taken for a roll that cannot happen),
         # and again with every slot held (what is booted is decided now).
         if [ "$inst" = research-agent ] && ! scraper_reached; then defer "$GATE"; fi
-        if ! acquire_all; then defer "$DRAIN_WHY"; fi
+        if ! acquire_all; then defer "a run held a slot for ''${SLOT_WAIT}s"; fi
         if [ "$inst" = research-agent ] && ! scraper_reached; then defer "$GATE"; fi
         if [ "$inst" = scraper ] && ! scraper_idle; then defer "the scraper reported work for ''${QUIET}s"; fi
         roll
@@ -679,11 +672,11 @@ in
         type = lib.types.ints.positive;
         default = 600;
         description = ''
-          How long the roll waits for the drain gate and the slots runs
-          still hold, keeping what it already won: one budget for both,
-          counted from the start of the drain. Past it the gate and every
-          slot go back and the roll defers (exit 0, retried after
-          scraperQuietSeconds).
+          How long the roll waits for slots runs still hold: one budget,
+          counted from the start of the drain, for the wait on the first
+          busy slot (holding none) and on the rest (keeping those won).
+          Past it every slot goes back and the roll defers (exit 0,
+          retried after scraperQuietSeconds).
         '';
       };
       readyTimeoutSeconds = lib.mkOption {
@@ -728,16 +721,15 @@ in
 
     environment.systemPackages = [ protocheck ];
 
-    # The slot files and the drain gate, owned by jonathan (see open_lock
-    # above; the MCP also creates the gate itself, O_CREAT). `d` on the
+    # The slot files, owned by jonathan (see open_slot above). `d` on the
     # two dirs keeps the chain jonathan's on a fresh host instead of
     # letting tmpfiles create a missing parent as root; the modes are what
     # the live host already has.
     systemd.tmpfiles.rules = [
       "d /home/jonathan/.cache 0755 jonathan users -"
       "d ${lockDir} 0700 jonathan users -"
-    ] ++ map (n: "f ${lockDir}/agent.lock.${n} 0600 jonathan users -")
-      ([ "gate" ] ++ map toString (lib.range 0 (cfg.slots - 1)));
+    ] ++ map (i: "f ${lockDir}/agent.lock.${toString i} 0600 jonathan users -")
+      (lib.range 0 (cfg.slots - 1));
 
     microvm.vms = lib.genAttrs vms (_: { restartIfChanged = false; });
 

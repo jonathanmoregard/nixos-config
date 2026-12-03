@@ -18,12 +18,11 @@
 #     roll give every slot back and defer. The research VM rolls only onto
 #     code the scraper already runs (checked before the drain and with
 #     every slot held, fail closed), and every scraper roll run that ends
-#     starts the research roll. The drain gate (agent.lock.gate) is taken
-#     before slot 0 and given back on a roll, a deferral and a kill; its
-#     wait and the slots' share one slotWaitSeconds; a missing or symlinked
-#     gate file is a configuration error; and the roll drains against a
-#     slot-only (pre-#52) server and a gate-aware one, which it keeps from
-#     admitting new calls while it drains.
+#     starts the research roll. The drain probes first: with a slot busy
+#     the roll holds none while it waits for it (calls keep the others),
+#     then keeps it and takes the rest; one slotWaitSeconds bounds both
+#     waits; a kill or deferral gives every slot back; and the roll drains
+#     against a slot-only server cycling short runs.
 #   G3 (g3-harness.sh): the installed research-mcp-protocheck refuses
 #     while the scraper's booted code is not its current code.
 #
