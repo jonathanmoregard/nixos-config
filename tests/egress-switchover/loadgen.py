@@ -93,6 +93,13 @@ def main() -> None:
     except ImportError:
         artifact_gate = None
     unavailable = getattr(server, "_BrokerUnavailable", None)
+    # Admission generation (research-agent#52). `fifo`: callers queue and
+    # are admitted in arrival order. `polling` (research-agent-old): each
+    # waiter polls the slots with a backoff growing to 5 s, so it loses to
+    # any caller polling faster, and a worker that frees a slot takes it
+    # back within milliseconds, faster than a FIFO head's 0.1 s tick.
+    fifo = hasattr(server, "_vm_enqueue")
+    Path(f"/var/log/switchover/{args.name}.admission").write_text("fifo\n" if fifo else "polling\n")
     # Old code only (research-agent-old, main HEAD before the switch: no
     # `_BrokerUnavailable`): warm the static-secret cache single-threaded.
     # Its `_secrets()` snapshots SECRETS_CACHE and then skips every name
@@ -109,16 +116,18 @@ def main() -> None:
     counter = itertools.count()
     inflight = [0]
     inflight_path = Path(f"/var/log/switchover/{args.name}.inflight")
-    # TEMPORARY, remove when research-agent#52 (slot admission order) lands.
-    # Request priority. `_vm_lock` polls non-blocking flocks with a backoff
-    # that grows to 5 s, so the longest waiter sleeps longest, and a worker
-    # that just released a slot re-enters at 0.5 s and takes it back. With
-    # the workers saturating both slots, a one-off request starved for the
-    # whole 900 s (b8 T2b: t2b-long never registered with the broker while
-    # 281 broker runs did). While a request waits for its slot it holds
-    # `hold.<mcp>.<req>`; every MCP's workers start no new call meanwhile,
-    # so only the pollers already waiting can overtake it.
+    # Request priority, only where a `polling` (pre-#52) process takes part:
+    # its waiters back off to 5 s and its workers re-take a freed slot at
+    # once, so a one-off request starved for the whole 900 s against
+    # saturating workers (b8 T2b: t2b-long never registered with the broker
+    # while 281 broker runs did). While a request waits for its slot it
+    # holds a hold file. A `polling` MCP's request holds `hold.all.*`: every
+    # MCP's workers start no new call meanwhile. A `fifo` MCP's request
+    # holds `hold.polling.*`: only `polling` workers stand down, and the
+    # `fifo` ones keep running, since the queue already orders the request
+    # among them (#52), so the step runs under load.
     logd = out_path.parent
+    hold_scope = "polling" if fifo else "all"
 
     def track(delta: int) -> None:
         with out_lock:
@@ -159,7 +168,7 @@ def main() -> None:
             # The run id, so the testScript can follow this run in the
             # broker's log (its `run=` is this id).
             (logd / f"req.{req}.rid").write_text(rid + "\n")
-            hold = logd / f"hold.{args.name}.{req}"
+            hold = logd / f"hold.{hold_scope}.{args.name}.{req}"
             hold.touch()
         track(1)
         bump("attempted")
@@ -222,13 +231,10 @@ def main() -> None:
 
     def worker(i: int) -> None:
         while True:
-            # `hold.*`: TEMPORARY, remove with the request hold (#52). The
-            # glob is UNSCOPED on purpose: any MCP's hold or driven request
-            # idles EVERY MCP's workers, so the steps that use one (T3, T5b,
-            # W3, T6c, T2c, T2d, every req) run without background load and
-            # measure no zero-downtime under load. The day #52 lands, scope
-            # it to this MCP (`hold.{args.name}.*`) or drop it.
-            if (CTL / f"{args.name}.pause").exists() or any(logd.glob("hold.*")):
+            # Holds (see the request priority above, and the testScript's
+            # pause()): a `polling` worker stands down for any hold, a
+            # `fifo` worker only for `hold.all.*` (a `polling` caller waiting).
+            if (CTL / f"{args.name}.pause").exists() or any(logd.glob("hold.*" if not fifo else "hold.all.*")):
                 time.sleep(0.5)
                 continue
             n = next(counter)

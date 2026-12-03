@@ -141,7 +141,7 @@ def wait_ok(step, n, mcp=None, mode=None, timeout=900, starve_s=None):
                     state = host.succeed("grep -H . /var/log/switchover/*.inflight "
                                          "/var/log/switchover/*.progress || true").strip()
                     raise AssertionError(
-                        f"{step}: {mcp} STARVED by unfair admission (research-agent#52): {waiting} call(s) "
+                        f"{step}: {mcp} STARVED by a `polling` (pre-#52) competitor: {waiting} call(s) "
                         f"waited over {starve_s}s for a VM slot and none was granted to {mcp} "
                         f"(not a wrong answer: no call ran); per-MCP in flight and progress: {state!r}")
         # Precondition of this 120 s fast-fail: no concurrent step may hold
@@ -217,13 +217,23 @@ def wait_req(name, timeout=900):
         time.sleep(3)
 
 
+def admission(mcp):
+    """`fifo` (#52 queue) or `polling` (research-agent-old), as loadgen read it."""
+    out = host.succeed(f"cat /var/log/switchover/{mcp}.admission").strip()
+    assert out in ("fifo", "polling"), f"{mcp}.admission: {out!r}"
+    return out
+
+
 def pause(mcp):
-    # The hold.pause.* file: TEMPORARY, remove when research-agent#52 lands.
-    # While `mcp` drains, hold EVERY MCP's workers (loadgen honours
-    # /var/log/switchover/hold.*): a call of `mcp` still waiting for a slot
-    # is otherwise starved by the other MCP's workers, which re-enter
-    # `_vm_lock` at 0.5 s while it backs off to 5 s (b10 T3: 617 s).
-    hold = f"/var/log/switchover/hold.pause.{mcp}"
+    # While `mcp` drains, a hold keeps its waiting calls from starving
+    # (loadgen honours /var/log/switchover/hold.*). Only where a `polling`
+    # (pre-#52) process takes part, whose waiters back off to 5 s while its
+    # workers re-take a freed slot at once (b10 T3: 617 s): a `polling` MCP
+    # drains under `hold.all.*` (every MCP's workers stand down), a `fifo`
+    # one under `hold.polling.*` (only `polling` workers do; the queue
+    # orders it among the `fifo` ones).
+    scope = "all" if admission(mcp) == "polling" else "polling"
+    hold = f"/var/log/switchover/hold.{scope}.pause.{mcp}"
     host.succeed(f"touch /run/lane-ctl/{mcp}.pause {hold}")
     t0 = now()
     host.wait_until_succeeds(f"grep -qx 0 /var/log/switchover/{mcp}.inflight", timeout=1200)
@@ -556,8 +566,9 @@ with subtest("T2: pin bump (expand-old -> expand-new): sockets start, `current` 
     agent_phase("expand-old")
     env = spawn("new-mcp")
     assert env["keys"] == 8, f"T2: new-mcp must hold all 8 keys: {env}"
-    # The skew call: new MCP, not-yet-rolled guest. Requests, so the hold
-    # (#52 scaffold) gets them the one free slot past every worker.
+    # The skew call: new MCP, not-yet-rolled guest. Requests: their hold
+    # stands legacy-mcp's `polling` workers down (they would re-take the one
+    # free slot at once); new-mcp's own workers queue with them (#52).
     for v in ("exa", "browse"):
         req("new-mcp", f"t2-skew-{v}", {"v": v, "canary": True, "envcheck": False, "nonce": f"t2s{v}"})
         r = wait_req(f"t2-skew-{v}")
@@ -611,13 +622,15 @@ with subtest("T2r: the research VM's roll; new-mcp broker, legacy-mcp legacy gue
     # server.log's G3 window (T3) starts here: every new-mcp dial before the
     # research roll was a designed legacy skew dial.
     MARK["log"] = now()
-    # The step's own calls, each MCP's with the other's workers drained:
-    # _vm_lock's admission is not fair (#52), and a worker that just freed a
-    # slot re-enters at 0.5 s while the other MCP's waiters back off to 5 s,
-    # so one MCP's workers can starve the other's for the whole step (seen:
-    # 608 legacy-mcp calls, new-mcp 0 in 900 s). A call that gets its slot
-    # runs on regardless, so once the 3 have run the competitor resumes and
-    # the rest of the step runs under load from both.
+    # The step's own calls, each MCP's with the other's workers drained.
+    # Still needed after #52: legacy-mcp runs research-agent-old, whose
+    # `polling` admission is not fair against anyone. Its workers re-take a
+    # freed slot within milliseconds (faster than new-mcp's FIFO head polls)
+    # and its waiters back off to 5 s, so either MCP can starve the other
+    # for the whole step (seen before #52: 608 legacy-mcp calls, new-mcp 0
+    # in 900 s). A call that gets its slot runs on regardless, so once the 3
+    # have run the competitor resumes and the rest of the step runs under
+    # load from both. Comes out with legacy-mcp's generation.
     pause("legacy-mcp")
     new = wait_ok("T2r", 3, mcp="new-mcp", mode="broker", starve_s=T2R_STARVE_S)
     resume("legacy-mcp")
@@ -1042,15 +1055,15 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     serving0 = journal_count("research-broker.service", "terminal stop: serving")
     idle0 = journal_count("research-vm-roll@scraper.service", "scraper idle: 0 open sessions, 0 pending artifacts")
     set_step("T6b")
-    # The serve-out lasts only as long as t6b-long's run, and _vm_lock's
-    # admission is not fair (#52): with the workers polling, the dial driven
-    # into the window can wait for the free slot until the window has
-    # closed. So every worker that could take that slot is drained first
-    # (new-mcp's: the only MCP with workers here; g2inv-mcp is requests
-    # only, and its workers must stay paused, as a keyless MCP fails any
-    # legacy dial), t6b-long takes one slot and t6b-stopping finds the other
-    # free. The workers resume once t6b-stopping holds its slot, so the rest
-    # of the serve-out runs under load.
+    # The serve-out lasts only as long as t6b-long's run, so the dial driven
+    # into the window must find a slot at once: with workers' calls queued
+    # ahead of it (FIFO, #52) it could still wait out the window. So every
+    # worker that could take that slot is drained first (new-mcp's: the
+    # only MCP with workers here; g2inv-mcp is requests only, and its
+    # workers must stay paused, as a keyless MCP fails any legacy dial),
+    # t6b-long takes one slot and t6b-stopping finds the other free. The
+    # workers resume once t6b-stopping holds its slot, so the rest of the
+    # serve-out runs under load.
     pause("new-mcp")
     # §12.4's backwards mixing, driven: a broker-token run deliberately in
     # flight, its session open, when code^-1 lands and stops the broker.
