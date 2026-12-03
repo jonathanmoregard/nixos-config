@@ -561,6 +561,9 @@ jobs:
           # fails, and a retry of the longest lane would only outlast the
           # job timeout.
           ATTEMPTS: ${{ matrix.lane == 'egress-switchover' && '1' || '3' }}
+          # egress-switchover lives outside `checks` (decided 2026-12-03):
+          # its eval would take `nix flake check` past the runner's memory.
+          LANE_ATTR: ${{ matrix.lane == 'egress-switchover' && 'legacyPackages.x86_64-linux.vmLanes.egress-switchover' || format('checks.x86_64-linux.vm-{0}', matrix.lane) }}
         # Retry loop catches transient infra flakes (ENOSPC blips,
         # cachix 5xx, KVM hiccups) without needing a manual rerun.
         # Backoff: 15 s after attempt 1, 30 s after attempt 2 — short
@@ -573,7 +576,7 @@ jobs:
           for i in $(seq 1 "$attempts"); do
             echo "::group::vm-${{ matrix.lane }} attempt $i/$attempts"
             df -h / /mnt /tmp 2>/dev/null || df -h / || true
-            if nix build .#checks.x86_64-linux.vm-${{ matrix.lane }} -L; then
+            if nix build ".#$LANE_ATTR" -L; then
               echo "::endgroup::"
               echo "vm-${{ matrix.lane }} succeeded on attempt $i"
               exit 0

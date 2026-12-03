@@ -205,7 +205,7 @@
     microvm.url = "github:astro/microvm.nix";
     microvm.inputs.nixpkgs.follows = "nixpkgs";
 
-    # research-agent code read by checks ONLY: the vm-egress-switchover
+    # research-agent code read by tests ONLY: the vm-egress-switchover
     # lane (both pins) and vm-microvm's /health field pin (new). The hosts run
     # research-agent-src above (a pin bump is the deploy); these pins only
     # let the lane replay the switchover from the old code to the new.
@@ -220,7 +220,7 @@
     # nixos-B. Revs in the URL, like aggregator-src above: `nix flake
     # update` on a fully pinned ref changes nothing.
     # Unmerged local run:
-    #   nix build "path:$PWD#checks.x86_64-linux.vm-egress-switchover" -L \
+    #   nix build "path:$PWD#legacyPackages.x86_64-linux.vmLanes.egress-switchover" -L \
     #     --override-input research-agent-new path:<research-agent checkout>
     research-agent-old = {
       url = "github:jonathanmoregard/research-agent/2cdb1889a19a3c652e1cf10d7e1894b91d6ee118";
@@ -382,6 +382,27 @@
     # TUXEDO InfinityBook Pro AMD Gen10 — Dellan's successor
     nixosConfigurations.tuxedo = mkWorkstation ./hosts/tuxedo/default.nix;
 
+    # The egress-broker switchover replayed end to end (research-agent
+    # docs/egress-broker.md §12.5). The only consumer of research-agent-old.
+    # Not under `checks`: its eval alone peaks at ~9 GB, and `nix flake
+    # check` evaluates every check in one process, which took CI's runner
+    # (~16 GB) past its memory (13.7 GB → 24.7 GB measured). CI's
+    # vm-minimal (egress-switchover) job builds it from here:
+    #   nix build .#legacyPackages.x86_64-linux.vmLanes.egress-switchover -L
+    # (decided 2026-12-03; `nix flake check` does not evaluate legacyPackages).
+    legacyPackages.${linuxSystem}.vmLanes.egress-switchover = import ./tests/egress-switchover.nix {
+      pkgs = pkgsLinux;
+      inputs = {
+        inherit microvm;
+        researchAgentOld = flakeInputs.research-agent-old;
+        researchAgentNew = flakeInputs.research-agent-new;
+        # The production overlay's inputs: the lane builds each code
+        # pin's research-agent-mcp with overlays/source-mcp-servers.nix.
+        inherit (flakeInputs) pyproject-nix uv2nix pyproject-build-systems gdocs-review-mcp-src
+          claude-config-src;
+      };
+    };
+
     # VM-based e2e tests, one per feature area. Run any single lane:
     #   nix build .#checks.x86_64-linux.vm-base -L
     # Or all five via `nix flake check`.
@@ -415,21 +436,6 @@
         # research-agent-new: read at eval time only, to pin the fake
         # scraper's /health field names to the real scraper's.
         vm-microvm      = mkLaneWith { researchAgentNew = flakeInputs.research-agent-new; } ./tests/microvm.nix;
-        # The egress-broker switchover replayed end to end (research-agent
-        # docs/egress-broker.md §12.5). The only consumer of
-        # research-agent-old.
-        vm-egress-switchover = import ./tests/egress-switchover.nix {
-          pkgs = pkgsLinux;
-          inputs = {
-            inherit microvm;
-            researchAgentOld = flakeInputs.research-agent-old;
-            researchAgentNew = flakeInputs.research-agent-new;
-            # The production overlay's inputs: the lane builds each code
-            # pin's research-agent-mcp with overlays/source-mcp-servers.nix.
-            inherit (flakeInputs) pyproject-nix uv2nix pyproject-build-systems gdocs-review-mcp-src
-              claude-config-src;
-          };
-        };
         vm-listen-tools = mkLane ./tests/listen-tools.nix;
         vm-android-dev  = mkLane ./tests/android-dev.nix;
         vm-claude-egress = mkLane ./tests/claude-egress.nix;
