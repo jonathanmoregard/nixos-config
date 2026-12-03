@@ -630,17 +630,17 @@
     "research-agent-new": {
       "flake": false,
       "locked": {
-        "lastModified": 1796309982,
-        "narHash": "sha256-waKd0n+V9w9qZTBs7sqr76Aq1ACrl2TiGN4rmrGKpjA=",
+        "lastModified": 1796320375,
+        "narHash": "sha256-qIaAw3gIAiDZUaNTmjsoCRnhgqLly3xSEraFg0gaQ4M=",
         "owner": "jonathanmoregard",
         "repo": "research-agent",
-        "rev": "d48fb66369ad3ac1bdec93d9dcefb2d5116f4098",
+        "rev": "6a7dd416e8bc848fed3ca2494de6fe623e6bbc17",
         "type": "github"
       },
       "original": {
         "owner": "jonathanmoregard",
         "repo": "research-agent",
-        "rev": "d48fb66369ad3ac1bdec93d9dcefb2d5116f4098",
+        "rev": "6a7dd416e8bc848fed3ca2494de6fe623e6bbc17",
         "type": "github"
       }
     },

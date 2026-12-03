@@ -97,7 +97,7 @@ def main() -> None:
     # are admitted in arrival order. `polling` (research-agent-old): each
     # waiter polls the slots with a backoff growing to 5 s, so it loses to
     # any caller polling faster, and a worker that frees a slot takes it
-    # back within milliseconds, faster than a FIFO head's 0.1 s tick.
+    # back within milliseconds, while a FIFO head tries the slots every ~2 s.
     fifo = hasattr(server, "_vm_enqueue")
     Path(f"/var/log/switchover/{args.name}.admission").write_text("fifo\n" if fifo else "polling\n")
     # Old code only (research-agent-old, main HEAD before the switch: no
