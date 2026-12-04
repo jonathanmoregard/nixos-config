@@ -41,13 +41,16 @@ Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 from __future__ import annotations
 
 import argparse
+import errno
 import fcntl
 import http.client
 import json
 import os
 import re
+import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -188,13 +191,48 @@ class Broker:
         self._sent_keys.add(key)
         return key
 
-    def _opener(self) -> urllib.request.OpenerDirector:
+    def _opener(self, opened: list[socket.socket]) -> urllib.request.OpenerDirector:
+        """An opener whose connections record a twin of their socket in `opened`."""
+        def create(address: tuple[str, int], timeout: float = HTTP_TIMEOUT_SEC,
+                   source_address: tuple[str, int] | None = None) -> socket.socket:
+            sock = socket.create_connection(address, timeout, source_address)
+            opened.append(sock.dup())  # survives the TLS wrap, which detaches `sock`
+            return sock
+
+        def connection(cls: type[http.client.HTTPConnection]) -> Callable[..., Any]:
+            def make(host: str, **kwargs: Any) -> http.client.HTTPConnection:
+                conn = cls(host, **kwargs)
+                conn._create_connection = create  # http.client's per-connection hook
+                return conn
+            return make
+
+        class Plain(urllib.request.HTTPHandler):
+            def http_open(self, req: urllib.request.Request) -> Any:
+                return self.do_open(connection(http.client.HTTPConnection), req)
+
         handlers: list[urllib.request.BaseHandler] = [
-            urllib.request.ProxyHandler({}), _NoRedirect()]
+            urllib.request.ProxyHandler({}), _NoRedirect(), Plain()]
         if self.api_host.startswith("https://"):
             ctx = ssl.create_default_context(cafile=str(self.cafile))
-            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+
+            class Tls(urllib.request.HTTPSHandler):
+                def https_open(self, req: urllib.request.Request) -> Any:
+                    return self.do_open(connection(http.client.HTTPSConnection), req,
+                                        context=ctx)
+
+            handlers.append(Tls(context=ctx))
         return urllib.request.build_opener(*handlers)
+
+    @staticmethod
+    def _cut(opened: list[socket.socket]) -> None:
+        """At the call deadline: wake any blocked handshake, send or read."""
+        for sock in list(opened):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError as exc:
+                # Already disconnected, or closed by the call finishing as the timer fired.
+                if exc.errno not in (errno.ENOTCONN, errno.EBADF):
+                    raise
 
     def _http(self, key: str, method: str, path: str,
               body: dict[str, Any] | None = None) -> tuple[int, Any]:
@@ -206,12 +244,18 @@ class Broker:
         req.add_header("User-Agent", f"{SERVER_INFO['name']}/{SERVER_INFO['version']}")
         if data is not None:
             req.add_header("Content-Type", "application/json")
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("CodeRabbit API unreachable: TimeoutError")
+        timeout = min(HTTP_TIMEOUT_SEC, remaining)
+        # The socket timeout bounds each recv, not the call: a peer dripping bytes
+        # would hold the lock past the MCP timeout. The watchdog bounds the call.
+        opened: list[socket.socket] = []
+        watchdog = threading.Timer(remaining, self._cut, (opened,))
+        watchdog.daemon = True
+        watchdog.start()
         try:
-            remaining = self._deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("call budget exhausted")
-            timeout = min(HTTP_TIMEOUT_SEC, remaining)
-            with self._opener().open(req, timeout=timeout) as resp:
+            with self._opener(opened).open(req, timeout=timeout) as resp:
                 status, raw = resp.status, self._read_body(resp)
         except urllib.error.HTTPError as exc:
             try:
@@ -224,6 +268,10 @@ class Broker:
             # Only the exception type: its text can carry request headers.
             reason = getattr(exc, "reason", exc)
             raise RuntimeError(f"CodeRabbit API unreachable: {type(reason).__name__}") from None
+        finally:
+            watchdog.cancel()
+            for sock in opened:
+                sock.close()
         try:
             return status, json.loads(raw) if raw else None
         except ValueError:
@@ -270,9 +318,10 @@ class Broker:
                     return rid
             nxt = payload.get("next_page_token")
             if not isinstance(nxt, str) or not nxt:
-                break
+                raise Refused(f"{repo} is not a repository CodeRabbit reviews for this key")
             token = nxt
-        raise Refused(f"{repo} is not a repository CodeRabbit reviews for this key")
+        raise RuntimeError(f"CodeRabbit's repository listing ran past {MAX_REPO_PAGES} pages "
+                           f"before {repo} was found")
 
     def _open_head(self, key: str, rid: str, repo: str, pr: int) -> str:
         status, payload = self._http(
@@ -304,7 +353,12 @@ class Broker:
         if (not isinstance(head, str) or not _SHA_RE.fullmatch(head)
                 or not isinstance(state, str)):
             raise Refused(f"{what}: malformed reply")
-        if target != head or state in _REVIEW_OPEN:
+        if state in _REVIEW_OPEN:
+            return
+        if not isinstance(target, str) or not _SHA_RE.fullmatch(target):
+            # A running or finished review of an unnamed commit may be of the head.
+            raise Refused(f"{what}: review status {state[:40]!r} names no commit")
+        if target != head:
             return
         if state == _REVIEW_DONE:
             raise Refused(f"CodeRabbit already reviewed {repo}#{pr} head {head}; "

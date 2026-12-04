@@ -65,6 +65,7 @@ class FakeCodeRabbit:
         self.review_head = None  # the status reply's head_sha; None is the PR's head
         self.review_reply = None  # (status, body) overriding the review-status reply
         self.drip_post_sec = 0.0  # >0: the POST reply body arrives one byte per this many seconds
+        self.drip_headers_sec = 0.0  # >0: the POST reply's headers arrive one byte per this many s
         self.repos_pages = [[{"id": REPO_ID, "full_name": "jonathanmoregard/claude-config",
                               "private": False}]]
         self.pr = {"state": "open", "head_sha": HEAD, "number": 7}
@@ -151,9 +152,18 @@ class FakeCodeRabbit:
                     fake.before_post_reply()
                 body = {"accepted": True, "message": "Review requested.",
                         "observed_head_sha": fake.observed_head or fake.pr["head_sha"]}
+                if fake.drip_headers_sec:
+                    return self._drip_headers(fake.drip_headers_sec)
                 if fake.drip_post_sec:
                     return self._drip(202, body, fake.drip_post_sec)
                 return self._send(202, body)
+
+            def _drip_headers(self, every):
+                head = b"HTTP/1.0 202 Accepted\r\nX-Pad: " + b"a" * 400 + b"\r\n\r\n{}"
+                for byte in head:
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                    time.sleep(every)
 
             def _drip(self, status, body, every):
                 data = json.dumps(body).encode()
@@ -313,6 +323,16 @@ class BrokerTest(unittest.TestCase):
         lists = [c for c in self.fake.calls if c[1] == "/v1/repositories"]
         self.assertEqual([c[2].get("page_token") for c in lists], [None, ["1"]])
 
+    def test_a_listing_cut_at_the_page_cap_is_not_reported_as_missing(self):
+        other = [{"id": "1", "full_name": "jonathanmoregard/other", "private": False}]
+        self.fake.repos_pages = [other] * cb.MAX_REPO_PAGES + [
+            [{"id": REPO_ID, "full_name": "jonathanmoregard/claude-config", "private": False}]]
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertNotIn("not a repository CodeRabbit reviews", text)
+        self.assertIn(f"{cb.MAX_REPO_PAGES} pages", text)
+        self.assertEqual(self.fake.posts(), [])
+
     def test_coderabbit_error_is_relayed_as_status_code_and_message(self):
         self.fake.post_status = 429
         self.fake.post_body = {"error": {"code": "rate_limit_exceeded",
@@ -414,7 +434,20 @@ class BrokerTest(unittest.TestCase):
                 self._review(status)
                 is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
                 self.assertTrue(is_error)
-                self.assertIn("in progress", text)
+                self.assertIn(f"in progress ({status})", text)
+        self.assertEqual(self.fake.posts(), [])
+
+    def test_a_review_naming_no_commit_refuses_without_post(self):
+        # Without a readable target, a running or finished review may be of the head.
+        for status in ("completed", "starting", "reviewing", "queued"):
+            for target in (None, "not-a-sha"):
+                with self.subTest(status=status, target=target):
+                    self.clock.t += cb.RATE_WINDOW_SEC + 1
+                    self._review(status, target=target)
+                    is_error, text = self.call({"repo": "jonathanmoregard/claude-config",
+                                                "pr": 7})
+                    self.assertTrue(is_error)
+                    self.assertIn("review status", text)
         self.assertEqual(self.fake.posts(), [])
 
     def test_a_review_of_an_older_commit_does_not_block_the_head(self):
@@ -487,7 +520,7 @@ class BrokerTest(unittest.TestCase):
         cb.CALL_BUDGET_SEC = 150
         is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertTrue(is_error)
-        self.assertIn("in progress", text)
+        self.assertIn("in progress (starting)", text)
         self.assertEqual(len(self.fake.posts()), 1)
 
     def test_a_dripping_reply_does_not_outlast_the_budget(self):
@@ -518,6 +551,15 @@ class BrokerTest(unittest.TestCase):
         cb.CALL_BUDGET_SEC = seconds
         self.addCleanup(setattr, cb, "CALL_BUDGET_SEC", old)
 
+    def test_dripping_reply_headers_do_not_outlast_the_budget(self):
+        # Each byte beats the socket timeout; only a whole-call deadline stops it.
+        self._with_budget(0.5)
+        self.fake.drip_headers_sec = 0.05  # ~420 bytes -> ~20 s
+        started = time.monotonic()
+        is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertLess(time.monotonic() - started, 1.5)
+
     def test_a_slow_call_elsewhere_does_not_outlast_the_budget(self):
         # One session's slow call must not hang another past the MCP timeout.
         self._with_budget(10)
@@ -533,7 +575,7 @@ class BrokerTest(unittest.TestCase):
         elapsed = time.monotonic() - started
         first.join()
         self.assertTrue(is_error)
-        self.assertIn("in progress", text)
+        self.assertIn("another broker call", text)
         self.assertLess(elapsed, 1.5, text)
 
     def test_a_slow_api_does_not_outlast_the_budget(self):

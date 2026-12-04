@@ -99,9 +99,9 @@ in
     with subtest("a second request for the same head is refused before the review endpoint"):
         second = nudge()
         assert second.get("isError"), second
-        assert "in progress" in second["content"][0]["text"], second
-        assert any(r["path"].endswith("/review") and r["method"] == "GET"
-                   for r in requests()), requests()
+        assert "in progress (reviewing)" in second["content"][0]["text"], second
+        assert len([r for r in requests() if r["path"].endswith("/review")
+                    and r["method"] == "GET"]) == 2, requests()
         assert len([r for r in requests() if r["method"] == "POST"]) == 1, requests()
 
     with subtest("jonathan cannot reset the broker's state"):
