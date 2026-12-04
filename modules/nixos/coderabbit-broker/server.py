@@ -191,6 +191,8 @@ class Broker:
         req = urllib.request.Request(self.api_host + path, data=data, method=method)
         req.add_header("x-coderabbitai-api-key", key)
         req.add_header("Accept", "application/json")
+        # Cloudflare in front of the API refuses urllib's default agent (error 1010).
+        req.add_header("User-Agent", f"{SERVER_INFO['name']}/{SERVER_INFO['version']}")
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
@@ -222,11 +224,11 @@ class Broker:
     def _repository_id(self, key: str, repo: str) -> str:
         token: str | None = None
         for _ in range(MAX_REPO_PAGES):
-            query = {"page_size": "100"}
+            # Documented call sends no page size; only page_token continues a listing.
+            path = "/v1/repositories"
             if token:
-                query["page_token"] = token
-            status, payload = self._http(
-                key, "GET", "/v1/repositories?" + urllib.parse.urlencode(query))
+                path += "?" + urllib.parse.urlencode({"page_token": token})
+            status, payload = self._http(key, "GET", path)
             if status != 200 or not isinstance(payload, dict):
                 raise RuntimeError(self._error_text("listing repositories failed",
                                                     status, payload))
@@ -245,7 +247,7 @@ class Broker:
 
     def _open_head(self, key: str, rid: str, repo: str, pr: int) -> str:
         status, payload = self._http(
-            key, "GET", f"/v1/repositories/{rid}/pull-requests/{pr}?include=none")
+            key, "GET", f"/v1/repositories/{rid}/pull-requests/{pr}")
         if status != 200 or not isinstance(payload, dict):
             raise Refused(self._error_text(f"reading {repo}#{pr} failed", status, payload))
         pull = payload.get("pull_request")

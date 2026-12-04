@@ -6,7 +6,9 @@ the real code. Every refusal must happen before a request reaches CodeRabbit,
 and the API key must never appear in anything the broker returns.
 
 Run: CODERABBIT_BROKER_SRC=modules/nixos/coderabbit-broker/server.py \
-       python3 tests/coderabbit-broker/test_broker.py -v
+       nix shell nixpkgs#openssl -c python3 tests/coderabbit-broker/test_broker.py -v
+The TLS trust test needs `openssl` on PATH and fails (not skips) without it;
+the flake check provides it.
 """
 import importlib.util
 import io
@@ -44,6 +46,7 @@ class FakeCodeRabbit:
 
     def __init__(self, tls_cert=None):
         self.calls = []  # (method, path, query, api_key header, body)
+        self.user_agents = []  # User-Agent of every request, in order
         self.redirect_to = None  # set -> every request answers 302 to this URL
         self.pr_delay = 0.0  # seconds the PR read takes
         self.before_post_reply = None  # called after the POST arrives, before the reply
@@ -70,6 +73,7 @@ class FakeCodeRabbit:
                 parts = urlsplit(self.path)
                 fake.calls.append((self.command, parts.path, parse_qs(parts.query),
                                    self.headers.get("x-coderabbitai-api-key"), body))
+                fake.user_agents.append(self.headers.get("User-Agent"))
                 return parts
 
             def _redirect(self):
@@ -86,6 +90,10 @@ class FakeCodeRabbit:
                     return self._send(401, {"error": {"code": "unauthenticated",
                                                       "message": "bad key"}})
                 if parts.path == "/v1/repositories":
+                    if "page_size" in parse_qs(parts.query):
+                        # The live API answers 400 to this undocumented parameter.
+                        return self._send(400, {"error": {"code": "invalid_request",
+                                                          "message": "page_size"}})
                     token = parse_qs(parts.query).get("page_token", ["0"])[0]
                     i = int(token)
                     nxt = str(i + 1) if i + 1 < len(fake.repos_pages) else None
@@ -244,6 +252,19 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(post[1], f"/v1/repositories/{REPO_ID}/pull-requests/7/review")
         self.assertEqual(post[3], KEY)
         self.assertEqual(json.loads(post[4]), {})
+
+    def test_every_request_names_the_broker_as_user_agent(self):
+        # Cloudflare in front of the API refuses urllib's default agent (1010).
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertFalse(is_error, text)
+        self.assertEqual(len(self.fake.user_agents), 3)
+        self.assertEqual(set(self.fake.user_agents), {"coderabbit-broker/1.0.0"})
+
+    def test_repository_listing_sends_no_page_size(self):
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertFalse(is_error, text)
+        lists = [c for c in self.fake.calls if c[1] == "/v1/repositories"]
+        self.assertEqual([c[2] for c in lists], [{}])
 
     def test_repository_lookup_follows_pages_and_ignores_case(self):
         self.fake.repos_pages = [
