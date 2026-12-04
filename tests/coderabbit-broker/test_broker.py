@@ -60,6 +60,7 @@ class FakeCodeRabbit:
         self.before_post_reply = None  # called after the POST arrives, before the reply
         self.observed_head = None  # the 202's observed_head_sha; None -> the PR's head
         self.drip_post_sec = 0.0  # >0: the POST reply body arrives one byte per this many seconds
+        self.stop_after_pr_read = False  # stop listening once the PR read is answered
         self.repos_pages = [[{"id": REPO_ID, "full_name": "jonathanmoregard/claude-config",
                               "private": False}]]
         self.pr = {"state": "open", "head_sha": HEAD, "number": 7}
@@ -113,6 +114,10 @@ class FakeCodeRabbit:
                 if parts.path.startswith(prefix):
                     n = int(parts.path[len(prefix):])
                     time.sleep(fake.pr_delay)
+                    if fake.stop_after_pr_read:
+                        stopper = threading.Thread(target=fake.close)
+                        stopper.start()
+                        stopper.join()
                     if n != fake.pr["number"]:
                         return self._send(404, {"error": {"code": "not_found",
                                                           "message": "no such PR"}})
@@ -432,6 +437,54 @@ class BrokerTest(unittest.TestCase):
         is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertTrue(is_error)
         self.assertLess(time.monotonic() - started, 1.5)
+
+    def _edge_reply_then_retry(self, status):
+        self.fake.post_status = status
+        self.fake.post_body = {"x": 1}  # not CodeRabbit's error envelope
+        self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.fake.post_body = None
+        return self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+
+    def test_an_edge_refusal_without_envelope_releases_the_head(self):
+        # e.g. Cloudflare's HTML 403: the request never reached CodeRabbit.
+        is_error, text = self._edge_reply_then_retry(403)
+        self.assertFalse(is_error, text)
+
+    def test_an_edge_503_releases_the_head(self):
+        is_error, text = self._edge_reply_then_retry(503)
+        self.assertFalse(is_error, text)
+
+    def test_a_gateway_timeout_keeps_the_head_reserved(self):
+        # A 504 may come after CodeRabbit processed the request.
+        is_error, text = self._edge_reply_then_retry(504)
+        self.assertTrue(is_error)
+        self.assertIn("already requested", text)
+
+    def test_a_post_that_never_connected_releases_the_head(self):
+        self.fake.stop_after_pr_read = True
+        is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertEqual(self.fake.posts(), [])
+        self.fake = FakeCodeRabbit()
+        self.addCleanup(self.fake.close)
+        self.broker = self.make_broker()
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertFalse(is_error, text)
+
+    def test_a_budget_spent_before_the_post_releases_the_head(self):
+        read_head = self.broker._open_head
+
+        def read_then_spend(*args):
+            head = read_head(*args)
+            self.broker._deadline = 0.0
+            return head
+        self.broker._open_head = read_then_spend
+        is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertEqual(self.fake.posts(), [])
+        del self.broker._open_head
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertFalse(is_error, text)
 
     def test_rejected_request_does_not_use_up_the_head(self):
         self.fake.post_status = 503

@@ -18,8 +18,10 @@ Gates, all in this code and all checked before the review request is sent:
     two requests of CodeRabbit's per-organization "pull requests and reviews"
     budget (10/min: the PR read and the review request) and one or more of the
     separate "list repositories" budget; an unreadable state file refuses;
-  * at most one accepted request per PR head: a second nudge on the same
-    commit is refused until a new commit lands.
+  * at most one request per PR head: a second nudge on the same commit is
+    refused until a new commit lands. A request CodeRabbit may have accepted
+    (sent, but no reply, a success code, or a gateway failure) uses up the
+    head; one it refused, or one that never left this host, does not.
 
 The reply is CodeRabbit's HTTP status, error code and message, nothing else.
 The key is read per call, must be one printable token, is sent only in the
@@ -42,6 +44,7 @@ import http.client
 import json
 import os
 import re
+import socket
 import ssl
 import sys
 import time
@@ -102,6 +105,20 @@ TOOL = {
     },
 }
 SERVER_INFO = {"name": "coderabbit-broker", "version": "1.0.0"}
+
+
+class NotSent(RuntimeError):
+    """A transport failure from before the request left this host."""
+
+
+# Failures of the connection itself (the request is sent only once it is up).
+_CONNECT_ERRORS = (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)
+
+
+def _maybe_processed(status: int) -> bool:
+    """Whether a reply without CodeRabbit's error envelope leaves acceptance open:
+    a success code, or a server/gateway failure that can follow processing."""
+    return 200 <= status < 300 or (status >= 500 and status != 503)
 
 
 class Refused(Exception):
@@ -201,7 +218,7 @@ class Broker:
         try:
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("call budget exhausted")
+                raise NotSent("CodeRabbit API not called: the call budget is spent")
             timeout = min(HTTP_TIMEOUT_SEC, remaining)
             with self._opener().open(req, timeout=timeout) as resp:
                 status, raw = resp.status, self._read_body(resp)
@@ -215,7 +232,8 @@ class Broker:
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
             # Only the exception type: its text can carry request headers.
             reason = getattr(exc, "reason", exc)
-            raise RuntimeError(f"CodeRabbit API unreachable: {type(reason).__name__}") from None
+            kind = NotSent if isinstance(reason, _CONNECT_ERRORS) else RuntimeError
+            raise kind(f"CodeRabbit API unreachable: {type(reason).__name__}") from None
         try:
             return status, json.loads(raw) if raw else None
         except ValueError:
@@ -325,9 +343,21 @@ class Broker:
             # may still have accepted, and a retry would review it twice.
             state["requested"][pr_key] = head
             self._save_state(state)
+
+            def release() -> None:
+                # Nothing was requested: the head stays open for another call.
+                if previous is None:
+                    del state["requested"][pr_key]
+                else:
+                    state["requested"][pr_key] = previous
+                self._save_state(state)
+
             try:
                 status, payload = self._http(
                     key, "POST", f"/v1/repositories/{rid}/pull-requests/{pr}/review", {})
+            except NotSent:
+                release()
+                raise
             except RuntimeError as exc:
                 raise RuntimeError(f"{exc}; whether CodeRabbit accepted is unknown, so head "
                                    f"{head} counts as requested") from None
@@ -343,13 +373,10 @@ class Broker:
                               "message": body.get("message"),
                               "head_sha": observed if isinstance(observed, str) else None}
             err = body.get("error") if isinstance(body.get("error"), dict) else {}
-            if err:
-                # CodeRabbit's own refusal: nothing was requested, the head stays open.
-                if previous is None:
-                    del state["requested"][pr_key]
-                else:
-                    state["requested"][pr_key] = previous
-                self._save_state(state)
+            if err or not _maybe_processed(status):
+                # CodeRabbit's own refusal, or an edge reply (a redirect, a 4xx,
+                # a 503) that never reached it.
+                release()
             reply: dict[str, Any] = {"status": status, "accepted": False,
                                      "code": err.get("code"), "message": err.get("message")}
             if isinstance(err.get("retry_after"), (int, float)):
