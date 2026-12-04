@@ -38,6 +38,14 @@ in
       klaffat-app-runner = served "klaffat-app-runner" 1900000;
       agent_e2e_broker = served "agent-e2e-broker" 3900000;
       jobs_broker = served "jobs-broker" 600000;
+      # Asks CodeRabbit to review a PR head; reads the agenix key itself so
+      # agents never hold it. Served from the store, not the runtime checkout:
+      # the code that holds the key is not agent-editable.
+      coderabbit_broker = {
+        command = python3;
+        args = [ "${./coderabbit-broker/server.py}" ];
+        timeout = 180000;
+      };
     };
 
     extraAllowedCommands = [

@@ -427,6 +427,16 @@
           pkgs = pkgsLinux;
           hostConfig = primaryConfig;
         };
+        # Not a VM lane: the CodeRabbit nudge broker's gates (owner, open PR,
+        # rate limit, once per head) and key hygiene against a local fake of
+        # CodeRabbit's REST API (modules/nixos/coderabbit-broker). Seconds.
+        coderabbit-broker = pkgsLinux.runCommand "coderabbit-broker-unit" {
+          nativeBuildInputs = [ pkgsLinux.python3 ];
+        } ''
+          CODERABBIT_BROKER_SRC=${./modules/nixos/coderabbit-broker/server.py} \
+            python3 -W error::ResourceWarning ${./tests/coderabbit-broker/test_broker.py} -v
+          touch $out
+        '';
         # Not a VM lane: runtime-invocation harness for the feature-vm
         # launcher (locked-by-default sandbox invariants). Seconds.
         feature-vm-ctl = import ./tests/feature-vm-ctl.nix { pkgs = pkgsLinux; };
