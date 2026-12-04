@@ -235,13 +235,13 @@ let
         # _VM_LOCK_HEAD_POLL_SECS, jittered up to 2.5 s); probed at once, the
         # slots just freed are this roll's, and those calls wait out a
         # second roll's caps too, past the 1800 s ONE roll is bounded to
-        # (the assertion below). Within the same deadline; holding no slot.
+        # (the assertion below). Holding no slot; past the deadline, defer.
         released=$(tr -cd 0-9 2>/dev/null < "$RELEASED" || true)
         released=''${released:-0}
         if [ $(( $(date +%s) - released )) -lt "$HANDOFF_S" ]; then
           log "the last roll released the slots under ''${HANDOFF_S}s ago; queued calls take them first"
-          while [ "$(date +%s)" -lt $(( released + HANDOFF_S )) ] && [ "$(date +%s)" -lt "$DEADLINE" ]; do
-            sleep 1
+          while [ "$(date +%s)" -lt $(( released + HANDOFF_S )) ]; do
+            if [ "$(date +%s)" -ge "$DEADLINE" ]; then DRAIN_WHY="the roll lock and the handoff took ''${SLOT_WAIT}s"; return 1; fi; sleep 1
           done
         fi
         for ((i = 0; i < SLOTS; i++)); do

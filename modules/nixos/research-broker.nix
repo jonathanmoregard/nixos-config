@@ -55,6 +55,17 @@ let
   src = pkgs.research-agent-mcp.src;
   codeLink = "/etc/research-broker/code";
 
+  # A terminal stop (SIGTERM) serves registered runs out (DRAIN_RUNS_BUDGET_S),
+  # and keeps accepting requests meanwhile: one taken just before the budget
+  # ends is then joined by server_close(), bounded by its route timeout (the
+  # longest, a scraper act, after a capability read), behind the read grace
+  # for connections still sending. Then two state writes. systemd's SIGKILL
+  # must come after all of it, or the run registry handover is lost.
+  timeoutStopS = 335;
+  stopMarginS = 15;
+  stop = pkgs.research-agent-mcp.brokerStop or null;
+  secs = x: toString (if builtins.isFloat x && x == builtins.floor x then builtins.floor x else x);
+
   # Stdlib server + curl_cffi for upstream HTTPS (Exa's WAF rejects stdlib
   # TLS fingerprints). Same package the research VM already ships.
   python = pkgs.python3.withPackages (ps: [ ps.curl-cffi ]);
@@ -74,6 +85,13 @@ let
   ];
 in
 lib.mkIf pkgs.research-agent-mcp.hasBroker {
+  assertions = lib.optional (stop != null) {
+    assertion = timeoutStopS >= stop.runsBudget + stop.readGrace + stop.healthRead + stop.longestRoute + stopMarginS;
+    message = "research-broker: TimeoutStopSec = ${toString timeoutStopS} s is under the broker's terminal stop "
+      + "(runs ${secs stop.runsBudget} + read grace ${secs stop.readGrace} + capability read "
+      + "${secs stop.healthRead} + longest route ${secs stop.longestRoute} + ${toString stopMarginS} s margin; "
+      + "research-agent broker/config.py)";
+  };
   # What RESEARCH_BROKER_CODE_LINK names; re-pointed by every switch's
   # activation, before the switch reloads the service.
   environment.etc."research-broker/code".source = src;
@@ -145,9 +163,9 @@ lib.mkIf pkgs.research-agent-mcp.hasBroker {
       ExecReload = "${pkgs.coreutils}/bin/kill -HUP $MAINPID";
       Restart = "on-failure";
       RestartSec = "2s";
-      # Above the terminal stop's run budget (150 s) plus the drain's grace
-      # and joins.
-      TimeoutStopSec = 210;
+      # Covers the terminal stop: see timeoutStopS (asserted against
+      # broker/config.py).
+      TimeoutStopSec = timeoutStopS;
       # runs.json, the run registry handed from the old process to the new
       # one across a reload (private to the dynamic user).
       StateDirectory = "research-broker";

@@ -99,7 +99,7 @@ snapshot_console() {
 # probe adds must not turn into a competing restart.
 stand_down_for_roll() {
   local roll_state
-  [ -e /run/research-agent/rolling ] || return 0
+  [ -e /run/research-vm-roll/research-agent/marked ] || return 0
   roll_state=$(systemctl show -P ActiveState research-vm-roll@research-agent.service 2>/dev/null || true)
   if [ "$roll_state" = active ] || [ "$roll_state" = activating ]; then
     echo "healthcheck: drained roll in progress (research-vm-roll@research-agent); $1"

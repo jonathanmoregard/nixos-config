@@ -369,6 +369,13 @@
     mode = "0400";
   };
 
+  age.secrets.coderabbit-api-key = {
+    rekeyFile = ../../secrets/coderabbit-api-key.age;
+    owner = "jonathan";
+    group = "users";
+    mode = "0400";
+  };
+
   # add-secret:insert-here
 
   # ---------------------------------------------------------------------

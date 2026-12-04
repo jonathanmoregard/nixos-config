@@ -1048,9 +1048,11 @@ pkgs.testers.runNixOSTest {
     # 2. A slot file root cannot use as jonathan's: the roll reports a
     #    configuration error and never creates the file (a root-owned
     #    0600 slot file would EACCES every MCP open).
+    # The notification is cleared before the trigger: a roll the path unit
+    # starts may write it at once, and the start below is then a no-op.
     workstation.succeed(f"mv {LOCKS}/agent.lock.1 {LOCKS}/aside")
-    pend("scraper")
     workstation.succeed("rm -f /run/microvm-healthcheck-notify/roll-scraper")
+    pend("scraper")
     workstation.execute("systemctl start research-vm-roll@scraper.service")
     workstation.wait_until_succeeds(
         "systemctl show -P Result research-vm-roll@scraper.service | grep -qx exit-code"
@@ -1286,8 +1288,8 @@ pkgs.testers.runNixOSTest {
 
     # The research watchdog honours the marker of its own roll only.
     workstation.succeed(
-        "touch /run/fake-vm/broken", f"ln -sfn /var/empty {STATE}/booted",
         "rm -f /run/microvm-healthcheck-notify/roll-research-agent",
+        "touch /run/fake-vm/broken", f"ln -sfn /var/empty {STATE}/booted",
     )
     workstation.succeed("systemctl start research-vm-roll@research-agent.service")
     workstation.wait_until_succeeds("test -e /run/research-agent/rolling", timeout=60)

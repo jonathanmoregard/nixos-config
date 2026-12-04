@@ -21,6 +21,32 @@ let
     in
     pythonSet.mkVirtualEnv name workspace.deps.default;
 
+  # The broker's terminal-stop timing, in seconds, from its operator inputs
+  # (research-agent broker/config.py); null when src ships no broker. Read
+  # from the input like hasBroker (no import-from-derivation); a constant
+  # renamed upstream fails evaluation here instead of drifting.
+  # research-broker.nix asserts its TimeoutStopSec covers it.
+  brokerStop =
+    let
+      file = "${research-agent-src}/broker/config.py";
+      text = builtins.readFile file;
+      num = name:
+        let m = builtins.match ".*\n${name} = ([0-9.]+)\n.*" text;
+        in if m == null then throw "${file}: no `${name} = <seconds>` line" else builtins.fromJSON (builtins.head m);
+      scraperBlock = builtins.match ".*\nSCRAPER_TIMEOUT_S = \\{([^}]*)}.*" text;
+      scraperRoutes =
+        if scraperBlock == null then throw "${file}: no SCRAPER_TIMEOUT_S table"
+        else map (m: builtins.fromJSON (builtins.head m))
+          (builtins.filter builtins.isList (builtins.split ": ([0-9.]+)" (builtins.head scraperBlock)));
+    in
+    if !builtins.pathExists file then null else {
+      runsBudget = num "DRAIN_RUNS_BUDGET_S";
+      readGrace = num "DRAIN_READ_GRACE_S";
+      # A capability read that can precede an open, act or intercept.
+      healthRead = num "SCRAPER_HEALTH_TIMEOUT_S";
+      longestRoute = lib.foldl' lib.max (num "KEYED_ROUTE_DEADLINE_S") scraperRoutes;
+    };
+
   researchAgentVenv = mkVenv {
     name = "research-agent-env";
     src = research-agent-src;
@@ -65,6 +91,7 @@ in
     # Read from the input, not from `src`: a path inside a derivation output
     # would make evaluation build it first (import-from-derivation).
     hasBroker = builtins.pathExists "${research-agent-src}/broker/server.py";
+    inherit brokerStop;
   };
 
   # Tools are fixed here so the registered argv is the bare store path.

@@ -168,20 +168,22 @@ def main() -> None:
         st = step()
         rec = {"mcp": args.name, "worker": worker, "id": rid, "step": st,
                "variant": plan.get("v"), "req": req, "t0": time.time()}
-        server.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
         report = server.REPORTS_DIR / f"{rid}.md"
-        report.touch()
         hold = None
-        if req is not None:
-            # The run id, so the testScript can follow this run in the
-            # broker's log (its `run=` is this id).
-            (logd / f"req.{req}.rid").write_text(rid + "\n")
-            hold = logd / f"hold.{hold_scope}.{args.name}.{req}"
-            hold.touch()
         if not counted:
             track(1)
         bump("attempted")
         try:
+            # Inside the try: a setup error still emits its record and
+            # takes the call out of the in-flight count pause() waits on.
+            server.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+            report.touch()
+            if req is not None:
+                # The run id, so the testScript can follow this run in the
+                # broker's log (its `run=` is this id).
+                (logd / f"req.{req}.rid").write_text(rid + "\n")
+                hold = logd / f"hold.{hold_scope}.{args.name}.{req}"
+                hold.touch()
             with server._vm_lock(server._VM_LOCK_WAIT_SECS):
                 if hold is not None:
                     hold.unlink(missing_ok=True)

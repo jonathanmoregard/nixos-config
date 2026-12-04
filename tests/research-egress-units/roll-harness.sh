@@ -122,9 +122,18 @@ case "\$*" in
   "reset-failed microvm@$INST.service")
     if [ "\$(cat "$W/vmstate")" = failed ]; then echo inactive > "$W/vmstate"; fi ;;
   "restart microvm@$INST.service")
-    # What the roll holds at the restart (a new open conflicts with its locks).
+    # Who holds each slot at the restart. A fresh open that cannot lock it
+    # says only that SOMEONE holds it (a call, say): "held" means the roll's
+    # own descriptor, inherited here, has the lock; "other", another process.
     for l in 0 1; do
-      if flock -n "$FS/lock/agent.lock.\$l" true; then echo "\$l free"; else echo "\$l held"; fi
+      s=free
+      if ! flock -n "$FS/lock/agent.lock.\$l" true; then
+        s=other
+        for fd in /proc/self/fd/*; do
+          [ "\$(readlink "\$fd")" = "$FS/lock/agent.lock.\$l" ] && flock -n -x "\${fd##*/}" && s=held
+        done
+      fi
+      echo "\$l \$s"
     done > "$W/at-restart"
     date +%s%N >> "$W/restart-times"
     [ -f "$W/on-restart" ] && bash "$W/on-restart"
@@ -551,19 +560,23 @@ echo "$CASE: won the busy slot, then drained the rest: ok"
 # flock -w on the seconds left can run up to 1 s past it), so one budget
 # ends between SLOT_WAIT - 1 and SLOT_WAIT + 1 s after the start: 5-7 s
 # here, plus process overhead. Two budgets end over 4 + 5 = 9 s. Measured in
-# milliseconds; 8 s splits the two with margin on both sides.
+# milliseconds from the budget's start (the roll's start-up before it is not
+# the budget's); 8 s splits the two with margin on both sides.
 CASE=probe-deadline
 ws "$CASE" research-agent
 set_var "$W/roll" SLOT_WAIT 6
+# Stamp the budget's start where the roll sets its deadline.
+[ "$(grep -c '^ *DEADLINE=\$(( \$(date +%s) + SLOT_WAIT ))$' "$W/roll")" = 1 ] || fail "$CASE: the roll's budget start changed shape"
+stamp="date +%s%N > '$W/budget-start'"
+sed -i 's|^ *DEADLINE=\$(( \$(date +%s) + SLOT_WAIT ))$|&; '"$stamp"'|' "$W/roll"
 flock -x "$FS/lock/agent.lock.1" "$REALSLEEP" 4 &
 h1=$!
 for _ in $(seq 100); do held 1 && break; "$REALSLEEP" 0.05; done
-t0=$(date +%s%N)
 bg_roll
 wait_log "waiting for slot 1"
 hold_until "$FS/lock/agent.lock.0" "$W/release-0"
 wait "$ROLL"; RC=$?
-ELAPSED_MS=$(( ($(date +%s%N) - t0) / 1000000 ))
+ELAPSED_MS=$(( ($(date +%s%N) - $(cat "$W/budget-start")) / 1000000 ))
 wait "$h1"
 [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
 logs "slot 0 still held by a run after 6s" || fail "$CASE: no bounded wait notice for slot 0 (the slot-1 wait must end inside the budget)"
@@ -593,8 +606,11 @@ for sig in TERM KILL defer; do
     [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
     logs "deferred; every slot released" || fail "$CASE: did not defer"
   else
-    kill -s "$sig" -- "-$ROLL"
-    wait "$ROLL"
+    kill -s "$sig" -- "-$ROLL" || fail "$CASE: could not signal the roll ($sig)"
+    wait "$ROLL"; RC=$?
+    [ "$RC" = "$(( 128 + $(kill -l "$sig") ))" ] || fail "$CASE: the roll did not end by $sig (rc=$RC)"
+    logs "deferred" && fail "$CASE: the roll deferred instead of being stopped by $sig"
+    for _ in $(seq 100); do held 1 || break; "$REALSLEEP" 0.05; done
   fi
   held 1 && fail "$CASE: slot 1 is still held after the roll ended ($sig)"
   [ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "$CASE: restarted"
@@ -719,6 +735,7 @@ for inst in research-agent scraper; do
 #!$BASH_BIN
 echo "ssh-keyscan \$*" >> "$W/calls.log"
 : > "$FS/run/research-agent/rolling"
+: > "$FS/run/research-vm-roll/$inst/marked"
 echo active > "$W/rollstate"
 exit 1
 STUB
@@ -728,6 +745,31 @@ STUB
   grep -q 'drained roll in progress' "$W/hc.log" || fail "$CASE: the watchdog did not name the roll it stood down for"
   [ "$(cat "$FS/run/hc/restart-burst-count" 2>/dev/null || echo 0)" = 0 ] || fail "$CASE: the give-up budget was spent"
   echo "$CASE: no competing restart: ok"
+done
+
+# ---- A roll of the OTHER VM does not silence this VM's watchdog -------------
+#
+# Both rolls write the one marker the MCP reads (/run/research-agent/rolling),
+# and a roll unit is active while it waits for the roll lock. So with the
+# scraper restarting, the research VM's watchdog saw a marker and its own roll
+# unit active (waiting its turn) and stood down for a roll that was not
+# restarting its VM. It stands down only for its own roll's mark
+# (/run/research-vm-roll/<vm>/marked, root's).
+for inst in research-agent scraper; do
+  other=scraper; [ "$inst" = scraper ] && other=research-agent
+  CASE=hc-other-roll-$inst
+  ws "$CASE" "$inst"
+  echo active > "$W/rollstate"      # this VM's roll: waiting for the roll lock
+  mkdir -p "$FS/run/research-vm-roll/$other"
+  : > "$FS/run/research-agent/rolling"
+  : > "$FS/run/research-vm-roll/$other/marked"
+  echo 2 > "$FS/run/hc/fail-count"
+  echo 0 > "$FS/run/hc/last-restart-epoch"
+  HC_ONLINE=1 hc
+  grep -q 'drained roll in progress' "$W/hc.log" && fail "$CASE: the watchdog stood down for the $other roll"
+  grep -q "restart --no-block microvm@$inst.service" "$W/calls.log" \
+    || fail "$CASE: a VM failing its third probe was not restarted while the $other VM rolled"
+  echo "$CASE: not silenced by the $other roll: ok"
 done
 
 # ---- The readiness probe is bounded as a whole ----------------------------
@@ -767,6 +809,9 @@ cat > "$W/on-restart" <<STUB
 if [ ! -e "$W/relinked" ]; then
   ln -sfn "$FS/store-c" "$FS/var/lib/microvms/research-agent/current"
   : > "$W/relinked"
+  # The first restart holds every slot until the caller has failed to take
+  # one (up to 3 s, inside READY_TIMEOUT): queued behind this drain.
+  for _ in \$(seq 60); do [ -e "$W/queued" ] && break; "$REALSLEEP" 0.05; done
 fi
 STUB
 bg_roll
@@ -775,6 +820,7 @@ marker || fail "$CASE: precondition: the first roll never marked"
 # The queued call: polls slot 0 every 1 s, runs 0.3 s once it has it.
 cat > "$W/caller.sh" <<STUB
 until flock -n -x "$FS/lock/agent.lock.0" bash -c 'date +%s%N > "$W/admitted"; "$REALSLEEP" 0.3'; do
+  : > "$W/queued"
   "$REALSLEEP" 1
 done
 STUB
@@ -785,8 +831,35 @@ for _ in $(seq 200); do kill -0 "$caller" 2>/dev/null || break; "$REALSLEEP" 0.0
 kill "$caller" 2>/dev/null; wait "$caller" 2>/dev/null
 [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
 [ "$(calls "restart microvm@research-agent.service")" = 2 ] || fail "$CASE: precondition: expected two rolls"
+[ -e "$W/queued" ] || fail "$CASE: precondition: the call never queued behind the first drain"
 [ -s "$W/admitted" ] || fail "$CASE: the queued call was never admitted"
 second=$(sed -n 2p "$W/restart-times")
 [ "$(cat "$W/admitted")" -lt "$second" ] \
   || fail "$CASE: the queued call got its slot only after the second roll's restart (the roll re-took every slot at once)"
 echo "$CASE: the queued call ran between the two rolls: ok"
+
+# The deadline ends inside the handoff: the roll defers. The roll lock was
+# held by the last roll until under HANDOFF_S before the deadline; taking
+# the freed slots at the deadline would cut the queued calls' turn short
+# and make them wait out this roll too.
+CASE=handoff-deadline
+ws "$CASE" research-agent
+set_var "$W/roll" SLOT_WAIT 3
+set_var "$W/roll" HANDOFF_S 5
+# The last roll: holds the roll lock, and gives the slots back (`released`)
+# just before it lets the lock go, as release_all does.
+flock -x "$FS/var/lib/research-vm-roll/roll.lock" bash -c "touch '$W/lock.held'; until [ -e '$W/release-lock' ]; do '$REALSLEEP' 0.05; done; date +%s > '$FS/var/lib/research-vm-roll/released'" &
+h=$!
+for _ in $(seq 100); do [ -e "$W/lock.held" ] && break; "$REALSLEEP" 0.05; done
+[ -e "$W/lock.held" ] || fail "$CASE: precondition: could not hold the roll lock"
+bg_roll
+wait_log "waiting for the roll lock"
+touch "$W/release-lock"; wait "$h"
+wait "$ROLL"; RC=$?
+[ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+logs "queued calls take them first" || fail "$CASE: precondition: no handoff wait"
+[ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "$CASE: took the slots and restarted when the deadline ended the handoff"
+logs "deferred; every slot released" || fail "$CASE: did not defer"
+logs "the roll lock and the handoff took 3s" || fail "$CASE: the deferral does not say why"
+held 0 || held 1 && fail "$CASE: a slot is still held"
+echo "$CASE: deferred at the deadline, inside the handoff: ok"

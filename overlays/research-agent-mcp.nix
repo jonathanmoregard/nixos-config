@@ -1,4 +1,4 @@
-{ pkgs, venv, src, slots ? 2, hasBroker ? false }:
+{ pkgs, venv, src, slots ? 2, hasBroker ? false, brokerStop ? null }:
 # research-agent-mcp wrapper.
 #
 # Claude Code spawns `research-agent-mcp` as a stdio MCP subprocess
@@ -188,7 +188,8 @@ in
       name = "research-agent-mcp";
       # hasBroker: whether src ships broker/server.py; decides whether
       # modules/nixos/research-broker.nix declares any unit at all.
-      passthru = { inherit venv src slots hasBroker; };
+      # brokerStop: the broker's stop timing (overlays/source-mcp-servers.nix).
+      passthru = { inherit venv src slots hasBroker brokerStop; };
       # tesseract: the post-run artifact gate OCRs browser screenshots
       # (mcp_server/artifact_gate.py) before they reach reports/.
       runtimeInputs = [ pkgs.tesseract ];
