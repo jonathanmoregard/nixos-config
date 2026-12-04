@@ -92,6 +92,22 @@ snapshot_console() {
   return 0
 }
 
+# A drained roll of this VM in progress: exit, no strike (see the call
+# before the state switch below). Checked there AND again where a restart
+# is queued: a tick that passed the first check just before the roll set
+# its marker probes the VM the roll is restarting, and the strike that
+# probe adds must not turn into a competing restart.
+stand_down_for_roll() {
+  local roll_state
+  [ -e /run/research-agent/rolling ] || return 0
+  roll_state=$(systemctl show -P ActiveState research-vm-roll@research-agent.service 2>/dev/null || true)
+  if [ "$roll_state" = active ] || [ "$roll_state" = activating ]; then
+    echo "healthcheck: drained roll in progress (research-vm-roll@research-agent); $1"
+    echo 0 > "$COUNT_FILE"
+    exit 0
+  fi
+}
+
 # Restart the VM unless the burst budget is exhausted. $1 is the
 # journal line explaining why. Burst counts consecutive watchdog
 # restarts with no healthy probe in between; a successful probe
@@ -101,6 +117,7 @@ snapshot_console() {
 # or a fixed deploy brings sshd back.
 restart_or_give_up() {
   local why="$1" now burst
+  stand_down_for_roll "not restarting"
   now=$(date +%s)
   burst=$(read_int "$BURST_FILE")
   if [ "$burst" -ge "$GIVEUP_AFTER" ]; then
@@ -164,14 +181,7 @@ restart_or_give_up() {
 # the unit `failed` is the roll's to finish, and the `failed` arm
 # below would otherwise issue a competing restart and spend the
 # give-up budget while the roll still holds every slot.
-if [ -e /run/research-agent/rolling ]; then
-  roll_state=$(systemctl show -P ActiveState research-vm-roll@research-agent.service 2>/dev/null || true)
-  if [ "$roll_state" = active ] || [ "$roll_state" = activating ]; then
-    echo "healthcheck: drained roll in progress (research-vm-roll@research-agent); not probing"
-    echo 0 > "$COUNT_FILE"
-    exit 0
-  fi
-fi
+stand_down_for_roll "not probing"
 
 state=$(systemctl is-active microvm@research-agent.service 2>/dev/null || true)
 case "$state" in

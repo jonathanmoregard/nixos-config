@@ -1138,6 +1138,17 @@ pkgs.testers.runNixOSTest {
     run_roll("scraper")
     assert boots("scraper") == 4, f"legacy scraper not rolled, boots={boots('scraper')}"
     assert "legacy" in roll_journal("scraper")
+    # ... after the whole quiet period, not at its first probe: from the
+    # last slot taken to the restart. The roll counts whole seconds, so
+    # 10 s can read as just over 9.
+    jl = workstation.succeed(
+        "journalctl -u research-vm-roll@scraper.service -o short-unix --no-pager"
+    ).splitlines()
+    li = max(k for k, l in enumerate(jl) if "legacy scraper (no idle counters)" in l)
+    held_t = float([l for l in jl[:li] if "holding slot" in l][-1].split()[0])
+    restart_t = float(next(l for l in jl[li:] if "; restarting microvm@scraper" in l).split()[0])
+    assert restart_t - held_t >= 9, \
+        f"legacy scraper restarted {restart_t - held_t:.1f}s after the drain, under its 10 s quiet period"
     run_roll("scraper")
     assert boots("scraper") == 4, "legacy scraper rolled twice for one change"
     workstation.succeed("rm /run/fake-scraper/legacy")

@@ -129,10 +129,18 @@ def main() -> None:
     logd = out_path.parent
     hold_scope = "polling" if fifo else "all"
 
+    def publish(path: Path, text: str) -> None:
+        # Whole documents only: the testScript reads these files while they
+        # change, and write_text's truncate-then-write lets it read an empty
+        # or partial one. Callers hold out_lock (one temp file per path).
+        tmp = path.with_name(f".{path.name}.tmp")
+        tmp.write_text(text)
+        os.replace(tmp, path)
+
     def track(delta: int) -> None:
         with out_lock:
             inflight[0] += delta
-            inflight_path.write_text(f"{inflight[0]}\n")
+            publish(inflight_path, f"{inflight[0]}\n")
 
     # Call progress, so a step that sees no result can tell "nothing was
     # attempted" (the harness) from "waiting for a slot" (the lock) from
@@ -143,7 +151,7 @@ def main() -> None:
     def bump(key: str) -> None:
         with out_lock:
             progress[key] += 1
-            progress_path.write_text(json.dumps(progress, sort_keys=True) + "\n")
+            publish(progress_path, json.dumps(progress, sort_keys=True) + "\n")
 
     def emit(rec: dict) -> None:
         with out_lock, open(out_path, "a", encoding="utf-8") as f:
@@ -155,7 +163,7 @@ def main() -> None:
         except OSError:
             return "?"
 
-    def one_call(worker: int, plan: dict, req: str | None) -> None:
+    def one_call(worker: int, plan: dict, req: str | None, counted: bool = False) -> None:
         rid = uuid.uuid4().hex
         st = step()
         rec = {"mcp": args.name, "worker": worker, "id": rid, "step": st,
@@ -170,7 +178,8 @@ def main() -> None:
             (logd / f"req.{req}.rid").write_text(rid + "\n")
             hold = logd / f"hold.{hold_scope}.{args.name}.{req}"
             hold.touch()
-        track(1)
+        if not counted:
+            track(1)
         bump("attempted")
         try:
             with server._vm_lock(server._VM_LOCK_WAIT_SECS):
@@ -229,18 +238,30 @@ def main() -> None:
             track(-1)
             bump("finished")
 
+    def held() -> bool:
+        # Holds (see the request priority above, and the testScript's
+        # pause()): a `polling` worker stands down for any hold, a
+        # `fifo` worker only for `hold.all.*` (a `polling` caller waiting).
+        return (CTL / f"{args.name}.pause").exists() or any(logd.glob("hold.*" if not fifo else "hold.all.*"))
+
     def worker(i: int) -> None:
         while True:
-            # Holds (see the request priority above, and the testScript's
-            # pause()): a `polling` worker stands down for any hold, a
-            # `fifo` worker only for `hold.all.*` (a `polling` caller waiting).
-            if (CTL / f"{args.name}.pause").exists() or any(logd.glob("hold.*" if not fifo else "hold.all.*")):
+            if held():
+                time.sleep(0.5)
+                continue
+            # Counted in flight BEFORE the check that lets the call start:
+            # pause() touches the pause file and then waits for 0 in flight,
+            # so a worker that passes this check is already counted, and one
+            # that is not sees the pause and stands down.
+            track(1)
+            if held():
+                track(-1)
                 time.sleep(0.5)
                 continue
             n = next(counter)
             plan = {"v": VARIANTS[n % len(VARIANTS)], "canary": True,
                     "envcheck": n % 4 == 0, "nonce": uuid.uuid4().hex[:8]}
-            one_call(i, plan, None)
+            one_call(i, plan, None, counted=True)
 
     def requests() -> None:
         d = CTL / f"{args.name}.req"

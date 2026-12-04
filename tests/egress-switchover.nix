@@ -242,10 +242,13 @@ let
     config.age.secrets = lib.genAttrs (keyNames ++ [ "research-agent-host-key" ]) (_: { });
   };
 
-  # Pre-nixos-A hosts have no researchAgent.legacyPaths; research-agent-microvm.nix
-  # (nixos-A's) reads it, and true is exactly the pre-A guest.
+  # Pre-nixos-A hosts have no researchAgent.legacyPaths or researchAgent.slots
+  # (research-vm-roll.nix defines both); research-agent-microvm.nix (nixos-A's)
+  # reads them: true is exactly the pre-A guest, and 2 is the MCP's slot count
+  # (overlays/research-agent-mcp.nix's default) its memory check is made with.
   preALegacyOption = { lib, ... }: {
     options.researchAgent.legacyPaths = lib.mkOption { type = lib.types.bool; default = true; };
+    options.researchAgent.slots = lib.mkOption { type = lib.types.ints.positive; default = 2; };
   };
 
   vmctl = pkgs.writeScript "lane-vmctl" ''

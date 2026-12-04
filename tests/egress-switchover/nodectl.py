@@ -76,9 +76,13 @@ def mount_src(src: str, target: str) -> None:
 def converge(role: str, op: str, want: str, src: str | None) -> None:
     if role == "agent":
         if op == "stop":
-            sh("systemctl", "stop", "sshd.service", check=False)
-            sh("pkill", "-KILL", "-u", "agent", check=False)
-            sh("loginctl", "terminate-user", "agent", check=False)
+            # A stop that failed is answered `failed`, never `down`: the
+            # host would go on as if the guest were off.
+            sh("systemctl", "stop", "sshd.service")
+            # pkill: 1 is "no agent process left" (fine), above it an error.
+            if sh("pkill", "-KILL", "-u", "agent", check=False) > 1:
+                raise RuntimeError("pkill -u agent failed")
+            sh("loginctl", "terminate-user", "agent", check=False)  # rc 1: no session left
             return
         if not src:
             raise RuntimeError("start without a workspace source")
@@ -98,7 +102,7 @@ def converge(role: str, op: str, want: str, src: str | None) -> None:
         sh("systemctl", "start", "sshd.service")
     else:
         if op == "stop":
-            sh("systemctl", "stop", "scraper-http.service", "sshd.service", check=False)
+            sh("systemctl", "stop", "scraper-http.service", "sshd.service")
             return
         if not src:
             raise RuntimeError("start without a workspace source")

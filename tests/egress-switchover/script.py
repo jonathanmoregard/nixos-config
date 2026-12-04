@@ -701,6 +701,12 @@ with subtest("T2b: code2 bump reloads the broker (never restarts it); a long bro
         f"T2b: code_root {h.get('code_root')} / link {link_root} / code2 src {SRC['new2']}"
     r = wait_req("t2b-long")
     assert r["ok"] and r["mode"] == "broker", f"T2b: the long run spanning the reload failed: {r}"
+    # Its session opened before the switch (waited for above); it must also
+    # end after the handover, or the step proves nothing about a run that
+    # spans one (T6b holds its run to the same: in flight at the stop).
+    ho_t = last_ts("research-broker.service", HANDOVER.format("code changed"))
+    assert r["t1"] > ho_t, \
+        f"T2b: t2b-long ended at {r['t1']:.1f}, before the handover at {ho_t:.1f}: it spanned nothing"
     wait_released("research-agent", n_agent)
     wait_released("scraper", n_scraper)
     # The roll order, unheld (no lane scaffolding here): the research VM
@@ -943,6 +949,9 @@ with subtest("T5p: real chromium, final state: refused popups and navigations en
         code, reply, secs = scraper_post("/session/open", {
             "url": LANE_A + page, "timeout_ms": 20000, "nav_policy": policy})
         sid = reply.get("session_id")
+        if not sid:
+            # Without one the act (the popup it exists to check) never runs.
+            bad.append(f"{case}: the open returned no session_id (http {code} status={reply.get('status')})")
         if actions is None:
             t5p_check(f"{case} open", code, reply, secs, **want)
         else:
@@ -1089,11 +1098,8 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     # Its slot: the only call that can be waiting for one now.
     t6b_deadline = time.time() + 120
     while True:
-        try:
-            if progress("new-mcp").get("locked", 0) > locked0:
-                break
-        except ValueError:
-            pass  # the progress file being rewritten right now
+        if progress("new-mcp").get("locked", 0) > locked0:
+            break
         assert time.time() < t6b_deadline, "T6b: t6b-stopping found no free slot in 120 s with every worker drained"
         time.sleep(0.5)
     resume("new-mcp")
@@ -1396,6 +1402,9 @@ with subtest("T7: a watchdog restart boots the research guest ahead of a deferre
 
 # ---------------------------------------------------------------- End
 with subtest("End: aggregate"):
+    # Every call finished first: new-mcp's workers (the only MCP alive here)
+    # would otherwise leave calls in flight that no assertion below reads.
+    pause("new-mcp")
     rs = records()
     steps = []
     for r in rs:

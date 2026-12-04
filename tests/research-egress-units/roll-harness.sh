@@ -3,8 +3,8 @@
 # sleep stubbed; and the research-agent watchdog script beside it. Time is
 # real; the timings are shrunk by rewriting their assignments in a copy.
 #
-# Inputs (env): roll (the generated script), healthcheck (the watchdog's
-# filled script text).
+# Inputs (env): roll (the generated script), healthcheck and
+# scraperHealthcheck (the two watchdogs' filled script texts).
 set -uo pipefail
 
 fail() {
@@ -28,13 +28,14 @@ rewrite() {
       -e "s|/home/jonathan/.cache/research-agent|$fs/lock|g" \
       -e "s|/run/research-agent/|$fs/run/research-agent/|g" \
       -e "s|/run/research-agent-healthcheck|$fs/run/hc|g" \
+      -e "s|/run/scraper-healthcheck|$fs/run/hc|g" \
       -e "s|/run/research-vm-roll/|$fs/run/research-vm-roll/|g" \
       -e "s|/run/microvm-healthcheck-notify/|$fs/run/notify/|g" \
       -e "s|/nix/var/nix/gcroots/|$fs/gcroots/|g" \
       -e "s|/var/lib/research-vm-roll/|$fs/var/lib/research-vm-roll/|g" \
       -e "s|/var/lib/research-agent/|$fs/var/lib/research-agent/|g" \
       "$src" > "$dst"
-  if grep -nE '(^|[^a-z])/(var/lib/microvms|run/research-agent|home/jonathan|nix/var/nix/gcroots|run/microvm-healthcheck-notify|var/lib/research-vm-roll|run/research-vm-roll|var/lib/research-agent)' "$dst" \
+  if grep -nE '(^|[^a-z])/(var/lib/microvms|run/research-agent|home/jonathan|nix/var/nix/gcroots|run/microvm-healthcheck-notify|var/lib/research-vm-roll|run/research-vm-roll|var/lib/research-agent|run/scraper-healthcheck)' "$dst" \
       | grep -vE '^[0-9]+: *#'; then
     fail "$src: production path left after the rewrite (above)"
   fi
@@ -125,6 +126,8 @@ case "\$*" in
     for l in 0 1; do
       if flock -n "$FS/lock/agent.lock.\$l" true; then echo "\$l free"; else echo "\$l held"; fi
     done > "$W/at-restart"
+    date +%s%N >> "$W/restart-times"
+    [ -f "$W/on-restart" ] && bash "$W/on-restart"
     n=\$(grep -c "^systemctl restart microvm@" "$W/calls.log")
     w=\$(sed -n "\${n}p" "$W/restart-plan"); [ -n "\$w" ] || w=\$(tail -n 1 "$W/restart-plan")
     if [ "\$w" = ok ]; then echo active > "$W/vmstate"; : > "$W/up"; exit 0; fi
@@ -178,9 +181,17 @@ held() { ! flock -n "$FS/lock/agent.lock.$1" true; }
 marker() { [ -e "$FS/run/research-agent/rolling" ]; }
 logs() { grep -qF "$1" "$W/out.log"; }
 
-# The research-agent watchdog, paths moved under this workspace's fs.
+# The workspace instance's watchdog, paths moved under its fs. HC_ONLINE=1:
+# the research-agent one's host_online gate passes (no network here; the
+# scraper's has none).
 hc() {
-  rewrite "$healthcheck" "$W/hc.sh" "$FS"
+  local src=$healthcheck
+  [ "$INST" = scraper ] && src=$scraperHealthcheck
+  rewrite "$src" "$W/hc.sh" "$FS"
+  if [ "${HC_ONLINE:-0}" = 1 ] && [ "$INST" = research-agent ]; then
+    [ "$(grep -c '^host_online() {$' "$W/hc.sh")" = 1 ] || fail "the watchdog's host_online changed shape"
+    sed -i 's/^host_online() {$/host_online() { return 0;/' "$W/hc.sh"
+  fi
   PATH="$W/stubs:$PATH" bash "$W/hc.sh" >> "$W/hc.log" 2>&1
 }
 
@@ -348,13 +359,29 @@ echo "a-unreadable: deferred: ok"
 # (while the roll waits for slot 1) its booted runner goes back to OLD; the
 # roll that wins every slot must defer, not boot NEW ahead of it.
 ws a-recheck research-agent
-# SLOT_WAIT counts whole seconds, so 2 can leave as little as ~1 s of wait:
-# under load the 1.2 s holder could outlast it and the roll defer on the
-# slot wait instead of at the re-check. 4 leaves at least 3 s.
 set_var "$W/roll" SLOT_WAIT 4
-flock "$FS/lock/agent.lock.1" bash -c "'$REALSLEEP' 0.6; ln -sfn '$FS/store-b-scraper' '$FS/var/lib/microvms/scraper/booted'; '$REALSLEEP' 0.6" &
-holder=$!
+# A loaded builder: the roll reaches its first check late (need()'s
+# systemctl answers after 0.7 s); the choreography must not depend on that.
+mv "$W/stubs/systemctl" "$W/stubs/systemctl.real"
+cat > "$W/stubs/systemctl" <<STUB
+#!$BASH_BIN
+[ "\$*" = "show -P ActiveState microvm@research-agent.service" ] && "$REALSLEEP" 0.7
+exec "$W/stubs/systemctl.real" "\$@"
+STUB
+chmod +x "$W/stubs/systemctl"
+# The holder flips the scraper's booted runner back to OLD only once the
+# roll waits for slot 1 (its first check passed), then releases slot 1: the
+# roll wins every slot after the flip, whatever the timing.
 source_file "$FS/store-b-scraper" "$OLD/scraper"
+cat > "$W/holder.sh" <<STUB
+for _ in \$(seq 400); do
+  grep -qF 'waiting for slot 1' "$W/out.log" 2>/dev/null && break
+  "$REALSLEEP" 0.05
+done
+ln -sfn "$FS/store-b-scraper" "$FS/var/lib/microvms/scraper/booted"
+STUB
+flock "$FS/lock/agent.lock.1" bash "$W/holder.sh" &
+holder=$!
 for _ in $(seq 100); do held 1 && break; "$REALSLEEP" 0.05; done
 run_roll
 wait "$holder" 2>/dev/null
@@ -438,9 +465,11 @@ hold_until() {
 at_restart() { grep -qx "$1" "$W/at-restart" 2>/dev/null; }
 line_of() { grep -nF "$1" "$W/out.log" | head -n 1 | cut -d: -f1; }
 
-# start_server: a slot-only research server's admission loop over the two
-# slots (LOCK_NB on each, as research() does), a 0.05 s tick, 0.3 s runs.
+# start_server [run s]: a slot-only research server's admission loop over
+# the two slots (LOCK_NB on each, as research() does), a 0.05 s tick, runs
+# of 0.3 s unless given.
 start_server() {
+  local run=${1:-0.3}
   cat > "$W/server.sh" <<STUB
 while [ ! -e "$W/stop" ]; do
   won=""
@@ -451,7 +480,7 @@ while [ ! -e "$W/stop" ]; do
   done
   if [ -n "\$won" ]; then
     echo "\$won" >> "$W/admissions"
-    "$REALSLEEP" 0.3
+    "$REALSLEEP" $run
     exec {s}<&-
   fi
   "$REALSLEEP" 0.05
@@ -464,6 +493,12 @@ STUB
   fail "$CASE: the stub server admitted nothing"
 }
 admitted() { wc -l < "$W/admissions"; }
+# admitted_after <n>: up to 10 s for an admission past <n>.
+admitted_after() {
+  local _
+  for _ in $(seq 200); do [ "$(admitted)" -gt "$1" ] && return 0; "$REALSLEEP" 0.05; done
+  return 1
+}
 
 # One slot busy: the roll holds no slot while it waits for it, so calls keep
 # being admitted on the free one; when the run ends the roll drains and rolls.
@@ -475,11 +510,11 @@ set_var "$W/roll" SLOT_WAIT 20
 hold_until "$FS/lock/agent.lock.1" "$W/release-1"
 bg_roll
 wait_log "waiting for slot 1"
-start_server
+# Calls of 1.2 s (a slow builder): a fixed look one second on would see none.
+start_server 1.2
 n0=$(admitted)
-"$REALSLEEP" 1
+admitted_after "$n0" || fail "$CASE: no call was admitted on the free slot 0 while the roll waited for slot 1"
 n1=$(admitted)
-[ "$n1" -gt "$n0" ] || fail "$CASE: no call was admitted on the free slot 0 while the roll waited for slot 1"
 [ "$(calls "restart microvm@research-agent.service")" = 0 ] || fail "$CASE: rolled while a run held slot 1"
 touch "$W/release-1"; wait "$HOLDER"
 wait "$ROLL"; RC=$?
@@ -487,7 +522,7 @@ touch "$W/stop"; wait "$SERVER"
 [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
 [ "$(calls "restart microvm@research-agent.service")" = 1 ] || fail "$CASE: did not drain and roll once slot 1 was free"
 at_restart "0 held" && at_restart "1 held" || fail "$CASE: at the restart the roll must hold every slot: $(cat "$W/at-restart" 2>/dev/null)"
-echo "$CASE: $((n1 - n0)) call(s) admitted in 1 s of the wait, then rolled: ok"
+echo "$CASE: $((n1 - n0)) more call(s) admitted during the wait, then rolled: ok"
 
 # The busy slot frees: the roll takes it and keeps it, then waits for the
 # rest in order (here slot 0, which a call took during the first wait).
@@ -578,9 +613,8 @@ start_server
 bg_roll
 wait_log "waiting for slot 0"
 n0=$(admitted)
-"$REALSLEEP" 1
+admitted_after "$n0" || fail "$CASE: the server must keep serving slot 1 while the roll waits for slot 0"
 n1=$(admitted)
-[ "$n1" -gt "$n0" ] || fail "$CASE: the server must keep serving slot 1 while the roll waits for slot 0"
 touch "$W/release-0"; wait "$HOLDER"
 wait "$ROLL"; RC=$?
 [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
@@ -590,7 +624,7 @@ n2=$(admitted)
 for _ in $(seq 100); do [ "$(admitted)" -gt "$n2" ] && break; "$REALSLEEP" 0.05; done
 [ "$(admitted)" -gt "$n2" ] || fail "$CASE: the server admitted nothing after the roll released"
 touch "$W/stop"; wait "$SERVER"
-echo "$CASE: drained ($((n1 - n0)) admission(s) in 1 s of the wait): ok"
+echo "$CASE: drained ($((n1 - n0)) more admission(s) during the wait): ok"
 
 # ---- Two rolls at once: one roll lock --------------------------------------
 #
@@ -667,3 +701,92 @@ held 0 && fail "$CASE: slot 0 held while one roll waits for slot 1 and the other
 as_a; kill -s TERM -- "-$RA"; wait "$RA"
 touch "$WA/release-1"; wait "$h1"
 echo "$CASE: deferred in ${ELAPSED}s holding nothing: ok"
+
+# ---- The watchdogs re-check the roll right before restarting --------------
+#
+# A watchdog tick that passed its roll check before the roll set the marker
+# probes the VM the roll is restarting: that probe fails, and the strike it
+# adds (the third here) would queue a competing restart and spend the give-up
+# budget. The check is made again where the restart is queued.
+for inst in research-agent scraper; do
+  CASE=hc-race-$inst
+  ws "$CASE" "$inst"
+  echo inactive > "$W/rollstate"
+  echo 2 > "$FS/run/hc/fail-count"
+  echo 0 > "$FS/run/hc/last-restart-epoch"
+  # The probe fails because the roll marks and restarts the VM meanwhile.
+  cat > "$W/stubs/ssh-keyscan" <<STUB
+#!$BASH_BIN
+echo "ssh-keyscan \$*" >> "$W/calls.log"
+: > "$FS/run/research-agent/rolling"
+echo active > "$W/rollstate"
+exit 1
+STUB
+  HC_ONLINE=1 hc
+  grep -q '^ssh-keyscan' "$W/calls.log" || fail "$CASE: precondition: the watchdog did not probe"
+  grep -q 'restart --no-block' "$W/calls.log" && fail "$CASE: the watchdog queued a restart while a drained roll ran"
+  grep -q 'drained roll in progress' "$W/hc.log" || fail "$CASE: the watchdog did not name the roll it stood down for"
+  [ "$(cat "$FS/run/hc/restart-burst-count" 2>/dev/null || echo 0)" = 0 ] || fail "$CASE: the give-up budget was spent"
+  echo "$CASE: no competing restart: ok"
+done
+
+# ---- The readiness probe is bounded as a whole ----------------------------
+#
+# ssh's ConnectTimeout covers the connection and the key exchange only. A
+# guest that accepts and then hangs (authentication, the session) must not
+# keep every slot and the marker past READY_TIMEOUT.
+CASE=ready-ssh-hang
+ws "$CASE" research-agent
+set_var "$W/roll" READY_PROBE_S 2
+cat > "$W/stubs/ssh" <<STUB
+#!$BASH_BIN
+echo "ssh \$*" >> "$W/calls.log"
+exec $REALSLEEP 60
+STUB
+run_roll 40
+[ "$RC" = 1 ] || fail "$CASE: a guest whose ssh hangs must be given up on at READY_TIMEOUT (rc=1), got rc=$RC after ${ELAPSED}s"
+[ "$ELAPSED" -le 15 ] || fail "$CASE: gave up after ${ELAPSED}s against a 4 s ceiling and a 2 s probe"
+logs "released every slot and the marker" || fail "$CASE: no give-up notice"
+held 0 || held 1 && fail "$CASE: a slot is still held"
+marker && fail "$CASE: marker left"
+echo "$CASE: gave up in ${ELAPSED}s: ok"
+
+# ---- Back-to-back drains let the queued calls in first ---------------------
+#
+# `current` changes during a roll, so the same run rolls again. A call that
+# queued behind the first roll (polling its slot every 1 s; the FIFO head
+# tries every ~2 s) must get a slot before the second roll restarts the VM:
+# a roll that re-took every slot the moment it gave them back would make it
+# wait out both rolls' caps, past the 1800 s one roll is bounded to.
+CASE=handoff
+ws "$CASE" research-agent
+set_var "$W/roll" SLOT_WAIT 20
+set_var "$W/roll" HANDOFF_S 3
+source_file "$FS/store-c" "$NEW"
+cat > "$W/on-restart" <<STUB
+if [ ! -e "$W/relinked" ]; then
+  ln -sfn "$FS/store-c" "$FS/var/lib/microvms/research-agent/current"
+  : > "$W/relinked"
+fi
+STUB
+bg_roll
+for _ in $(seq 200); do marker && break; "$REALSLEEP" 0.05; done
+marker || fail "$CASE: precondition: the first roll never marked"
+# The queued call: polls slot 0 every 1 s, runs 0.3 s once it has it.
+cat > "$W/caller.sh" <<STUB
+until flock -n -x "$FS/lock/agent.lock.0" bash -c 'date +%s%N > "$W/admitted"; "$REALSLEEP" 0.3'; do
+  "$REALSLEEP" 1
+done
+STUB
+bash "$W/caller.sh" &
+caller=$!
+wait "$ROLL"; RC=$?
+for _ in $(seq 200); do kill -0 "$caller" 2>/dev/null || break; "$REALSLEEP" 0.05; done
+kill "$caller" 2>/dev/null; wait "$caller" 2>/dev/null
+[ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+[ "$(calls "restart microvm@research-agent.service")" = 2 ] || fail "$CASE: precondition: expected two rolls"
+[ -s "$W/admitted" ] || fail "$CASE: the queued call was never admitted"
+second=$(sed -n 2p "$W/restart-times")
+[ "$(cat "$W/admitted")" -lt "$second" ] \
+  || fail "$CASE: the queued call got its slot only after the second roll's restart (the roll re-took every slot at once)"
+echo "$CASE: the queued call ran between the two rolls: ok"

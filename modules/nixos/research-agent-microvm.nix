@@ -26,8 +26,22 @@ let
   # Egress-broker switchover (research-vm-roll.nix): while true, the old
   # direct paths stay open next to the broker.
   legacyPaths = config.researchAgent.legacyPaths;
+  # Guest memory (MiB; see `mem` below for its history) and the two terms
+  # of research-agent's sizing invariant `slots * cap + guest_base <= mem`
+  # (scripts/lib/memguard.sh, tests/test_memguard.py): the per-call memguard
+  # cap and the guest's own base. Its third term, the slot count, is set
+  # here (researchAgent.slots), so the check is made here too.
+  guestMemMiB = 4224;
+  memguardCapMiB = 1536;
+  guestBaseMiB = 1100;
+  slots = config.researchAgent.slots;
 in
 {
+  assertions = [{
+    assertion = slots * memguardCapMiB + guestBaseMiB <= guestMemMiB;
+    message = "research-agent microvm: ${toString slots} slots x ${toString memguardCapMiB} MiB (memguard cap) + ${toString guestBaseMiB} MiB (guest base) = ${toString (slots * memguardCapMiB + guestBaseMiB)} MiB > mem ${toString guestMemMiB} MiB; the per-call cap could not stop VM-wide reclaim. Raise mem with researchAgent.slots (or lower both)";
+  }];
+
   # microvm.nix restarts the VM only when the guest toplevel changes,
   # which a share-source bump does not.
   systemd.services."microvm@research-agent".restartTriggers = [ researchAgentSrc ];
@@ -80,7 +94,8 @@ in
         # 2 * 1536 + ~1100 = 4172 MiB (research-agent scripts/lib/memguard.sh,
         # tests/test_memguard.py). 6 slots x 1536 MiB had broken it, so the
         # per-call cap could not stop VM-wide reclaim. Not near 2048.
-        mem = 4224;
+        # Asserted against researchAgent.slots above.
+        mem = guestMemMiB;
 
         shares = [
           {

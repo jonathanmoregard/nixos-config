@@ -24,7 +24,10 @@
 #     waits; a kill or deferral gives every slot back; and the roll drains
 #     against a slot-only server cycling short runs. Two rolls started
 #     together take the roll lock in turn: the second holds no slot until
-#     the first releases, and defers past slotWaitSeconds.
+#     the first releases, and defers past slotWaitSeconds. A roll right
+#     after another lets the calls queued behind the first take their slots
+#     before it drains; a readiness probe whose ssh hangs is bounded; and
+#     both watchdogs check for the roll again where they queue a restart.
 #   G3 (g3-harness.sh): the installed research-mcp-protocheck refuses
 #     while the scraper's booted code is not its current code.
 #
@@ -106,8 +109,8 @@ let
 
   expectedTriggers = map (n: base.age.secrets.${n}.file) credentials;
 
-  # The roll script exactly as the unit runs it, and the research-agent
-  # watchdog's script as its module fills it.
+  # The roll script exactly as the unit runs it, and the two watchdogs'
+  # scripts as their modules fill them.
   rollExec = base.systemd.services."research-vm-roll@".serviceConfig.ExecStart;
   roll = lib.removeSuffix " %i" rollExec;
   # G3, the package the host installs.
@@ -116,6 +119,10 @@ let
     base.environment.systemPackages;
   healthcheck = pkgs.writeText "research-agent-healthcheck.sh"
     (import ../../lib/script.nix ../../modules/nixos/research-agent-healthcheck.sh {
+      keyscanTypes = "ed25519";
+    });
+  scraperHealthcheck = pkgs.writeText "scraper-healthcheck.sh"
+    (import ../../lib/script.nix ../../modules/nixos/scraper-healthcheck.sh {
       keyscanTypes = "ed25519";
     });
 in
@@ -137,7 +144,7 @@ pkgs.runCommand "research-egress-units"
   rotatedUnit = "${unitOf rotated}/research-broker.service";
   expected = lib.concatStringsSep "\n" expectedTriggers;
   rotatedFile = rotated.age.secrets.tradera-app-key.file;
-  inherit roll healthcheck protocheck;
+  inherit roll healthcheck scraperHealthcheck protocheck;
   nativeBuildInputs = with pkgs; [ bash coreutils util-linux gnused gnugrep ];
 } ''
   fail() { echo "FAIL: $*"; exit 1; }

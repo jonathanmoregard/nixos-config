@@ -33,7 +33,9 @@
 #               scraper ignores (ungated, as before the switchover).
 #               vm-egress-switchover T7 drives it. G3 refuses broker-only
 #               until the scraper runs current code;
-#   2. drain:   flock the roll lock (one roll at a time), then every
+#   2. drain:   flock the roll lock (one roll at a time); within 5 s of
+#               the last roll's release, let the calls queued behind it
+#               take their slots first; then every
 #               research slot, probe first: all free, hold
 #               them; one busy, wait for it holding none (the others keep
 #               serving), then keep it and take the rest in order
@@ -95,6 +97,12 @@ let
       # One roll at a time: both instances share the slots (and this
       # StateDirectory, root's, 0700, so root may create the file here).
       ROLL_LOCK=/var/lib/research-vm-roll/roll.lock
+      # When a roll last gave the slots back, and how long the next one lets
+      # queued calls have them first (acquire_all).
+      RELEASED=/var/lib/research-vm-roll/released
+      HANDOFF_S=5
+      # Each command of the readiness probe, whole (ready()).
+      READY_PROBE_S=15
       PENDING_NOTIFY_S=86400
       RESEARCH_VM_KEY=${config.age.secrets.research-agent-host-key.path}
       HOST_PUB=/var/lib/research-agent/vm-ssh/ssh_host_ed25519_key.pub
@@ -128,8 +136,11 @@ let
       # The slots, then the roll lock: the next roll starts on free slots.
       release_all() {
         local fd
-        for fd in "''${FDS[@]}"; do exec {fd}<&-; done
-        FDS=()
+        if [ "''${#FDS[@]}" -gt 0 ]; then
+          for fd in "''${FDS[@]}"; do exec {fd}<&-; done
+          FDS=()
+          date +%s > "$RELEASED" 2>/dev/null || true
+        fi
         if [ -n "$ROLL_FD" ]; then
           exec {ROLL_FD}<&-
           ROLL_FD=""
@@ -200,7 +211,7 @@ let
       # calls never wait behind a long run AND the roll.
       DRAIN_WHY=""
       acquire_all() {
-        local i busy="" left
+        local i busy="" left released
         DEADLINE=$(( $(date +%s) + SLOT_WAIT ))
         DRAIN_WHY="a run held a slot for ''${SLOT_WAIT}s"
         exec {ROLL_FD}>>"$ROLL_LOCK" || config_error "cannot open the roll lock $ROLL_LOCK"
@@ -215,6 +226,22 @@ let
             fi
             flock -x -w "$(( left < 60 ? left : 60 ))" "$ROLL_FD" && break
             log "still waiting for the roll lock"
+          done
+        fi
+        # Back-to-back drains (this run rolling again for a change that
+        # landed during its roll, or the scraper roll's kick of the research
+        # roll): the calls that queued behind the last roll go first. Their
+        # FIFO head tries the slots every ~2 s (research-agent
+        # _VM_LOCK_HEAD_POLL_SECS, jittered up to 2.5 s); probed at once, the
+        # slots just freed are this roll's, and those calls wait out a
+        # second roll's caps too, past the 1800 s ONE roll is bounded to
+        # (the assertion below). Within the same deadline; holding no slot.
+        released=$(tr -cd 0-9 2>/dev/null < "$RELEASED" || true)
+        released=''${released:-0}
+        if [ $(( $(date +%s) - released )) -lt "$HANDOFF_S" ]; then
+          log "the last roll released the slots under ''${HANDOFF_S}s ago; queued calls take them first"
+          while [ "$(date +%s)" -lt $(( released + HANDOFF_S )) ] && [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            sleep 1
           done
         fi
         for ((i = 0; i < SLOTS; i++)); do
@@ -364,17 +391,24 @@ let
         done
       }
 
+      # Every command bounded whole (READY_PROBE_S, then SIGKILL 2 s on):
+      # ssh's ConnectTimeout covers the connection and key exchange only, so
+      # a guest that accepts and then hangs in authentication or the session
+      # would hold every slot and the marker past READY_TIMEOUT. At most
+      # three commands, 51 s: inside the minute the assertion below keeps
+      # for the last probe and the restart job.
       ready() {
         local h
         if [ "$inst" = research-agent ]; then
-          ssh-keyscan -t ed25519 -p 2223 -T 10 127.0.0.1 2>/dev/null | grep -q ' ssh-ed25519 ' || return 1
+          timeout -k 2 "$READY_PROBE_S" ssh-keyscan -t ed25519 -p 2223 -T 10 127.0.0.1 2>/dev/null \
+            | grep -q ' ssh-ed25519 ' || return 1
           local kh=/run/research-vm-roll/$inst/known_hosts
           if [ -r "$HOST_PUB" ]; then
             printf '[127.0.0.1]:2223 %s\n' "$(cut -d' ' -f1,2 "$HOST_PUB")" > "$kh"
           else
-            ssh-keyscan -t ed25519 -p 2223 -T 10 127.0.0.1 2>/dev/null > "$kh" || return 1
+            timeout -k 2 "$READY_PROBE_S" ssh-keyscan -t ed25519 -p 2223 -T 10 127.0.0.1 2>/dev/null > "$kh" || return 1
           fi
-          ssh -F /dev/null -i "$RESEARCH_VM_KEY" -p 2223 \
+          timeout -k 2 "$READY_PROBE_S" ssh -F /dev/null -i "$RESEARCH_VM_KEY" -p 2223 \
             -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10 \
             -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$kh" \
             agent@127.0.0.1 true </dev/null >/dev/null 2>&1
