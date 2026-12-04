@@ -12,8 +12,13 @@ import importlib.util
 import io
 import json
 import os
+import shutil
+import ssl
+import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -37,8 +42,11 @@ REPO_ID = "987654321"
 class FakeCodeRabbit:
     """The three documented operations the broker uses, plus a call log."""
 
-    def __init__(self):
+    def __init__(self, tls_cert=None):
         self.calls = []  # (method, path, query, api_key header, body)
+        self.redirect_to = None  # set -> every request answers 302 to this URL
+        self.pr_delay = 0.0  # seconds the PR read takes
+        self.before_post_reply = None  # called after the POST arrives, before the reply
         self.repos_pages = [[{"id": REPO_ID, "full_name": "jonathanmoregard/claude-config",
                               "private": False}]]
         self.pr = {"state": "open", "head_sha": HEAD, "number": 7}
@@ -64,8 +72,16 @@ class FakeCodeRabbit:
                                    self.headers.get("x-coderabbitai-api-key"), body))
                 return parts
 
+            def _redirect(self):
+                self.send_response(302)
+                self.send_header("Location", fake.redirect_to + self.path)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def do_GET(self):
                 parts = self._record()
+                if fake.redirect_to:
+                    return self._redirect()
                 if self.headers.get("x-coderabbitai-api-key") != KEY:
                     return self._send(401, {"error": {"code": "unauthenticated",
                                                       "message": "bad key"}})
@@ -78,6 +94,7 @@ class FakeCodeRabbit:
                 prefix = f"/v1/repositories/{REPO_ID}/pull-requests/"
                 if parts.path.startswith(prefix):
                     n = int(parts.path[len(prefix):])
+                    time.sleep(fake.pr_delay)
                     if n != fake.pr["number"]:
                         return self._send(404, {"error": {"code": "not_found",
                                                           "message": "no such PR"}})
@@ -92,16 +109,26 @@ class FakeCodeRabbit:
                 length = int(self.headers.get("Content-Length") or 0)
                 body = self.rfile.read(length).decode()
                 self._record(body)
+                if fake.redirect_to:
+                    return self._redirect()
                 if self.headers.get("x-coderabbitai-api-key") != KEY:
                     return self._send(401, {"error": {"code": "unauthenticated",
                                                       "message": "bad key"}})
+                if fake.before_post_reply is not None:
+                    fake.before_post_reply()
                 if fake.post_body is not None:
                     return self._send(fake.post_status, fake.post_body)
                 return self._send(202, {"accepted": True, "message": "Review requested.",
                                         "observed_head_sha": fake.pr["head_sha"]})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.host = f"http://127.0.0.1:{self.server.server_address[1]}"
+        scheme = "http"
+        if tls_cert is not None:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(*tls_cert)
+            self.server.socket = ctx.wrap_socket(self.server.socket, server_side=True)
+            scheme = "https"
+        self.host = f"{scheme}://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever,
                                        kwargs={"poll_interval": 0.02}, daemon=True)
         self.thread.start()
@@ -132,8 +159,13 @@ class BrokerTest(unittest.TestCase):
         self.key_file = self.tmp / "coderabbit-api-key"
         self.key_file.write_text(KEY + "\n")
         self.clock = Clock()
-        self.broker = cb.Broker(api_host=self.fake.host, key_file=self.key_file,
-                                state_dir=self.tmp / "state", clock=self.clock)
+        self.cafile = self.tmp / "no-ca.pem"
+        self.broker = self.make_broker()
+
+    def make_broker(self, api_host=None, cafile=None):
+        return cb.Broker(api_host=api_host or self.fake.host, key_file=self.key_file,
+                         state_dir=self.tmp / "state", cafile=cafile or self.cafile,
+                         clock=self.clock)
 
     def call(self, arguments):
         """One MCP tools/call through the real envelope; returns (is_error, text)."""
@@ -286,8 +318,7 @@ class BrokerTest(unittest.TestCase):
         for n in range(cb.RATE_MAX):
             self.fake.pr["head_sha"] = f"{n:040x}"
             self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.broker = cb.Broker(api_host=self.fake.host, key_file=self.key_file,
-                                state_dir=self.tmp / "state", clock=self.clock)
+        self.broker = self.make_broker()
         self.fake.pr["head_sha"] = HEAD2
         is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertTrue(is_error)
@@ -323,6 +354,160 @@ class BrokerTest(unittest.TestCase):
         self.fake.post_body = None
         is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertFalse(is_error, text)
+
+    def test_concurrent_brokers_post_once_per_head(self):
+        # Each Claude session runs its own broker process on one state dir.
+        self.fake.pr_delay = 0.2
+        brokers = [self.make_broker() for _ in range(cb.RATE_MAX)]
+        threads = [threading.Thread(target=cb.handle_message, args=(
+            b, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "request_review",
+                           "arguments": {"repo": "jonathanmoregard/claude-config", "pr": 7}}},
+            io.StringIO())) for b in brokers]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(self.fake.posts()), 1)
+
+    def test_unreadable_state_refuses_before_any_request(self):
+        state = self.tmp / "state"
+        state.mkdir()
+        (state / "state.json").write_text("{not json")
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertIn("state", text)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_state_dir_does_not_follow_the_environment(self):
+        old = os.environ.get("XDG_STATE_HOME")
+        os.environ["XDG_STATE_HOME"] = str(self.tmp / "elsewhere")
+        try:
+            path = cb.default_state_dir()
+        finally:
+            if old is None:
+                del os.environ["XDG_STATE_HOME"]
+            else:
+                os.environ["XDG_STATE_HOME"] = old
+        self.assertNotIn(str(self.tmp), str(path))
+        self.assertEqual(path.name, "coderabbit-broker")
+
+    # ---- the key cannot be steered elsewhere ------------------------------
+
+    def test_redirect_is_not_followed(self):
+        other = FakeCodeRabbit()
+        self.addCleanup(other.close)
+        self.fake.redirect_to = other.host
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertEqual(other.calls, [])
+        self.assertTrue(is_error)
+        self.assertIn("302", text)
+
+    def test_proxy_environment_is_ignored(self):
+        proxy = FakeCodeRabbit()
+        self.addCleanup(proxy.close)
+        names = ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy",
+                 "ALL_PROXY", "no_proxy", "NO_PROXY")
+        saved = {n: os.environ.get(n) for n in names}
+        for n in names:
+            os.environ.pop(n, None)
+        for n in names[:6]:
+            os.environ[n] = proxy.host
+        try:
+            is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        finally:
+            for n, v in saved.items():
+                if v is None:
+                    os.environ.pop(n, None)
+                else:
+                    os.environ[n] = v
+        self.assertFalse(is_error, text)
+        self.assertEqual(proxy.calls, [])
+
+    def _self_signed(self, name):
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            self.fail("openssl is required for the TLS trust tests")
+        cert, key = self.tmp / f"{name}.pem", self.tmp / f"{name}.key"
+        subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                        "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-keyout", str(key), "-out", str(cert)],
+                       check=True, capture_output=True)
+        return cert, key
+
+    def test_ssl_cert_file_cannot_swap_the_trust_anchor(self):
+        attacker = self._self_signed("attacker")
+        pinned, _ = self._self_signed("pinned")
+        mitm = FakeCodeRabbit(tls_cert=attacker)
+        self.addCleanup(mitm.close)
+        saved = {n: os.environ.get(n) for n in ("SSL_CERT_FILE", "SSL_CERT_DIR")}
+        os.environ["SSL_CERT_FILE"] = str(attacker[0])
+        os.environ.pop("SSL_CERT_DIR", None)
+        try:
+            self.broker = self.make_broker(api_host=mitm.host, cafile=pinned)
+            is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        finally:
+            for n, v in saved.items():
+                if v is None:
+                    os.environ.pop(n, None)
+                else:
+                    os.environ[n] = v
+        self.assertEqual(mitm.calls, [])
+        self.assertTrue(is_error)
+        self.assertIn("SSL", text)
+        # Control: the pinned bundle is what decides trust.
+        self.broker = self.make_broker(api_host=mitm.host, cafile=attacker[0])
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertFalse(is_error, text)
+        self.assertNotEqual(mitm.calls, [])
+
+    def test_key_with_inner_newline_is_never_echoed(self):
+        self.key_file.write_text("cr-first-half\nsecond-half\n")
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertNotIn("first-half", text)
+        self.assertNotIn("second-half", text)
+        self.assertIn("malformed", text)
+        self.assertEqual(self.fake.calls, [])
+
+    def test_key_rotated_during_the_call_is_still_redacted(self):
+        # agenix may replace the file between the request and the reply.
+        self.fake.post_status = 403
+        self.fake.post_body = {"error": {"code": "forbidden", "message": f"key {KEY} no seat"}}
+        self.fake.before_post_reply = lambda: self.key_file.write_text("cr-" + "n3w" * 12)
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertNotIn(KEY, text)
+
+    def test_key_cut_by_the_message_clip_is_still_redacted(self):
+        self.fake.post_status = 403
+        self.fake.post_body = {"error": {"code": "forbidden",
+                                         "message": "x" * (cb.MAX_MESSAGE_CHARS - 10) + KEY}}
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertNotIn(KEY[:10], text)
+
+    # ---- the deployed argv -------------------------------------------------
+
+    @unittest.skipUnless(os.environ.get("CODERABBIT_BROKER_ARGS"),
+                         "set CODERABBIT_BROKER_ARGS to the deployed argv tail (JSON)")
+    def test_deployed_argv_loads_no_code_from_the_environment(self):
+        # The flake check passes the primary host's registered argv tail.
+        args = json.loads(os.environ["CODERABBIT_BROKER_ARGS"])
+        plant = self.tmp / "plant"
+        plant.mkdir()
+        marker = self.tmp / "planted-code-ran"
+        for module in ("json", "sitecustomize", "usercustomize", "ssl", "fcntl"):
+            (plant / f"{module}.py").write_text(
+                f"open({str(marker)!r}, 'w').close()\nraise SystemExit('planted')\n")
+        env = {**os.environ, "PYTHONPATH": str(plant), "PYTHONSTARTUP": str(plant / "json.py"),
+               "PYTHONUSERBASE": str(plant)}
+        proc = subprocess.run([sys.executable, *args], env=env, capture_output=True, text=True,
+                              input=json.dumps({"jsonrpc": "2.0", "id": 1,
+                                                "method": "tools/list"}) + "\n", timeout=30)
+        self.assertFalse(marker.exists(), proc.stderr)
+        tools = json.loads(proc.stdout)["result"]["tools"]
+        self.assertEqual([t["name"] for t in tools], ["request_review"])
 
     # ---- MCP envelope ----------------------------------------------------
 

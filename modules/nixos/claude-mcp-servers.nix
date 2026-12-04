@@ -40,10 +40,17 @@ in
       jobs_broker = served "jobs-broker" 600000;
       # Asks CodeRabbit to review a PR head; reads the agenix key itself so
       # agents never hold it. Served from the store, not the runtime checkout:
-      # the code that holds the key is not agent-editable.
+      # the code that holds the key is not agent-editable. -I keeps PYTHON*
+      # variables and user site-packages out of that process; the CA bundle
+      # argument replaces SSL_CERT_FILE as its only trust anchor.
       coderabbit_broker = {
         command = python3;
-        args = [ "${./coderabbit-broker/server.py}" ];
+        args = [
+          "-I"
+          "${./coderabbit-broker/server.py}"
+          "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+        ];
+        literalArgs = [ "-I" ];
         timeout = 180000;
       };
     };

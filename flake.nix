@@ -430,8 +430,12 @@
         # Not a VM lane: the CodeRabbit nudge broker's gates (owner, open PR,
         # rate limit, once per head) and key hygiene against a local fake of
         # CodeRabbit's REST API (modules/nixos/coderabbit-broker). Seconds.
+        # It also runs the primary host's registered argv under planted
+        # PYTHONPATH/user-site code, which must not load.
         coderabbit-broker = pkgsLinux.runCommand "coderabbit-broker-unit" {
-          nativeBuildInputs = [ pkgsLinux.python3 ];
+          nativeBuildInputs = [ pkgsLinux.python3 pkgsLinux.openssl ];
+          CODERABBIT_BROKER_ARGS =
+            builtins.toJSON primaryConfig.claude.mcp.servers.coderabbit_broker.args;
         } ''
           CODERABBIT_BROKER_SRC=${./modules/nixos/coderabbit-broker/server.py} \
             python3 -W error::ResourceWarning ${./tests/coderabbit-broker/test_broker.py} -v

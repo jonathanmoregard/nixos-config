@@ -11,26 +11,36 @@ docs.coderabbit.ai/api/reference/request-pull-request-review).
 Gates, all in this code and all checked before the review request is sent:
   * the repository is OWNER/<name>; anything else is refused;
   * the PR is open (CodeRabbit's own `pull_request.state`);
-  * at most RATE_MAX requests per RATE_WINDOW_SEC across every broker process
-    on this host (the organization's budget is 10/min, shared with reads);
+  * at most RATE_MAX tool calls per RATE_WINDOW_SEC across every broker
+    process on this host, counted under a lock in a state file. A call spends
+    two requests of CodeRabbit's per-organization "pull requests and reviews"
+    budget (10/min: the PR read and the review request) and one or more of the
+    separate "list repositories" budget; an unreadable state file refuses;
   * at most one accepted request per PR head: a second nudge on the same
     commit is refused until a new commit lands.
 
 The reply is CodeRabbit's HTTP status, error code and message, nothing else.
-The key is read per call, sent only in the request header to API_HOST, and
-scrubbed from every string the broker returns.
+The key is read per call, must be one printable token, is sent only in the
+request header to API_HOST, and is scrubbed from every string the broker
+returns.
 
-The host, key path and owner are constants: no argument or environment
-variable can point the key at another host or file.
+The host, key path and owner are constants. The HTTP client ignores proxy
+variables, follows no redirect, and trusts only the CA bundle named by argv
+(a Nix store path the managed MCP allowlist pins), not SSL_CERT_FILE/_DIR.
+Run it with `python3 -I` so PYTHON* variables and user site-packages cannot
+load code into the process that reads the key.
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """
 from __future__ import annotations
 
 import fcntl
+import http.client
 import json
 import os
+import pwd
 import re
+import ssl
 import sys
 import time
 import urllib.error
@@ -55,6 +65,14 @@ _NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
 _ID_RE = re.compile(r"[1-9][0-9]{0,19}")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_KEY_RE = re.compile(r"[\x21-\x7e]{8,512}")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A 3xx is returned to the caller as an HTTPError; the key never follows it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        return None
 
 TOOL = {
     "name": "request_review",
@@ -84,9 +102,12 @@ class Refused(Exception):
 
 
 class Broker:
-    def __init__(self, api_host: str, key_file: Path, state_dir: Path,
+    def __init__(self, api_host: str, key_file: Path, state_dir: Path, cafile: Path,
                  clock: Callable[[], float] = time.time) -> None:
         self.api_host = api_host
+        self.cafile = cafile
+        # Every key this process has sent: the file can rotate mid-call.
+        self._sent_keys: set[str] = set()
         self.key_file = key_file
         self.state_dir = state_dir
         self.clock = clock
@@ -114,16 +135,22 @@ class Broker:
     # ---- state (rate limit, heads already requested) -------------------------
 
     def _load_state(self) -> dict[str, Any]:
+        """A missing file is a fresh start; anything unreadable refuses (fails closed)."""
+        path = self.state_dir / "state.json"
         try:
-            state = json.loads((self.state_dir / "state.json").read_text())
+            state = json.loads(path.read_text())
+        except FileNotFoundError:
+            return {"attempts": [], "requested": {}}
         except (OSError, ValueError):
-            return {"attempts": [], "requested": {}}
-        if not isinstance(state, dict):
-            return {"attempts": [], "requested": {}}
-        attempts = [t for t in state.get("attempts", []) if isinstance(t, (int, float))]
-        requested = state.get("requested")
-        if not isinstance(requested, dict):
-            requested = {}
+            state = None
+        attempts = state.get("attempts") if isinstance(state, dict) else None
+        requested = state.get("requested") if isinstance(state, dict) else None
+        if (not isinstance(attempts, list)
+                or not all(type(t) in (int, float) for t in attempts)
+                or not isinstance(requested, dict)
+                or not all(isinstance(v, str) for v in requested.values())):
+            raise Refused(f"broker state {path} is unreadable; it holds the rate limit, "
+                          "so the broker refuses until the user repairs or removes it")
         return {"attempts": attempts, "requested": requested}
 
     def _save_state(self, state: dict[str, Any]) -> None:
@@ -140,7 +167,18 @@ class Broker:
             key = ""
         if not key:
             raise RuntimeError("the CodeRabbit API key is unavailable on this host")
+        if not _KEY_RE.fullmatch(key):
+            raise RuntimeError("the CodeRabbit API key on this host is malformed")
+        self._sent_keys.add(key)
         return key
+
+    def _opener(self) -> urllib.request.OpenerDirector:
+        handlers: list[urllib.request.BaseHandler] = [
+            urllib.request.ProxyHandler({}), _NoRedirect()]
+        if self.api_host.startswith("https://"):
+            ctx = ssl.create_default_context(cafile=str(self.cafile))
+            handlers.append(urllib.request.HTTPSHandler(context=ctx))
+        return urllib.request.build_opener(*handlers)
 
     def _http(self, key: str, method: str, path: str,
               body: dict[str, Any] | None = None) -> tuple[int, Any]:
@@ -151,12 +189,13 @@ class Broker:
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT_SEC) as resp:
+            with self._opener().open(req, timeout=HTTP_TIMEOUT_SEC) as resp:
                 status, raw = resp.status, resp.read(MAX_RESPONSE_BYTES)
         except urllib.error.HTTPError as exc:
             with exc:
                 status, raw = exc.code, exc.read(MAX_RESPONSE_BYTES)
-        except (urllib.error.URLError, OSError) as exc:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            # Only the exception type: its text can carry request headers.
             reason = getattr(exc, "reason", exc)
             raise RuntimeError(f"CodeRabbit API unreachable: {type(reason).__name__}") from None
         try:
@@ -256,27 +295,25 @@ class Broker:
     # ---- output hygiene -------------------------------------------------------
 
     def scrub(self, text: str) -> str:
-        """Remove the key (whatever the file holds now) and control characters."""
+        """Remove every key sent and the one on file now, then control characters."""
         try:
-            key = self.key_file.read_text().strip()
+            current = self.key_file.read_text().strip()
         except OSError:
-            key = ""
-        if key:
-            text = text.replace(key, "[REDACTED]")
+            current = ""
+        for key in sorted(self._sent_keys | {current}, key=len, reverse=True):
+            if key:
+                text = text.replace(key, "[REDACTED]")
         return _CONTROL_RE.sub("", text)
-
-
-def _clip(value: Any) -> Any:
-    if isinstance(value, str):
-        return value[:MAX_MESSAGE_CHARS]
-    return value
 
 
 def call_tool(broker: Broker, params: object) -> dict[str, Any]:
     arguments = params.get("arguments") if isinstance(params, dict) else None
     try:
         accepted, reply = broker.request_review(arguments if arguments is not None else {})
-        text, is_error = json.dumps({k: _clip(v) for k, v in reply.items()}), not accepted
+        # Scrub before clipping: a clip could cut the key into an unmatched prefix.
+        reply = {k: broker.scrub(v)[:MAX_MESSAGE_CHARS] if isinstance(v, str) else v
+                 for k, v in reply.items()}
+        text, is_error = json.dumps(reply), not accepted
     except Refused as exc:
         text, is_error = f"REFUSED: {exc}", True
     except Exception as exc:  # noqa: BLE001 - every failure becomes a tool error
@@ -320,10 +357,17 @@ def handle_message(broker: Broker, msg: dict[str, Any], out: IO[str]) -> None:
         respond(error={"code": -32601, "message": "Method not found"})
 
 
+def default_state_dir() -> Path:
+    """From the passwd entry, not HOME or XDG_STATE_HOME."""
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "coderabbit-broker"
+
+
 def main() -> None:
-    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
-    broker = Broker(api_host=API_HOST, key_file=KEY_FILE,
-                    state_dir=state_home / "coderabbit-broker")
+    cafile = Path(sys.argv[1]) if len(sys.argv) == 2 else None
+    if cafile is None or not str(cafile).startswith("/nix/store/") or not cafile.is_file():
+        sys.exit("usage: server.py /nix/store/<ca-bundle>")
+    broker = Broker(api_host=API_HOST, key_file=KEY_FILE, state_dir=default_state_dir(),
+                    cafile=cafile)
     for line in sys.stdin:
         try:
             msg = json.loads(line)
