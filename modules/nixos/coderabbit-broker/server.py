@@ -55,7 +55,10 @@ from typing import IO, Any
 OWNER = "jonathanmoregard"
 RATE_MAX = 3
 RATE_WINDOW_SEC = 60
-HTTP_TIMEOUT_SEC = 30
+# Per socket operation. A body is read by whatever has arrived and the call
+# deadline is checked between reads, so a call overruns its budget by at most
+# one of these: 150 + 20 s stays inside the 180 s MCP timeout.
+HTTP_TIMEOUT_SEC = 20
 MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_REPO_PAGES = 10
 MAX_MESSAGE_CHARS = 500
@@ -201,10 +204,14 @@ class Broker:
                 raise TimeoutError("call budget exhausted")
             timeout = min(HTTP_TIMEOUT_SEC, remaining)
             with self._opener().open(req, timeout=timeout) as resp:
-                status, raw = resp.status, resp.read(MAX_RESPONSE_BYTES)
+                status, raw = resp.status, self._read_body(resp)
         except urllib.error.HTTPError as exc:
-            with exc:
-                status, raw = exc.code, exc.read(MAX_RESPONSE_BYTES)
+            try:
+                with exc:
+                    status, raw = exc.code, self._read_body(exc)
+            except (OSError, ValueError, http.client.HTTPException) as inner:
+                raise RuntimeError(
+                    f"CodeRabbit API unreachable: {type(inner).__name__}") from None
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
             # Only the exception type: its text can carry request headers.
             reason = getattr(exc, "reason", exc)
@@ -213,6 +220,20 @@ class Broker:
             return status, json.loads(raw) if raw else None
         except ValueError:
             return status, None
+
+    def _read_body(self, resp: Any) -> bytes:
+        """Read to EOF or MAX_RESPONSE_BYTES, checking the call deadline between reads."""
+        chunks: list[bytes] = []
+        size = 0
+        while size < MAX_RESPONSE_BYTES:
+            if time.monotonic() >= self._deadline:
+                raise TimeoutError("call budget exhausted")
+            chunk = resp.read1(MAX_RESPONSE_BYTES - size)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks)
 
     @staticmethod
     def _error_text(what: str, status: int, payload: Any) -> str:
@@ -293,22 +314,42 @@ class Broker:
 
             rid = self._repository_id(key, repo)
             head = self._open_head(key, rid, repo, pr)
-            pr_key = f"{repo}#{pr}"
-            if state["requested"].get(pr_key) == head:
-                raise Refused(f"a review of {pr_key} head {head} was already requested; "
+            # Keyed by CodeRabbit's repository id: a name in another letter
+            # case, or after a rename, is the same pull request.
+            pr_key = f"{rid}#{pr}"
+            previous = state["requested"].get(pr_key)
+            if previous == head:
+                raise Refused(f"a review of {repo}#{pr} head {head} was already requested; "
                               "it takes a new commit to request another")
-
-            status, payload = self._http(
-                key, "POST", f"/v1/repositories/{rid}/pull-requests/{pr}/review", {})
+            # Reserve the head before the POST: if the reply is lost, CodeRabbit
+            # may still have accepted, and a retry would review it twice.
+            state["requested"][pr_key] = head
+            self._save_state(state)
+            try:
+                status, payload = self._http(
+                    key, "POST", f"/v1/repositories/{rid}/pull-requests/{pr}/review", {})
+            except RuntimeError as exc:
+                raise RuntimeError(f"{exc}; whether CodeRabbit accepted is unknown, so head "
+                                   f"{head} counts as requested") from None
             body = payload if isinstance(payload, dict) else {}
             accepted = status == 202 and body.get("accepted") is True
             if accepted:
-                state["requested"][pr_key] = head
-                self._save_state(state)
+                observed = body.get("observed_head_sha")
+                if isinstance(observed, str) and _SHA_RE.fullmatch(observed) and observed != head:
+                    # CodeRabbit reviews the head it saw, which a push can move.
+                    state["requested"][pr_key] = observed
+                    self._save_state(state)
                 return True, {"status": status, "accepted": True,
                               "message": body.get("message"),
-                              "head_sha": body.get("observed_head_sha")}
+                              "head_sha": observed if isinstance(observed, str) else None}
             err = body.get("error") if isinstance(body.get("error"), dict) else {}
+            if err:
+                # CodeRabbit's own refusal: nothing was requested, the head stays open.
+                if previous is None:
+                    del state["requested"][pr_key]
+                else:
+                    state["requested"][pr_key] = previous
+                self._save_state(state)
             reply: dict[str, Any] = {"status": status, "accepted": False,
                                      "code": err.get("code"), "message": err.get("message")}
             if isinstance(err.get("retry_after"), (int, float)):

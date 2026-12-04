@@ -58,6 +58,8 @@ class FakeCodeRabbit:
         self.redirect_to = None  # set -> every request answers 302 to this URL
         self.pr_delay = 0.0  # seconds the PR read takes
         self.before_post_reply = None  # called after the POST arrives, before the reply
+        self.observed_head = None  # the 202's observed_head_sha; None -> the PR's head
+        self.drip_post_sec = 0.0  # >0: the POST reply body arrives one byte per this many seconds
         self.repos_pages = [[{"id": REPO_ID, "full_name": "jonathanmoregard/claude-config",
                               "private": False}]]
         self.pr = {"state": "open", "head_sha": HEAD, "number": 7}
@@ -134,8 +136,22 @@ class FakeCodeRabbit:
                     fake.before_post_reply()
                 if fake.post_body is not None:
                     return self._send(fake.post_status, fake.post_body)
-                return self._send(202, {"accepted": True, "message": "Review requested.",
-                                        "observed_head_sha": fake.pr["head_sha"]})
+                body = {"accepted": True, "message": "Review requested.",
+                        "observed_head_sha": fake.observed_head or fake.pr["head_sha"]}
+                if fake.drip_post_sec:
+                    return self._drip(202, body, fake.drip_post_sec)
+                return self._send(202, body)
+
+            def _drip(self, status, body, every):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                for byte in data:
+                    self.wfile.write(bytes([byte]))
+                    self.wfile.flush()
+                    time.sleep(every)
 
         self.server = _QuietServer(("127.0.0.1", 0), Handler)
         scheme = "http"
@@ -375,6 +391,47 @@ class BrokerTest(unittest.TestCase):
         self.fake.pr["head_sha"] = HEAD2
         is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertFalse(is_error, text)
+
+    def test_repo_name_case_does_not_reopen_a_requested_head(self):
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertFalse(is_error, text)
+        is_error, text = self.call({"repo": "jonathanmoregard/Claude-Config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertIn("already requested", text)
+        self.assertEqual(len(self.fake.posts()), 1)
+
+    def test_the_head_coderabbit_accepted_is_the_one_recorded(self):
+        # A push between the PR read and the POST: CodeRabbit reviews HEAD2.
+        self.fake.observed_head = HEAD2
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertFalse(is_error, text)
+        self.fake.pr["head_sha"] = HEAD2
+        self.fake.observed_head = None
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertIn("already requested", text)
+        self.assertEqual(len(self.fake.posts()), 1)
+
+    def test_a_lost_acceptance_still_counts_as_requested(self):
+        # The POST arrived; its reply did not. Retrying blind could review twice.
+        self._with_budget(0.5)
+        self.fake.before_post_reply = lambda: time.sleep(1.0)
+        is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.fake.before_post_reply = None
+        cb.CALL_BUDGET_SEC = 150
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertIn("already requested", text)
+        self.assertEqual(len(self.fake.posts()), 1)
+
+    def test_a_dripping_reply_does_not_outlast_the_budget(self):
+        self._with_budget(0.5)
+        self.fake.drip_post_sec = 0.05  # ~100 bytes -> ~5 s
+        started = time.monotonic()
+        is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertLess(time.monotonic() - started, 1.5)
 
     def test_rejected_request_does_not_use_up_the_head(self):
         self.fake.post_status = 503
