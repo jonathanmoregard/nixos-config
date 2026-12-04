@@ -42,13 +42,16 @@
 #     runs out (≤150 s), then drains;
 #   - change: a bump changes RESEARCH_BROKER_CODE_ROOT, so the unit changes
 #     and, with reloadIfChanged, the switch RELOADS it (SIGHUP) instead of
-#     restarting it. The broker compares realpath(RESEARCH_BROKER_CODE_LINK),
-#     which the activation script re-points at the new src, with the ROOT
-#     the running process was started with: equal is a no-op; different
-#     persists the run registry to $STATE_DIRECTORY, stops accepting (new
-#     connections queue in the systemd-owned backlog), finishes in-flight
-#     requests and exits 0; the next connection starts the new ExecStart,
-#     which loads the registry. ROOT comes from the unit, never from the
+#     restarting it. Store-pinned, every SIGHUP is a handover, whatever
+#     changed (code, credentials through restartTriggers, the unit): the
+#     broker persists the run registry to $STATE_DIRECTORY, stops accepting
+#     (new connections queue in the systemd-owned backlog), finishes
+#     in-flight requests and exits 0; the next connection starts the new
+#     ExecStart with fresh credentials, which loads the registry. Whether
+#     realpath(RESEARCH_BROKER_CODE_LINK), which the activation script
+#     re-points at the new src, still equals the ROOT the process was
+#     started with only labels the log ("code changed" / "code same").
+#     ROOT comes from the unit, never from the
 #     link at start: a connection that socket-activates the old unit after
 #     the link moved would otherwise record the new src as its own.
 let

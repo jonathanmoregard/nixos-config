@@ -1227,6 +1227,15 @@ pkgs.testers.runNixOSTest {
     cnt = workstation.succeed("cat /run/scraper-healthcheck/fail-count").strip()
     assert cnt == "2", f"a stale marker silenced the watchdog: fail-count={cnt}"
     workstation.succeed("rm /run/research-agent/rolling")
+    # The marker the watchdog does read, its roll's own (root's), left
+    # behind with the roll unit not running: not a roll either.
+    assert unit_state("research-vm-roll@scraper.service") not in ("active", "activating")
+    workstation.succeed("mkdir -p /run/research-vm-roll/scraper", "touch /run/research-vm-roll/scraper/marked")
+    workstation.succeed("echo 0 > /run/scraper-healthcheck/fail-count")
+    workstation.succeed("systemctl start scraper-healthcheck.service")
+    cnt = workstation.succeed("cat /run/scraper-healthcheck/fail-count").strip()
+    assert cnt == "1", f"a stale private mark silenced the watchdog: fail-count={cnt}"
+    workstation.succeed("rm /run/research-vm-roll/scraper/marked")
     workstation.succeed(
         "rm /run/systemd/system/microvm@scraper.service.d/zz-norestart.conf",
         "systemctl daemon-reload",

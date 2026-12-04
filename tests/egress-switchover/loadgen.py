@@ -232,13 +232,20 @@ def main() -> None:
                 rec["error"] = "research-broker unavailable"
                 rec["reason"] = str(e)[:40]
         finally:
-            if hold is not None:
-                hold.unlink(missing_ok=True)
-            report.unlink(missing_ok=True)
-            rec["t1"] = time.time()
-            emit(rec)
-            track(-1)
-            bump("finished")
+            try:
+                if hold is not None:
+                    hold.unlink(missing_ok=True)
+                report.unlink(missing_ok=True)
+            except OSError as e:
+                # Recorded, not raised: the call is still emitted and taken
+                # out of the in-flight count pause() waits on, and the
+                # worker lives on.
+                rec["cleanup_error"] = type(e).__name__
+            finally:
+                rec["t1"] = time.time()
+                emit(rec)
+                track(-1)
+                bump("finished")
 
     def held() -> bool:
         # Holds (see the request priority above, and the testScript's

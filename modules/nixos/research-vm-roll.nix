@@ -17,8 +17,9 @@
 #               only trigger, for both VMs;
 #      order:   research VM only: the scraper must already RUN the code this
 #               roll would boot (its booted runner's workspace source is the
-#               store path `current` mounts), checked before the drain and
-#               again with every slot held. Otherwise the roll defers
+#               store path `current` mounts) and answer /health ok, checked
+#               before the drain and again with every slot held. Otherwise
+#               the roll defers
 #               (below), holding nothing; every scraper roll run that ends
 #               starts this one again, and a deferred one is retried every
 #               scraperQuietSeconds and notified past 24 h pending. This
@@ -50,12 +51,18 @@
 #               and arms research-vm-roll-retry-<vm>.timer (calls must never
 #               wait past their 1800 s slot budget; the three caps together
 #               stay under it, asserted below);
-#   3. mark:    /run/research-agent/rolling — the watchdogs skip their
-#               probe while it exists AND this unit is running;
+#   3. mark:    as soon as every slot is held (before the scraper's quiet
+#               wait and the order re-check): /run/research-agent/rolling,
+#               which extends queued research() calls' slot wait, and this
+#               VM's own /run/research-vm-roll/<vm>/marked, which its
+#               watchdog skips its probe for while this unit is running.
+#               A deferral clears both. Then, still active and still
+#               behind? An operator's stop meanwhile is left alone;
 #   4. restart: systemctl restart microvm@<vm> (its own graceful ExecStop);
 #               a start that leaves the unit failed or inactive is
 #               reset-failed and restarted, with back-off;
-#   5. ready:   research VM: sshd answers for `agent`; scraper: /health ok;
+#   5. ready:   the unit active again (the restart job done), then
+#               research VM: sshd answers for `agent`; scraper: /health ok;
 #   6. release: marker, slots, then the roll lock.
 # Every run also points /nix/var/nix/gcroots/research-vm-<vm>-booted-src at
 # the store path the BOOTED guest mounts: its runner names the share source
@@ -303,7 +310,10 @@ let
       }
 
       # Research VM: does the scraper already run the code `current` would
-      # boot? Fail closed: a source that cannot be read is not reached.
+      # boot, and answer? Fail closed: a source that cannot be read is not
+      # reached. `booted` is set when the scraper STARTS, so a scraper roll
+      # that booted the code and then gave up unready leaves it naming the
+      # new code; its /health must say ok too.
       # This gates the roll only; a start outside it boots `current`
       # regardless (header, `order`).
       GATE=""
@@ -317,6 +327,8 @@ let
           GATE="the scraper's booted runner names no store workspace source"
         elif [ "$want" != "$have" ]; then
           GATE="the scraper still runs $have, not $want; the research VM rolls after it"
+        elif ! health | jq -e '.status == "ok"' >/dev/null 2>&1; then
+          GATE="the scraper runs $want but its /health is not ok; the research VM rolls after it is ready"
         else
           return 0
         fi
@@ -399,6 +411,9 @@ let
       # for the last probe and the restart job.
       ready() {
         local h
+        # While the restart job still runs (a stop that hangs past the
+        # restart's timeout) the guest answering is the OLD one.
+        [ "$(vm_state)" = active ] || return 1
         if [ "$inst" = research-agent ]; then
           timeout -k 2 "$READY_PROBE_S" ssh-keyscan -t ed25519 -p 2223 -T 10 127.0.0.1 2>/dev/null \
             | grep -q ' ssh-ed25519 ' || return 1
@@ -437,7 +452,6 @@ let
       RESTART_BACKOFF_MAX=120
       roll() {
         local deadline now st next backoff=$RESTART_BACKOFF attempts=1
-        mark
         log "all $SLOTS slots held; restarting microvm@$inst ($REASON)"
         CUR_AT_RESTART=$(link current)
         deadline=$(( $(date +%s) + READY_TIMEOUT ))
@@ -480,6 +494,7 @@ let
       PENDING_SINCE=/var/lib/research-vm-roll/$inst.pending-since
       PENDING_NOTIFIED=/var/lib/research-vm-roll/$inst.pending-notified
       defer() {
+        unmark
         release_all
         local since
         [ -s "$PENDING_SINCE" ] || date +%s > "$PENDING_SINCE"
@@ -503,8 +518,19 @@ let
         # and again with every slot held (what is booted is decided now).
         if [ "$inst" = research-agent ] && ! scraper_reached; then defer "$GATE"; fi
         if ! acquire_all; then defer "$DRAIN_WHY"; fi
+        # Marked from here, while every slot is held: queued calls extend
+        # their wait over the scraper's quiet wait too (research-agent
+        # mcp_server/server.py, _ROLL_MARKER_PATH), not only the restart.
+        mark
         if [ "$inst" = research-agent ] && ! scraper_reached; then defer "$GATE"; fi
         if [ "$inst" = scraper ] && ! scraper_idle; then defer "the scraper reported work for ''${QUIET}s"; fi
+        # After the waits: still running and still behind? An
+        # operator's stop meanwhile is left alone (need() logs why).
+        if ! need; then
+          unmark
+          release_all
+          break
+        fi
         roll
         # Re-check only for a change that landed during this roll (its
         # trigger was swallowed while this unit ran).
