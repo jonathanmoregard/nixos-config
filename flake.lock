@@ -50,17 +50,17 @@
     "aggregator-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1791873164,
-        "narHash": "sha256-RagG01+ZEk4TB3IwTq0Y3ur5YW+0+gzLVwSSKOvFZYs=",
+        "lastModified": 1796368798,
+        "narHash": "sha256-DCi8GAmUERsqr9Xq2kpT+/dHtdq5zpsEtAgOtdGpo7I=",
         "owner": "jonathanmoregard",
         "repo": "aggregator",
-        "rev": "990afd7b593f8aae7e719c7e0b5458da6874f935",
+        "rev": "832f27b1f7987e8b20ca2f025c890f88f77570cb",
         "type": "github"
       },
       "original": {
         "owner": "jonathanmoregard",
         "repo": "aggregator",
-        "rev": "990afd7b593f8aae7e719c7e0b5458da6874f935",
+        "rev": "832f27b1f7987e8b20ca2f025c890f88f77570cb",
         "type": "github"
       }
     },
