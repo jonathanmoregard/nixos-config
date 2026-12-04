@@ -15,6 +15,7 @@ import io
 import json
 import os
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -22,6 +23,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -559,6 +561,28 @@ class BrokerTest(unittest.TestCase):
         is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertTrue(is_error)
         self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_unanswered_connects_do_not_outlast_the_budget(self):
+        # Every resolved address of the API gets a connect; together they stay in budget.
+        self._with_budget(1.0)
+        hole = socket.socket()
+        hole.bind(("127.0.0.1", 0))
+        hole.listen(0)
+        self.addCleanup(hole.close)
+        filler = []
+        for _ in range(3):  # fill the backlog: later SYNs go unanswered
+            s = socket.socket()
+            s.setblocking(False)
+            s.connect_ex(hole.getsockname())
+            filler.append(s)
+        self.addCleanup(lambda: [s.close() for s in filler])
+        dead = (socket.AF_INET, socket.SOCK_STREAM, 6, "", hole.getsockname())
+        with mock.patch("socket.getaddrinfo", return_value=[dead] * 4):
+            started = time.monotonic()
+            is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+            elapsed = time.monotonic() - started
+        self.assertTrue(is_error)
+        self.assertLess(elapsed, 1.6, text)
 
     def test_a_slow_call_elsewhere_does_not_outlast_the_budget(self):
         # One session's slow call must not hang another past the MCP timeout.

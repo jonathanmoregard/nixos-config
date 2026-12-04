@@ -195,9 +195,27 @@ class Broker:
         """An opener whose connections record a twin of their socket in `opened`."""
         def create(address: tuple[str, int], timeout: float = HTTP_TIMEOUT_SEC,
                    source_address: tuple[str, int] | None = None) -> socket.socket:
-            sock = socket.create_connection(address, timeout, source_address)
-            opened.append(sock.dup())  # survives the TLS wrap, which detaches `sock`
-            return sock
+            # socket.create_connection gives every address the full timeout; here
+            # each one gets only what is left of the call deadline.
+            failure: OSError = TimeoutError("call budget exhausted")
+            for family, kind, proto, _, addr in socket.getaddrinfo(
+                    *address, type=socket.SOCK_STREAM):
+                left = self._deadline - time.monotonic()
+                if left <= 0:
+                    break
+                sock = socket.socket(family, kind, proto)
+                try:
+                    sock.settimeout(min(timeout, left))
+                    if source_address:
+                        sock.bind(source_address)
+                    sock.connect(addr)
+                except OSError as exc:
+                    sock.close()
+                    failure = exc
+                    continue
+                opened.append(sock.dup())  # survives the TLS wrap, which detaches `sock`
+                return sock
+            raise failure
 
         def connection(cls: type[http.client.HTTPConnection]) -> Callable[..., Any]:
             def make(host: str, **kwargs: Any) -> http.client.HTTPConnection:
