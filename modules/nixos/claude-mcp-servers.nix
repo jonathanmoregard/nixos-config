@@ -1,7 +1,7 @@
 # The MCP servers Claude Code may start on this host, with their final argv.
 # claude-mcp-policy.nix turns this into the managed allowlist and the list
 # claude-mcp-import.nix mirrors into ~/.claude.json.
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
 let
   python3 = "/run/current-system/sw/bin/python3";
   runtime = "/var/lib/claude-runtime/checkout/runtime";
@@ -38,19 +38,10 @@ in
       klaffat-app-runner = served "klaffat-app-runner" 1900000;
       agent_e2e_broker = served "agent-e2e-broker" 3900000;
       jobs_broker = served "jobs-broker" 600000;
-      # Asks CodeRabbit to review a PR head; reads the agenix key itself so
-      # agents never hold it. Served from the store, not the runtime checkout:
-      # the code that holds the key is not agent-editable. -I keeps PYTHON*
-      # variables and user site-packages out of that process; the CA bundle
-      # argument replaces SSL_CERT_FILE as its only trust anchor.
-      coderabbit_broker = {
-        command = python3;
-        args = [
-          "-I"
-          "${./coderabbit-broker/server.py}"
-          "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-        ];
-        literalArgs = [ "-I" ];
+      # Asks CodeRabbit to review a PR head. The relay holds nothing: the
+      # broker runs as `coderabbit` behind a socket (modules/nixos/coderabbit-broker).
+      coderabbit_broker = lib.mkIf config.services.coderabbitBroker.serving {
+        command = "${import ./coderabbit-broker/relay.nix { inherit pkgs; }}/bin/coderabbit-broker-mcp";
         timeout = 180000;
       };
     };

@@ -389,6 +389,7 @@
         vm-listen-tools = mkLane ./tests/listen-tools.nix;
         vm-android-dev  = mkLane ./tests/android-dev.nix;
         vm-claude-egress = mkLane ./tests/claude-egress.nix;
+        vm-coderabbit-broker = mkLane ./tests/coderabbit-broker-vm.nix;
         vm-nix-gc       = mkLane ./tests/nix-gc.nix;
         vm-claude-settings-sync = mkLane ./tests/claude-settings-sync.nix;
         vm-claude-mcp-import = mkLane ./tests/claude-mcp-import.nix;
@@ -430,12 +431,10 @@
         # Not a VM lane: the CodeRabbit nudge broker's gates (owner, open PR,
         # rate limit, once per head) and key hygiene against a local fake of
         # CodeRabbit's REST API (modules/nixos/coderabbit-broker). Seconds.
-        # It also runs the primary host's registered argv under planted
-        # PYTHONPATH/user-site code, which must not load.
+        # The socket service, key ownership and state isolation are
+        # vm-coderabbit-broker's.
         coderabbit-broker = pkgsLinux.runCommand "coderabbit-broker-unit" {
           nativeBuildInputs = [ pkgsLinux.python3 pkgsLinux.openssl ];
-          CODERABBIT_BROKER_ARGS =
-            builtins.toJSON primaryConfig.claude.mcp.servers.coderabbit_broker.args;
         } ''
           CODERABBIT_BROKER_SRC=${./modules/nixos/coderabbit-broker/server.py} \
             python3 -W error::ResourceWarning ${./tests/coderabbit-broker/test_broker.py} -v

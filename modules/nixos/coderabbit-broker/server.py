@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """coderabbit-broker: one MCP tool that asks CodeRabbit to review a PR's head.
 
-Agents never hold the CodeRabbit API key. This stdio MCP server, started by
-Claude Code from the Nix store, reads the agenix secret itself and exposes
+Agents never hold the CodeRabbit API key. This stdio MCP server runs as the
+`coderabbit` system user, one instance per connection to a root-owned unix
+socket (modules/nixos/coderabbit-broker); Claude Code reaches it through a
+socat relay. It reads the key, which only `coderabbit` can read, and exposes
 exactly one verb, `request_review(repo, pr)`, which calls CodeRabbit's REST
 operation "request a review of the current pull-request head"
 (POST /v1/repositories/{repository_id}/pull-requests/{n}/review,
@@ -21,24 +23,24 @@ Gates, all in this code and all checked before the review request is sent:
 
 The reply is CodeRabbit's HTTP status, error code and message, nothing else.
 The key is read per call, must be one printable token, is sent only in the
-request header to API_HOST, and is scrubbed from every string the broker
+request header to the API URL, and is scrubbed from every string the broker
 returns.
 
-The host, key path and owner are constants. The HTTP client ignores proxy
-variables, follows no redirect, and trusts only the CA bundle named by argv
-(a Nix store path the managed MCP allowlist pins), not SSL_CERT_FILE/_DIR.
-Run it with `python3 -I` so PYTHON* variables and user site-packages cannot
-load code into the process that reads the key.
+The API URL, CA bundle and key path come from the unit's ExecStart and the
+state directory from systemd's StateDirectory=, all root's configuration;
+the owner is a constant. The HTTP client ignores proxy variables, follows
+no redirect, and trusts only that CA bundle, not SSL_CERT_FILE/_DIR. The
+unit runs it with `python3 -I`.
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """
 from __future__ import annotations
 
+import argparse
 import fcntl
 import http.client
 import json
 import os
-import pwd
 import re
 import ssl
 import sys
@@ -46,12 +48,10 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import IO, Any
 
-API_HOST = "https://api.coderabbit.ai"
-KEY_FILE = Path("/run/agenix/coderabbit-api-key")
 OWNER = "jonathanmoregard"
 RATE_MAX = 3
 RATE_WINDOW_SEC = 60
@@ -380,17 +380,33 @@ def handle_message(broker: Broker, msg: dict[str, Any], out: IO[str]) -> None:
         respond(error={"code": -32601, "message": "Method not found"})
 
 
-def default_state_dir() -> Path:
-    """From the passwd entry, not HOME or XDG_STATE_HOME."""
-    return Path(pwd.getpwuid(os.getuid()).pw_dir) / ".local" / "state" / "coderabbit-broker"
+def service_config(argv: list[str], environ: Mapping[str, str]) -> dict[str, Any]:
+    """Broker settings from the unit's ExecStart and systemd's StateDirectory=.
+
+    Both are root's configuration (modules/nixos/coderabbit-broker), never a
+    caller's. There is no fallback state directory: the limiter must live
+    where only the service user can write.
+    """
+    parser = argparse.ArgumentParser(prog="coderabbit-broker", exit_on_error=False)
+    parser.add_argument("--api-url", required=True)
+    parser.add_argument("--ca-file", required=True)
+    parser.add_argument("--key-file", required=True)
+    try:
+        args = parser.parse_args(argv)
+    except argparse.ArgumentError as exc:
+        sys.exit(f"coderabbit-broker: {exc}")
+    state = environ.get("STATE_DIRECTORY", "")
+    if not state.startswith("/") or ":" in state:
+        sys.exit("coderabbit-broker: run it as a systemd unit with one StateDirectory=")
+    for flag, value in (("--ca-file", args.ca_file), ("--key-file", args.key_file)):
+        if not value.startswith("/"):
+            sys.exit(f"coderabbit-broker: {flag} must be an absolute path")
+    return {"api_host": args.api_url, "cafile": Path(args.ca_file),
+            "key_file": Path(args.key_file), "state_dir": Path(state)}
 
 
 def main() -> None:
-    cafile = Path(sys.argv[1]) if len(sys.argv) == 2 else None
-    if cafile is None or not str(cafile).startswith("/nix/store/") or not cafile.is_file():
-        sys.exit("usage: server.py /nix/store/<ca-bundle>")
-    broker = Broker(api_host=API_HOST, key_file=KEY_FILE, state_dir=default_state_dir(),
-                    cafile=cafile)
+    broker = Broker(**service_config(sys.argv[1:], os.environ))
     for line in sys.stdin:
         try:
             msg = json.loads(line)

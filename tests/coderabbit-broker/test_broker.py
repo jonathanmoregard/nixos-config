@@ -41,6 +41,14 @@ HEAD2 = "b" * 40
 REPO_ID = "987654321"
 
 
+class _QuietServer(ThreadingHTTPServer):
+    """A client that gave up (the budget tests) is expected, not an error."""
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            super().handle_error(request, client_address)
+
+
 class FakeCodeRabbit:
     """The three documented operations the broker uses, plus a call log."""
 
@@ -129,7 +137,7 @@ class FakeCodeRabbit:
                 return self._send(202, {"accepted": True, "message": "Review requested.",
                                         "observed_head_sha": fake.pr["head_sha"]})
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = _QuietServer(("127.0.0.1", 0), Handler)
         scheme = "http"
         if tls_cert is not None:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -432,18 +440,30 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("state", text)
         self.assertEqual(self.fake.calls, [])
 
-    def test_state_dir_does_not_follow_the_environment(self):
-        old = os.environ.get("XDG_STATE_HOME")
-        os.environ["XDG_STATE_HOME"] = str(self.tmp / "elsewhere")
-        try:
-            path = cb.default_state_dir()
-        finally:
-            if old is None:
-                del os.environ["XDG_STATE_HOME"]
-            else:
-                os.environ["XDG_STATE_HOME"] = old
-        self.assertNotIn(str(self.tmp), str(path))
-        self.assertEqual(path.name, "coderabbit-broker")
+    def test_service_config_comes_from_argv_and_state_directory(self):
+        argv = ["--api-url", "https://api.coderabbit.ai", "--ca-file", "/nix/store/x-ca.crt",
+                "--key-file", "/run/agenix/coderabbit-broker-key"]
+        cfg = cb.service_config(argv, {"STATE_DIRECTORY": "/var/lib/coderabbit-broker"})
+        self.assertEqual(cfg, {"api_host": "https://api.coderabbit.ai",
+                               "cafile": Path("/nix/store/x-ca.crt"),
+                               "key_file": Path("/run/agenix/coderabbit-broker-key"),
+                               "state_dir": Path("/var/lib/coderabbit-broker")})
+
+    def test_service_refuses_to_start_without_its_state_directory(self):
+        # Without systemd's StateDirectory the limiter would live somewhere
+        # its callers can write; there is no fallback.
+        argv = ["--api-url", "https://api.coderabbit.ai", "--ca-file", "/nix/store/x-ca.crt",
+                "--key-file", "/run/agenix/coderabbit-broker-key"]
+        for env in ({}, {"STATE_DIRECTORY": "relative"}, {"STATE_DIRECTORY": "/a:/b"}):
+            with self.subTest(env=env), self.assertRaises(SystemExit):
+                cb.service_config(argv, env)
+
+    def test_service_refuses_incomplete_argv(self):
+        env = {"STATE_DIRECTORY": "/var/lib/coderabbit-broker"}
+        for argv in ([], ["--api-url", "https://x"],
+                     ["--api-url", "https://x", "--ca-file", "rel", "--key-file", "/k"]):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit):
+                cb.service_config(argv, env)
 
     # ---- the key cannot be steered elsewhere ------------------------------
 
@@ -539,28 +559,6 @@ class BrokerTest(unittest.TestCase):
         is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertTrue(is_error)
         self.assertNotIn(KEY[:10], text)
-
-    # ---- the deployed argv -------------------------------------------------
-
-    @unittest.skipUnless(os.environ.get("CODERABBIT_BROKER_ARGS"),
-                         "set CODERABBIT_BROKER_ARGS to the deployed argv tail (JSON)")
-    def test_deployed_argv_loads_no_code_from_the_environment(self):
-        # The flake check passes the primary host's registered argv tail.
-        args = json.loads(os.environ["CODERABBIT_BROKER_ARGS"])
-        plant = self.tmp / "plant"
-        plant.mkdir()
-        marker = self.tmp / "planted-code-ran"
-        for module in ("json", "sitecustomize", "usercustomize", "ssl", "fcntl"):
-            (plant / f"{module}.py").write_text(
-                f"open({str(marker)!r}, 'w').close()\nraise SystemExit('planted')\n")
-        env = {**os.environ, "PYTHONPATH": str(plant), "PYTHONSTARTUP": str(plant / "json.py"),
-               "PYTHONUSERBASE": str(plant)}
-        proc = subprocess.run([sys.executable, *args], env=env, capture_output=True, text=True,
-                              input=json.dumps({"jsonrpc": "2.0", "id": 1,
-                                                "method": "tools/list"}) + "\n", timeout=30)
-        self.assertFalse(marker.exists(), proc.stderr)
-        tools = json.loads(proc.stdout)["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools], ["request_review"])
 
     # ---- MCP envelope ----------------------------------------------------
 
