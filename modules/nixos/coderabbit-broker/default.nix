@@ -7,9 +7,9 @@
 # `coderabbit-broker-clients` may connect to (lib/socket-broker.nix, the
 # github-app-broker pattern). Claude Code reaches it through a store-path
 # socat relay (./relay.nix, registered in ../claude-mcp-servers.nix). The
-# broker's state (rate limit, heads already requested) lives in its
+# broker's only state (the rate limit) lives in its
 # StateDirectory, which only `coderabbit` can write, so a caller cannot reset
-# its gates.
+# the rate limit.
 #
 # ── Where the key lives ───────────────────────────────────────────────
 #

@@ -429,7 +429,7 @@
           hostConfig = primaryConfig;
         };
         # Not a VM lane: the CodeRabbit nudge broker's gates (owner, open PR,
-        # rate limit, once per head) and key hygiene against a local fake of
+        # rate limit, CodeRabbit's live review status) and key hygiene against a local fake of
         # CodeRabbit's REST API (modules/nixos/coderabbit-broker). Seconds.
         # The socket service, key ownership and state isolation are
         # vm-coderabbit-broker's.

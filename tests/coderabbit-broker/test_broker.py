@@ -50,7 +50,7 @@ class _QuietServer(ThreadingHTTPServer):
 
 
 class FakeCodeRabbit:
-    """The three documented operations the broker uses, plus a call log."""
+    """The four documented operations the broker uses, plus a call log."""
 
     def __init__(self, tls_cert=None):
         self.calls = []  # (method, path, query, api_key header, body)
@@ -59,8 +59,12 @@ class FakeCodeRabbit:
         self.pr_delay = 0.0  # seconds the PR read takes
         self.before_post_reply = None  # called after the POST arrives, before the reply
         self.observed_head = None  # the 202's observed_head_sha; None -> the PR's head
+        # CodeRabbit's review observation (GET .../review); None is `review: null`.
+        # An accepted POST starts a review of the head, as CodeRabbit does.
+        self.review = None
+        self.review_head = None  # the status reply's head_sha; None is the PR's head
+        self.review_reply = None  # (status, body) overriding the review-status reply
         self.drip_post_sec = 0.0  # >0: the POST reply body arrives one byte per this many seconds
-        self.stop_after_pr_read = False  # stop listening once the PR read is answered
         self.repos_pages = [[{"id": REPO_ID, "full_name": "jonathanmoregard/claude-config",
                               "private": False}]]
         self.pr = {"state": "open", "head_sha": HEAD, "number": 7}
@@ -111,13 +115,15 @@ class FakeCodeRabbit:
                     return self._send(200, {"data": fake.repos_pages[i],
                                             "next_page_token": nxt})
                 prefix = f"/v1/repositories/{REPO_ID}/pull-requests/"
+                if parts.path.startswith(prefix) and parts.path.endswith("/review"):
+                    if fake.review_reply is not None:
+                        return self._send(*fake.review_reply)
+                    return self._send(200, {
+                        "head_sha": fake.review_head or fake.pr["head_sha"],
+                        "review": fake.review})
                 if parts.path.startswith(prefix):
                     n = int(parts.path[len(prefix):])
                     time.sleep(fake.pr_delay)
-                    if fake.stop_after_pr_read:
-                        stopper = threading.Thread(target=fake.close)
-                        stopper.start()
-                        stopper.join()
                     if n != fake.pr["number"]:
                         return self._send(404, {"error": {"code": "not_found",
                                                           "message": "no such PR"}})
@@ -137,10 +143,12 @@ class FakeCodeRabbit:
                 if self.headers.get("x-coderabbitai-api-key") != KEY:
                     return self._send(401, {"error": {"code": "unauthenticated",
                                                       "message": "bad key"}})
-                if fake.before_post_reply is not None:
-                    fake.before_post_reply()
                 if fake.post_body is not None:
                     return self._send(fake.post_status, fake.post_body)
+                fake.review = {"status": "starting", "reason": None,
+                               "target_commit_sha": fake.pr["head_sha"]}
+                if fake.before_post_reply is not None:
+                    fake.before_post_reply()
                 body = {"accepted": True, "message": "Review requested.",
                         "observed_head_sha": fake.observed_head or fake.pr["head_sha"]}
                 if fake.drip_post_sec:
@@ -286,7 +294,7 @@ class BrokerTest(unittest.TestCase):
         # Cloudflare in front of the API refuses urllib's default agent (1010).
         is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertFalse(is_error, text)
-        self.assertEqual(len(self.fake.user_agents), 3)
+        self.assertEqual(len(self.fake.user_agents), 4)  # list, PR, review status, POST
         self.assertEqual(set(self.fake.user_agents), {"coderabbit-broker/1.0.0"})
 
     def test_repository_listing_sends_no_page_size(self):
@@ -347,7 +355,7 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("401", text)
         self.assertNotIn("cr-wrong-", text)
 
-    # ---- rate limit and once per head -----------------------------------
+    # ---- rate limit and repeat requests ---------------------------------
 
     def test_rate_limit_refuses_before_request_then_recovers(self):
         for n in range(cb.RATE_MAX):
@@ -386,6 +394,78 @@ class BrokerTest(unittest.TestCase):
         self.assertIn("rate limit", text)
         self.assertEqual(len(self.fake.calls), before)
 
+    # ---- live review status, no bookkeeping ------------------------------
+
+    def _review(self, status, target=HEAD):
+        self.fake.review = {"status": status, "reason": None, "target_commit_sha": target,
+                            "updated_at": "2026-12-04T18:00:00Z"}
+
+    def test_head_coderabbit_already_reviewed_is_refused_without_post(self):
+        self._review("completed")
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertIn("already reviewed", text)
+        self.assertIn(HEAD, text)
+        self.assertEqual(self.fake.posts(), [])
+
+    def test_review_in_progress_on_head_is_refused_without_post(self):
+        for status in ("starting", "reviewing"):
+            with self.subTest(status=status):
+                self._review(status)
+                is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+                self.assertTrue(is_error)
+                self.assertIn("in progress", text)
+        self.assertEqual(self.fake.posts(), [])
+
+    def test_a_review_of_an_older_commit_does_not_block_the_head(self):
+        for status in ("completed", "reviewing"):
+            with self.subTest(status=status):
+                self._review(status, target=HEAD2)
+                is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+                self.assertFalse(is_error, text)
+
+    def test_paused_failed_or_stale_review_of_head_can_be_requested(self):
+        for status in ("pending", "failed", "unconfirmed"):
+            with self.subTest(status=status):
+                self._review(status)
+                is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+                self.assertFalse(is_error, text)
+        self.assertEqual(len(self.fake.posts()), 3)
+
+    def test_the_status_reply_head_is_the_head_compared(self):
+        # A push between the PR read and the status read: the newer head is unreviewed.
+        self._review("completed")
+        self.fake.review_head = HEAD2
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertFalse(is_error, text)
+
+    def test_unreadable_review_status_refuses_without_post(self):
+        for reply in ((503, {"error": {"code": "unavailable", "message": "later"}}),
+                      (200, {"head_sha": HEAD})):
+            with self.subTest(reply=reply):
+                self.fake.review_reply = reply
+                is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+                self.assertTrue(is_error)
+                self.assertIn("review status", text)
+        self.assertEqual(self.fake.posts(), [])
+
+    def test_unknown_review_status_refuses_without_post(self):
+        self._review("queued")
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertIn("queued", text)
+        self.assertEqual(self.fake.posts(), [])
+
+    def test_a_request_coderabbit_did_not_take_can_be_retried(self):
+        # No bookkeeping: whatever the failure, CodeRabbit's status decides the retry.
+        self.fake.post_status = 504
+        self.fake.post_body = {"x": 1}
+        self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.fake.post_body = None
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertFalse(is_error, text)
+        self.assertEqual(len(self.fake.posts()), 2)
+
     def test_second_request_for_same_head_refused(self):
         is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertFalse(is_error)
@@ -397,28 +477,8 @@ class BrokerTest(unittest.TestCase):
         is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertFalse(is_error, text)
 
-    def test_repo_name_case_does_not_reopen_a_requested_head(self):
-        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.assertFalse(is_error, text)
-        is_error, text = self.call({"repo": "jonathanmoregard/Claude-Config", "pr": 7})
-        self.assertTrue(is_error)
-        self.assertIn("already requested", text)
-        self.assertEqual(len(self.fake.posts()), 1)
-
-    def test_the_head_coderabbit_accepted_is_the_one_recorded(self):
-        # A push between the PR read and the POST: CodeRabbit reviews HEAD2.
-        self.fake.observed_head = HEAD2
-        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.assertFalse(is_error, text)
-        self.fake.pr["head_sha"] = HEAD2
-        self.fake.observed_head = None
-        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.assertTrue(is_error)
-        self.assertIn("already requested", text)
-        self.assertEqual(len(self.fake.posts()), 1)
-
-    def test_a_lost_acceptance_still_counts_as_requested(self):
-        # The POST arrived; its reply did not. Retrying blind could review twice.
+    def test_a_lost_acceptance_is_not_requested_twice(self):
+        # The POST arrived; its reply did not. CodeRabbit's status shows the review.
         self._with_budget(0.5)
         self.fake.before_post_reply = lambda: time.sleep(1.0)
         is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
@@ -427,7 +487,7 @@ class BrokerTest(unittest.TestCase):
         cb.CALL_BUDGET_SEC = 150
         is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertTrue(is_error)
-        self.assertIn("already requested", text)
+        self.assertIn("in progress", text)
         self.assertEqual(len(self.fake.posts()), 1)
 
     def test_a_dripping_reply_does_not_outlast_the_budget(self):
@@ -437,62 +497,6 @@ class BrokerTest(unittest.TestCase):
         is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertTrue(is_error)
         self.assertLess(time.monotonic() - started, 1.5)
-
-    def _edge_reply_then_retry(self, status):
-        self.fake.post_status = status
-        self.fake.post_body = {"x": 1}  # not CodeRabbit's error envelope
-        self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.fake.post_body = None
-        return self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-
-    def test_an_edge_refusal_without_envelope_releases_the_head(self):
-        # e.g. Cloudflare's HTML 403: the request never reached CodeRabbit.
-        is_error, text = self._edge_reply_then_retry(403)
-        self.assertFalse(is_error, text)
-
-    def test_an_edge_503_releases_the_head(self):
-        is_error, text = self._edge_reply_then_retry(503)
-        self.assertFalse(is_error, text)
-
-    def test_a_gateway_timeout_keeps_the_head_reserved(self):
-        # A 504 may come after CodeRabbit processed the request.
-        is_error, text = self._edge_reply_then_retry(504)
-        self.assertTrue(is_error)
-        self.assertIn("already requested", text)
-
-    def test_a_post_that_never_connected_releases_the_head(self):
-        self.fake.stop_after_pr_read = True
-        is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.assertTrue(is_error)
-        self.assertEqual(self.fake.posts(), [])
-        self.fake = FakeCodeRabbit()
-        self.addCleanup(self.fake.close)
-        self.broker = self.make_broker()
-        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.assertFalse(is_error, text)
-
-    def test_a_budget_spent_before_the_post_releases_the_head(self):
-        read_head = self.broker._open_head
-
-        def read_then_spend(*args):
-            head = read_head(*args)
-            self.broker._deadline = 0.0
-            return head
-        self.broker._open_head = read_then_spend
-        is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.assertTrue(is_error)
-        self.assertEqual(self.fake.posts(), [])
-        del self.broker._open_head
-        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.assertFalse(is_error, text)
-
-    def test_rejected_request_does_not_use_up_the_head(self):
-        self.fake.post_status = 503
-        self.fake.post_body = {"error": {"code": "unavailable", "message": "later"}}
-        self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.fake.post_body = None
-        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.assertFalse(is_error, text)
 
     def test_concurrent_brokers_post_once_per_head(self):
         # Each Claude session runs its own broker process on one state dir.

@@ -14,14 +14,16 @@ Gates, all in this code and all checked before the review request is sent:
   * the repository is OWNER/<name>; anything else is refused;
   * the PR is open (CodeRabbit's own `pull_request.state`);
   * at most RATE_MAX tool calls per RATE_WINDOW_SEC across every broker
-    process on this host, counted under a lock in a state file. A call spends
-    two requests of CodeRabbit's per-organization "pull requests and reviews"
-    budget (10/min: the PR read and the review request) and one or more of the
-    separate "list repositories" budget; an unreadable state file refuses;
-  * at most one request per PR head: a second nudge on the same commit is
-    refused until a new commit lands. A request CodeRabbit may have accepted
-    (sent, but no reply, a success code, or a gateway failure) uses up the
-    head; one it refused, or one that never left this host, does not.
+    process on this host, counted under a lock in a state file (flood
+    protection, the only state the broker keeps). A call spends three requests
+    of CodeRabbit's per-organization "pull requests and reviews" budget
+    (10/min: the PR read, the review-status read and the review request) and
+    one or more of the separate "list repositories" budget; an unreadable
+    state file refuses;
+  * CodeRabbit has not reviewed the current head and is not reviewing it, by
+    its own review status (GET .../review, read live on every call). The
+    broker keeps no record of what it requested: a request CodeRabbit took
+    shows up there, and one it did not take can be made again.
 
 The reply is CodeRabbit's HTTP status, error code and message, nothing else.
 The key is read per call, must be one printable token, is sent only in the
@@ -44,7 +46,6 @@ import http.client
 import json
 import os
 import re
-import socket
 import ssl
 import sys
 import time
@@ -88,9 +89,9 @@ TOOL = {
     "name": "request_review",
     "description": (
         "Ask CodeRabbit to review the current head of an open pull request in "
-        f"{OWNER}/*. Use it once per head, when CodeRabbit has not reviewed the "
-        "head (paused, skipped or stale). Refused for other owners, closed or "
-        "merged PRs, a head already requested, or more than "
+        f"{OWNER}/*. Use it when CodeRabbit has not reviewed the head (paused, "
+        "skipped or stale). Refused for other owners, closed or merged PRs, a "
+        "head CodeRabbit has reviewed or is reviewing, or more than "
         f"{RATE_MAX} requests per {RATE_WINDOW_SEC}s. A 202 means CodeRabbit "
         "accepted the request, not that a review ran; watch the PR for it."
     ),
@@ -107,18 +108,12 @@ TOOL = {
 SERVER_INFO = {"name": "coderabbit-broker", "version": "1.0.0"}
 
 
-class NotSent(RuntimeError):
-    """A transport failure from before the request left this host."""
-
-
-# Failures of the connection itself (the request is sent only once it is up).
-_CONNECT_ERRORS = (ConnectionRefusedError, socket.gaierror, ssl.SSLCertVerificationError)
-
-
-def _maybe_processed(status: int) -> bool:
-    """Whether a reply without CodeRabbit's error envelope leaves acceptance open:
-    a success code, or a server/gateway failure that can follow processing."""
-    return 200 <= status < 300 or (status >= 500 and status != 503)
+# CodeRabbit's review status values (docs.coderabbit.ai/api/reference/get-pull-request-review).
+# pending (paused, skipped, waiting), failed and unconfirmed (no recent
+# progress) leave the head open to a request.
+_REVIEW_DONE = "completed"
+_REVIEW_RUNNING = frozenset({"starting", "reviewing"})
+_REVIEW_OPEN = frozenset({"pending", "failed", "unconfirmed"})
 
 
 class Refused(Exception):
@@ -157,26 +152,22 @@ class Broker:
             raise Refused(f"pr must be an integer from 1 to {MAX_PR}")
         return f"{OWNER}/{name}", pr
 
-    # ---- state (rate limit, heads already requested) -------------------------
+    # ---- state (the rate limit) ----------------------------------------------
 
     def _load_state(self) -> dict[str, Any]:
-        """A missing file is a fresh start; anything unreadable refuses (fails closed)."""
         path = self.state_dir / "state.json"
         try:
             state = json.loads(path.read_text())
         except FileNotFoundError:
-            return {"attempts": [], "requested": {}}
+            return {"attempts": []}
         except (OSError, ValueError):
             state = None
         attempts = state.get("attempts") if isinstance(state, dict) else None
-        requested = state.get("requested") if isinstance(state, dict) else None
         if (not isinstance(attempts, list)
-                or not all(type(t) in (int, float) for t in attempts)
-                or not isinstance(requested, dict)
-                or not all(isinstance(v, str) for v in requested.values())):
+                or not all(type(t) in (int, float) for t in attempts)):
             raise Refused(f"broker state {path} is unreadable; it holds the rate limit, "
                           "so the broker refuses until the user repairs or removes it")
-        return {"attempts": attempts, "requested": requested}
+        return {"attempts": attempts}
 
     def _save_state(self, state: dict[str, Any]) -> None:
         tmp = self.state_dir / "state.json.tmp"
@@ -218,7 +209,7 @@ class Broker:
         try:
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
-                raise NotSent("CodeRabbit API not called: the call budget is spent")
+                raise TimeoutError("call budget exhausted")
             timeout = min(HTTP_TIMEOUT_SEC, remaining)
             with self._opener().open(req, timeout=timeout) as resp:
                 status, raw = resp.status, self._read_body(resp)
@@ -232,8 +223,7 @@ class Broker:
         except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
             # Only the exception type: its text can carry request headers.
             reason = getattr(exc, "reason", exc)
-            kind = NotSent if isinstance(reason, _CONNECT_ERRORS) else RuntimeError
-            raise kind(f"CodeRabbit API unreachable: {type(reason).__name__}") from None
+            raise RuntimeError(f"CodeRabbit API unreachable: {type(reason).__name__}") from None
         try:
             return status, json.loads(raw) if raw else None
         except ValueError:
@@ -298,6 +288,33 @@ class Broker:
             raise RuntimeError(f"CodeRabbit returned no head commit for {repo}#{pr}")
         return head
 
+    def _check_review_status(self, key: str, rid: str, repo: str, pr: int) -> None:
+        """Refuse when CodeRabbit has reviewed the current head or is reviewing it."""
+        what = f"reading CodeRabbit's review status of {repo}#{pr} failed"
+        status, payload = self._http(
+            key, "GET", f"/v1/repositories/{rid}/pull-requests/{pr}/review")
+        if status != 200 or not isinstance(payload, dict) or "review" not in payload:
+            raise Refused(self._error_text(what, status, payload))
+        review = payload["review"]
+        if review is None:
+            return  # no usable observation: nothing shows the head reviewed
+        head = payload.get("head_sha")
+        state = review.get("status") if isinstance(review, dict) else None
+        target = review.get("target_commit_sha") if isinstance(review, dict) else None
+        if (not isinstance(head, str) or not _SHA_RE.fullmatch(head)
+                or not isinstance(state, str)):
+            raise Refused(f"{what}: malformed reply")
+        if target != head or state in _REVIEW_OPEN:
+            return
+        if state == _REVIEW_DONE:
+            raise Refused(f"CodeRabbit already reviewed {repo}#{pr} head {head}; "
+                          "it takes a new commit to request another")
+        if state in _REVIEW_RUNNING:
+            raise Refused(f"CodeRabbit's review of {repo}#{pr} head {head} is in "
+                          f"progress ({state}); wait for it")
+        raise Refused(f"CodeRabbit reported review status {state[:40]!r} for {repo}#{pr}, "
+                      "which the broker does not know; nothing was requested")
+
     # ---- the verb -------------------------------------------------------------
 
     def _acquire(self, lock: IO[str]) -> None:
@@ -331,52 +348,17 @@ class Broker:
             self._save_state(state)
 
             rid = self._repository_id(key, repo)
-            head = self._open_head(key, rid, repo, pr)
-            # Keyed by CodeRabbit's repository id: a name in another letter
-            # case, or after a rename, is the same pull request.
-            pr_key = f"{rid}#{pr}"
-            previous = state["requested"].get(pr_key)
-            if previous == head:
-                raise Refused(f"a review of {repo}#{pr} head {head} was already requested; "
-                              "it takes a new commit to request another")
-            # Reserve the head before the POST: if the reply is lost, CodeRabbit
-            # may still have accepted, and a retry would review it twice.
-            state["requested"][pr_key] = head
-            self._save_state(state)
-
-            def release() -> None:
-                # Nothing was requested: the head stays open for another call.
-                if previous is None:
-                    del state["requested"][pr_key]
-                else:
-                    state["requested"][pr_key] = previous
-                self._save_state(state)
-
-            try:
-                status, payload = self._http(
-                    key, "POST", f"/v1/repositories/{rid}/pull-requests/{pr}/review", {})
-            except NotSent:
-                release()
-                raise
-            except RuntimeError as exc:
-                raise RuntimeError(f"{exc}; whether CodeRabbit accepted is unknown, so head "
-                                   f"{head} counts as requested") from None
+            self._open_head(key, rid, repo, pr)
+            self._check_review_status(key, rid, repo, pr)
+            status, payload = self._http(
+                key, "POST", f"/v1/repositories/{rid}/pull-requests/{pr}/review", {})
             body = payload if isinstance(payload, dict) else {}
-            accepted = status == 202 and body.get("accepted") is True
-            if accepted:
+            if status == 202 and body.get("accepted") is True:
                 observed = body.get("observed_head_sha")
-                if isinstance(observed, str) and _SHA_RE.fullmatch(observed) and observed != head:
-                    # CodeRabbit reviews the head it saw, which a push can move.
-                    state["requested"][pr_key] = observed
-                    self._save_state(state)
                 return True, {"status": status, "accepted": True,
                               "message": body.get("message"),
                               "head_sha": observed if isinstance(observed, str) else None}
             err = body.get("error") if isinstance(body.get("error"), dict) else {}
-            if err or not _maybe_processed(status):
-                # CodeRabbit's own refusal, or an edge reply (a redirect, a 4xx,
-                # a 503) that never reached it.
-                release()
             reply: dict[str, Any] = {"status": status, "accepted": False,
                                      "code": err.get("code"), "message": err.get("message")}
             if isinstance(err.get("retry_after"), (int, float)):

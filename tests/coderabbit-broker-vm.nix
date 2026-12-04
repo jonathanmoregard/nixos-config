@@ -8,14 +8,14 @@
 #
 #   the key file             owned by `coderabbit`, 0400; jonathan cannot read it
 #   the broker's state       owned by `coderabbit`; jonathan cannot write it,
-#                            so an agent cannot reset the rate limit or the
-#                            once-per-head gate
+#                            so an agent cannot reset the rate limit
 #   the socket               root:coderabbit-broker-clients 0660; another
 #                            local user cannot connect
 #   one request per head     the first request_review returns 202 with the
 #                            key sent to the API; a second, over a new
-#                            connection (a new service instance), is refused
-#                            without reaching the review endpoint
+#                            connection (a new service instance), reads
+#                            CodeRabbit's status (review in progress) and is
+#                            refused without reaching the review endpoint
 #
 # The request-handling gates themselves are the coderabbit-broker unit
 # check's (tests/coderabbit-broker/test_broker.py).
@@ -99,7 +99,9 @@ in
     with subtest("a second request for the same head is refused before the review endpoint"):
         second = nudge()
         assert second.get("isError"), second
-        assert "already requested" in second["content"][0]["text"], second
+        assert "in progress" in second["content"][0]["text"], second
+        assert any(r["path"].endswith("/review") and r["method"] == "GET"
+                   for r in requests()), requests()
         assert len([r for r in requests() if r["method"] == "POST"]) == 1, requests()
 
     with subtest("jonathan cannot reset the broker's state"):
