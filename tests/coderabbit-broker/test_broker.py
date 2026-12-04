@@ -370,6 +370,38 @@ class BrokerTest(unittest.TestCase):
             t.join()
         self.assertEqual(len(self.fake.posts()), 1)
 
+    def _with_budget(self, seconds):
+        old = cb.CALL_BUDGET_SEC
+        cb.CALL_BUDGET_SEC = seconds
+        self.addCleanup(setattr, cb, "CALL_BUDGET_SEC", old)
+
+    def test_a_slow_call_elsewhere_does_not_outlast_the_budget(self):
+        # One session's slow call must not hang another past the MCP timeout.
+        self._with_budget(10)
+        self.fake.pr_delay = 2.0
+        first = threading.Thread(target=self.call,
+                                 args=({"repo": "jonathanmoregard/claude-config", "pr": 7},))
+        first.start()
+        time.sleep(0.2)  # the first call now holds the lock, with a long budget
+        cb.CALL_BUDGET_SEC = 0.5
+        self.broker = self.make_broker()
+        started = time.monotonic()
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        elapsed = time.monotonic() - started
+        first.join()
+        self.assertTrue(is_error)
+        self.assertIn("in progress", text)
+        self.assertLess(elapsed, 1.5, text)
+
+    def test_a_slow_api_does_not_outlast_the_budget(self):
+        self._with_budget(0.5)
+        self.fake.pr_delay = 2.0
+        started = time.monotonic()
+        is_error, _ = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertEqual(self.fake.posts(), [])
+
     def test_unreadable_state_refuses_before_any_request(self):
         state = self.tmp / "state"
         state.mkdir()

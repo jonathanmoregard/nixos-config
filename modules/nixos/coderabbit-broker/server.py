@@ -60,6 +60,10 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 MAX_REPO_PAGES = 10
 MAX_MESSAGE_CHARS = 500
 MAX_PR = 2**31 - 1
+# One deadline per tool call covers waiting for another broker's lock and
+# every HTTP request, so a call always answers inside the 180 s MCP timeout.
+CALL_BUDGET_SEC = 150
+LOCK_POLL_SEC = 0.05
 
 _NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,100}")
 _ID_RE = re.compile(r"[1-9][0-9]{0,19}")
@@ -108,6 +112,7 @@ class Broker:
         self.cafile = cafile
         # Every key this process has sent: the file can rotate mid-call.
         self._sent_keys: set[str] = set()
+        self._deadline = 0.0  # time.monotonic() by which the current call answers
         self.key_file = key_file
         self.state_dir = state_dir
         self.clock = clock
@@ -189,7 +194,11 @@ class Broker:
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
-            with self._opener().open(req, timeout=HTTP_TIMEOUT_SEC) as resp:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("call budget exhausted")
+            timeout = min(HTTP_TIMEOUT_SEC, remaining)
+            with self._opener().open(req, timeout=timeout) as resp:
                 status, raw = resp.status, resp.read(MAX_RESPONSE_BYTES)
         except urllib.error.HTTPError as exc:
             with exc:
@@ -250,12 +259,24 @@ class Broker:
 
     # ---- the verb -------------------------------------------------------------
 
+    def _acquire(self, lock: IO[str]) -> None:
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                if time.monotonic() >= self._deadline:
+                    raise Refused("another broker call is still in progress; "
+                                  "try again in a minute") from None
+                time.sleep(LOCK_POLL_SEC)
+
     def request_review(self, arguments: object) -> tuple[bool, dict[str, Any]]:
         """Returns (accepted, reply). Raises Refused when a gate says no."""
+        self._deadline = time.monotonic() + CALL_BUDGET_SEC
         repo, pr = self.validate(arguments)
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         with open(self.state_dir / "lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._acquire(lock)
             state = self._load_state()
             now = self.clock()
             attempts = [t for t in state["attempts"] if now - t < RATE_WINDOW_SEC]
