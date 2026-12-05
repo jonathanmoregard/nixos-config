@@ -165,7 +165,7 @@
     # are removed from the package (closure 2.3 -> 1.2 GiB); schema v8 drops
     # the vector tables on the first run after the deploy.
     aggregator-src = {
-      url = "github:jonathanmoregard/aggregator/832f27b1f7987e8b20ca2f025c890f88f77570cb";
+      url = "github:jonathanmoregard/aggregator/71ac7421bc9f116750f7315ee4bf04234211d231";
       flake = false;
     };
 
