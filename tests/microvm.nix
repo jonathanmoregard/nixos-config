@@ -1019,8 +1019,8 @@ pkgs.testers.runNixOSTest {
         )
 
     def pend(vm):
-        # What a bump's switch leaves behind: a `current` the guest has not
-        # booted. `booted` re-pointed away; the change to the state
+        # A guest that does not run `current` (a start outside the roll
+        # would do it): `booted` re-pointed away; the change to the state
         # directory is what the path unit watches.
         workstation.succeed(f"ln -sfn /var/empty /var/lib/microvms/{vm}/booted")
 
@@ -1036,10 +1036,10 @@ pkgs.testers.runNixOSTest {
     workstation.wait_until_succeeds("${pkgs.curl}/bin/curl -sf -m 2 http://127.0.0.1:8123/health")
     assert boots("scraper") == 1
 
-    # 1. Nothing to do: booted == current.
+    # 1. Nothing to do: next == current == booted.
     run_roll("scraper")
     assert boots("scraper") == 1, "roll restarted a scraper that runs current code"
-    assert "not needed: booted == current" in roll_journal("scraper"), roll_journal("scraper")
+    assert "not needed: next == current == booted" in roll_journal("scraper"), roll_journal("scraper")
     # Every run pins the source the booted guest mounts (its share is
     # <src>/scraper; the root names the store path, src).
     assert gcroot("scraper") == pinned, f"scraper booted-src GC root: {gcroot('scraper')!r}, want {pinned!r}"
@@ -1163,11 +1163,10 @@ pkgs.testers.runNixOSTest {
 
     # 7. A guest that does not come back: within readyTimeoutSeconds the
     #    roll keeps the marker and every slot (queued calls wait rather
-    #    than dial a dead VM), the scraper watchdog does not count the dead
-    #    probe as a strike, and a VM left `failed` is the ROLL's to start
-    #    again (reset-failed, back-off), never the watchdog's. Past the
-    #    ceiling the roll gives both back, notifies and exits 1; from then
-    #    on the watchdog's own logic applies.
+    #    than dial a dead VM) and the scraper watchdog does not count the
+    #    dead probe as a strike. Past the ceiling the roll gives both back,
+    #    notifies and exits 1; from then on the watchdog's own logic
+    #    applies. (A unit that FAILS meanwhile: the research VM below.)
     workstation.succeed("touch /run/fake-scraper/broken", "rm -f /run/microvm-healthcheck-notify/roll-scraper")
     pend("scraper")
     workstation.wait_until_succeeds("test -e /run/research-agent/rolling", timeout=120)
@@ -1181,31 +1180,7 @@ pkgs.testers.runNixOSTest {
     workstation.succeed(
         "journalctl -u scraper-healthcheck.service -o cat | grep -q 'drained roll in progress'"
     )
-    # The scraper it restarted now `failed` (Restart=no drop-in, SIGKILL):
-    # the watchdog's `failed` arm must not issue a competing restart while
-    # the roll holds the slots (cooldown and burst zeroed, so only the roll
-    # guard can stop it); the roll itself starts it again.
-    workstation.succeed(
-        "mkdir -p /run/systemd/system/microvm@scraper.service.d",
-        "printf '[Service]\\nRestart=no\\n' > /run/systemd/system/microvm@scraper.service.d/zz-norestart.conf",
-        "systemctl daemon-reload",
-        "systemctl kill -s KILL microvm@scraper.service",
-    )
-    wait_state("microvm@scraper.service", "failed", 30)
-    roll_st = unit_state("research-vm-roll@scraper.service")
-    assert roll_st in ("active", "activating"), f"precondition: the scraper roll must still run, got {roll_st}"
-    n_boots = boots("scraper")
-    workstation.succeed(
-        "echo 0 > /run/scraper-healthcheck/last-restart-epoch",
-        "echo 0 > /run/scraper-healthcheck/restart-burst-count",
-    )
-    workstation.succeed("systemctl start scraper-healthcheck.service")
-    inv = workstation.succeed("systemctl show -P InvocationID scraper-healthcheck.service").strip()
-    hj = workstation.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={inv} -o cat")
-    assert "drained roll in progress" in hj and "restarting" not in hj, \
-        f"scraper watchdog fought its drained roll over a failed VM: {hj!r}"
-    workstation.wait_until_succeeds(f"test $(cat /run/fake-scraper/boots | wc -l) -eq {n_boots + 1}", timeout=40)
-    assert "reset-failed and start attempt 2" in roll_journal("scraper"), roll_journal("scraper")
+    assert boots("scraper") == 6, "the roll restarted the scraper more than once"
     # The ceiling: every slot and the marker back, a notification, exit 1.
     workstation.wait_until_succeeds(
         "systemctl show -P Result research-vm-roll@scraper.service | grep -qx exit-code", timeout=120
@@ -1236,11 +1211,7 @@ pkgs.testers.runNixOSTest {
     cnt = workstation.succeed("cat /run/scraper-healthcheck/fail-count").strip()
     assert cnt == "1", f"a stale private mark silenced the watchdog: fail-count={cnt}"
     workstation.succeed("rm /run/research-vm-roll/scraper/marked")
-    workstation.succeed(
-        "rm /run/systemd/system/microvm@scraper.service.d/zz-norestart.conf",
-        "systemctl daemon-reload",
-        "systemctl reset-failed research-vm-roll@scraper.service",
-    )
+    workstation.succeed("systemctl reset-failed research-vm-roll@scraper.service")
     workstation.succeed("rm /run/fake-scraper/broken", "systemctl restart microvm@scraper.service")
     workstation.wait_until_succeeds("${pkgs.curl}/bin/curl -sf -m 2 http://127.0.0.1:8123/health")
     wait_state("research-vm-roll@scraper.service", "inactive", 60)
@@ -1268,9 +1239,8 @@ pkgs.testers.runNixOSTest {
     run_roll("research-agent")
     assert boots("research-agent") == 1, "rolled a research VM whose booted == current"
 
-    # A pending guest change (what a switch leaves behind now that the
-    # switch no longer restarts the VM): the re-link of `current` starts
-    # the roll, which restarts once ready-for-agent.
+    # A guest not running `current`: any change in the state directory
+    # starts the roll, which restarts it once, ready-for-agent.
     workstation.succeed(f"ln -sfn /var/empty {STATE}/booted")
     workstation.succeed(f"ln -sfn $(readlink {STATE}/current) {STATE}/current")
     workstation.wait_until_succeeds("test $(cat /run/fake-vm/boots | wc -l) -eq 2", timeout=120)
@@ -1284,16 +1254,64 @@ pkgs.testers.runNixOSTest {
     assert gcroot("research-agent") == pinned, f"research VM booted-src GC root: {gcroot('research-agent')!r}"
     workstation.succeed(f"nix-store -q --roots {pinned} | grep -qF {GCROOT.format('research-agent')}")
 
-    # The same trigger without the path unit: a switch starts
-    # microvms.target, which runs the roll after install-microvm re-links
-    # `current` — the path unit is new at the switch that introduces it
-    # and may not be watching yet when that re-link happens.
-    workstation.succeed("systemctl stop research-vm-roll-research-agent.path")
-    workstation.succeed(f"ln -sfn /var/empty {STATE}/booted")
+    # GC roots: `current` and `booted` (tmpfiles, indirect) root the
+    # runner each names, whatever the system profile still holds.
+    R = workstation.succeed(f"readlink {STATE}/next").strip()
+    assert workstation.succeed(f"readlink {STATE}/current").strip() == R
+    roots = workstation.succeed(f"nix-store -q --roots {R}")
+    for link in ("current", "booted"):
+        assert f"{STATE}/{link} -> {R}" in roots, f"{link} does not root its runner: {roots}"
+
+    # The switch's own trigger, without the path unit: a switch starts
+    # microvms.target, which runs install-microvm (the re-link of `next`)
+    # and then this roll, ordered after it. The path unit is new at the
+    # switch that introduces it and may not watch yet. Able to fail: the
+    # VM runs an alternate runner R' (a symlink farm of R: the same share
+    # source at another path) as booted == current == next, the installer
+    # is held 3 s, and the path unit is stopped. The roll's first run must
+    # find the `next` the installer staged; ordered before it, it would
+    # find nothing to do. (This node keeps install-microvm out of
+    # microvms.target; a runtime drop-in restores that one want.)
+    ALT = "/run/alt-research-runner"
+    workstation.succeed(
+        "systemctl stop research-vm-roll-research-agent.path",
+        f"cp -rs {R} {ALT}",
+        f"test -e {ALT}/bin/microvm-run",
+        f"ln -sfn {ALT} {STATE}/current", f"ln -sfn {ALT} {STATE}/next",
+        "systemctl restart microvm@research-agent.service",
+    )
+    workstation.wait_until_succeeds("ssh-keyscan -t ed25519 -p 2223 127.0.0.1 | grep -q ed25519")
+    assert workstation.succeed(f"readlink {STATE}/booted").strip() == ALT, "precondition: the VM boots R'"
+    wait_state("research-vm-roll@research-agent.service", "inactive", 60)
+    workstation.succeed(
+        "mkdir -p /run/systemd/system/install-microvm-research-agent.service.d",
+        "printf '[Service]\\nExecStartPre=/run/current-system/sw/bin/sleep 3\\n' "
+        "> /run/systemd/system/install-microvm-research-agent.service.d/zz-slow.conf",
+        "mkdir -p /run/systemd/system/microvms.target.d",
+        "printf '[Unit]\\nWants=install-microvm-research-agent.service\\n' "
+        "> /run/systemd/system/microvms.target.d/zz-install.conf",
+        "systemctl daemon-reload",
+    )
+    n_boots = boots("research-agent")
+    t0 = workstation.succeed("date +%s").strip()
     workstation.succeed("systemctl start microvms.target")
-    workstation.wait_until_succeeds("test $(cat /run/fake-vm/boots | wc -l) -eq 3", timeout=120)
+    workstation.wait_until_succeeds(f"test $(cat /run/fake-vm/boots | wc -l) -eq {n_boots + 1}", timeout=120)
+    workstation.wait_until_succeeds(f"journalctl -u research-vm-roll@research-agent.service -o cat --since @{t0} | grep -q released", timeout=120)
+    needed = workstation.succeed(
+        f"journalctl -u research-vm-roll@research-agent.service -o cat --since @{t0} | grep 'needed' | head -n 1"
+    ).strip()
+    assert needed.endswith(f"roll needed: next {R} != current {ALT}"), \
+        f"the roll's first run after the switch must see the installer's next: {needed!r}"
+    for link in ("next", "current", "booted"):
+        got = workstation.succeed(f"readlink {STATE}/{link}").strip()
+        assert got == R, f"{link} -> {got}, want {R}"
+    workstation.succeed(
+        "rm /run/systemd/system/install-microvm-research-agent.service.d/zz-slow.conf",
+        "rm /run/systemd/system/microvms.target.d/zz-install.conf",
+        "systemctl daemon-reload",
+        "systemctl start research-vm-roll-research-agent.path",
+    )
     wait_state("research-vm-roll@research-agent.service", "inactive", 120)
-    workstation.succeed("systemctl start research-vm-roll-research-agent.path")
 
     # The research watchdog honours the marker of its own roll only.
     workstation.succeed(
@@ -1302,7 +1320,7 @@ pkgs.testers.runNixOSTest {
     )
     workstation.succeed("systemctl start research-vm-roll@research-agent.service")
     workstation.wait_until_succeeds("test -e /run/research-agent/rolling", timeout=60)
-    workstation.wait_until_succeeds("test $(cat /run/fake-vm/boots | wc -l) -eq 4", timeout=60)
+    workstation.wait_until_succeeds(f"test $(cat /run/fake-vm/boots | wc -l) -eq {n_boots + 2}", timeout=60)
     workstation.succeed("echo 0 > /run/research-agent-healthcheck/fail-count")
     workstation.succeed("systemctl start research-agent-healthcheck.service")
     workstation.succeed(
@@ -1311,21 +1329,30 @@ pkgs.testers.runNixOSTest {
     cnt = workstation.succeed("cat /run/research-agent-healthcheck/fail-count").strip()
     assert cnt == "0", f"research watchdog struck during its drained roll: {cnt}"
 
-    # The same roll, with the VM it restarted now `failed` (Restart=no
-    # through a runtime drop-in, then SIGKILL): the watchdog's `failed` arm
-    # must not issue a competing restart while the roll holds the slots
-    # (cooldown and burst zeroed, so only the roll guard can stop it); the
-    # roll itself resets and starts it again, with back-off.
+    # The VM the roll restarted fails for good (Restart=no through a
+    # runtime drop-in, then SIGKILL): the roll does not start it again. It
+    # releases every slot and the marker at once, notifies and exits 1;
+    # the VM is the watchdog's.
     workstation.succeed(
         "mkdir -p /run/systemd/system/microvm@research-agent.service.d",
         "printf '[Service]\\nRestart=no\\n' > /run/systemd/system/microvm@research-agent.service.d/zz-norestart.conf",
         "systemctl daemon-reload",
-        "systemctl kill -s KILL microvm@research-agent.service",
     )
-    wait_state("microvm@research-agent.service", "failed", 30)
     roll_st = unit_state("research-vm-roll@research-agent.service")
     assert roll_st in ("active", "activating"), f"precondition: the roll must still run, got {roll_st}"
     n_boots = boots("research-agent")
+    workstation.succeed("systemctl kill -s KILL microvm@research-agent.service")
+    wait_state("microvm@research-agent.service", "failed", 30)
+    workstation.wait_until_succeeds(
+        "systemctl show -P Result research-vm-roll@research-agent.service | grep -qx exit-code", timeout=30
+    )
+    workstation.succeed("test ! -e /run/research-agent/rolling")
+    assert slot_free(0) and slot_free(1), "a roll whose VM failed must give every slot back"
+    workstation.succeed("test -s /run/microvm-healthcheck-notify/roll-research-agent")
+    j = roll_journal("research-agent")
+    assert "failed to start" in j and "released every slot and the marker" in j, j
+    assert "reset-failed" not in j, f"the roll must not retry a failed start: {j}"
+    assert boots("research-agent") == n_boots, "the roll started a failed VM again"
 
     def zero_watchdog_budget():
         workstation.succeed(
@@ -1338,27 +1365,8 @@ pkgs.testers.runNixOSTest {
         inv = workstation.succeed("systemctl show -P InvocationID research-agent-healthcheck.service").strip()
         return workstation.succeed(f"journalctl _SYSTEMD_INVOCATION_ID={inv} -o cat")
 
-    zero_watchdog_budget()
-    hj = watchdog_journal()
-    assert "drained roll in progress" in hj and "restarting" not in hj, \
-        f"research watchdog fought its drained roll over a failed VM: {hj!r}"
-    workstation.wait_until_succeeds(f"test $(cat /run/fake-vm/boots | wc -l) -eq {n_boots + 1}", timeout=40)
-    assert "reset-failed and start attempt 2" in roll_journal("research-agent"), roll_journal("research-agent")
-
-    # The ceiling: every slot and the marker back, a notification, exit 1.
-    workstation.wait_until_succeeds(
-        "systemctl show -P Result research-vm-roll@research-agent.service | grep -qx exit-code", timeout=120
-    )
-    workstation.succeed("test ! -e /run/research-agent/rolling")
-    assert slot_free(0) and slot_free(1), "a roll past its ceiling must give every slot back"
-    workstation.succeed("test -s /run/microvm-healthcheck-notify/roll-research-agent")
-    assert "released every slot and the marker" in roll_journal("research-agent"), roll_journal("research-agent")
-
-    # From here the watchdog's: the VM failed again, no roll running, so
-    # its `failed` arm restarts it.
-    workstation.succeed("systemctl kill -s KILL microvm@research-agent.service")
-    wait_state("microvm@research-agent.service", "failed", 30)
-    n_boots = boots("research-agent")
+    # From here the watchdog's: no roll running, so its `failed` arm
+    # restarts the VM.
     zero_watchdog_budget()
     hj = watchdog_journal()
     assert "unit is failed; restarting" in hj, f"after the roll gave up the watchdog must restart the VM: {hj!r}"
@@ -1543,10 +1551,11 @@ pkgs.testers.runNixOSTest {
             as_jonathan(f"mkdir -p {MARKS}"),
             f"install -o jonathan -g users -m 0600 /tmp/marker {MARKS}/{pid}",
         )
-    old_ts = workstation.succeed("date -d '-2 days' +%Y-%m-%dT%H:%M:%S").strip()
-    new_ts = workstation.succeed("date -d '-1 hour' +%Y-%m-%dT%H:%M:%S").strip()
+    # research-agent stamps server.log in UTC, with the Z.
+    old_ts = workstation.succeed("date -u -d '-2 days' +%Y-%m-%dT%H:%M:%S").strip()
+    new_ts = workstation.succeed("date -u -d '-1 hour' +%Y-%m-%dT%H:%M:%S").strip()
     workstation.succeed(as_jonathan(
-        f"sh -c 'printf \"%s.000 INFO pid=1 research-agent dial mode=broker era=legacy-ok\\n\" {old_ts} > {LOG}'"
+        f"sh -c 'printf \"%s.000Z INFO pid=1 research-agent dial mode=broker era=legacy-ok\\n\" {old_ts} > {LOG}'"
     ))
     workstation.wait_until_succeeds(f"test -d {RUN}")
     # Check 3, the scraper runs current code, reads both of its runners'
@@ -1563,7 +1572,7 @@ pkgs.testers.runNixOSTest {
     # Check 4: the research VM (running since its restart above) mounts
     # the pinned source too.
     assert f"ok   research VM runs current code {pinned}" in out, f"G3 must report the research VM's code: {out}"
-    assert f"({LOG} and its rotations reach back to {old_ts})" in out, f"G3 must read the default log: {out}"
+    assert f"({LOG} and its rotations reach back to {old_ts}Z)" in out, f"G3 must read the default log: {out}"
     # Zero is a legitimate count, but it must be VISIBLE: a run that
     # inspected nothing must not read like one that inspected everything.
     assert "examined 0 MCP process(es)" in out, f"the gate must state how many MCP processes it examined: {out}"
@@ -1609,7 +1618,7 @@ pkgs.testers.runNixOSTest {
     assert rc == 0, f"marked MCP process: gate must pass: {out}"
     # A legacy dial inside the window holds it shut; outside it does not.
     workstation.succeed(as_jonathan(
-        f"sh -c 'printf \"%s.000 INFO pid=2 research-agent dial mode=legacy reason=no-broker era=legacy-ok\\n\" {new_ts} >> {LOG}'"
+        f"sh -c 'printf \"%s.000Z INFO pid=2 research-agent dial mode=legacy reason=no-broker era=legacy-ok\\n\" {new_ts} >> {LOG}'"
     ))
     rc, out = protocheck()
     assert rc != 0 and "mode=legacy" in out, f"legacy dial in window must fail: {out}"
@@ -1617,7 +1626,7 @@ pkgs.testers.runNixOSTest {
     assert rc == 0, f"legacy dial outside a 30 min window must pass: {out}"
     # A log that does not reach back over the whole window proves nothing.
     workstation.succeed(as_jonathan(
-        f"sh -c 'printf \"%s.000 INFO pid=1 research-agent dial mode=broker\\n\" {new_ts} > {LOG}'"
+        f"sh -c 'printf \"%s.000Z INFO pid=1 research-agent dial mode=broker\\n\" {new_ts} > {LOG}'"
     ))
     rc, out = protocheck()
     assert rc != 0, f"a log shorter than the window must fail the gate: {out}"
