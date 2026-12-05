@@ -1,7 +1,8 @@
 # agenix rules for the host-key-only secrets: the klaffat provisioning
-# secrets and the GitHub App key.
+# secrets, the GitHub App key and the CodeRabbit API key.
 #
-# Only `klaffat-*.age` and `github-app-key.age` live here. Every OTHER `.age` file in
+# Only `klaffat-*.age`, `github-app-key.age` and `coderabbit-broker-key.age`
+# live here. Every OTHER `.age` file in
 # this directory is managed by agenix-rekey (see
 # modules/nixos/agenix-rekey-common.nix): its source is encrypted to
 # jonathan's USER key and `agenix rekey` produces the per-host copies in
@@ -109,4 +110,12 @@ in
   #   sudo agenix -i /etc/ssh/ssh_host_ed25519_key -e github-app-key.age
   # and delete the old key in GitHub.
   "github-app-key.age".publicKeys = [ tuxedo-host ];
+
+  # The CodeRabbit agentic API key (modules/nixos/coderabbit-broker):
+  # root-only on the host and handed to the broker as a systemd credential,
+  # so agents (jonathan) ask for reviews through its socket and never hold
+  # the key. Tuxedo only.
+  # Creating or rotating it: see the header of that module (age -R to the
+  # host key, from stdin), then revoke the old key in CodeRabbit.
+  "coderabbit-broker-key.age".publicKeys = [ tuxedo-host ];
 }

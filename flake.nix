@@ -389,6 +389,7 @@
         vm-listen-tools = mkLane ./tests/listen-tools.nix;
         vm-android-dev  = mkLane ./tests/android-dev.nix;
         vm-claude-egress = mkLane ./tests/claude-egress.nix;
+        vm-coderabbit-broker = mkLane ./tests/coderabbit-broker-vm.nix;
         vm-nix-gc       = mkLane ./tests/nix-gc.nix;
         vm-claude-settings-sync = mkLane ./tests/claude-settings-sync.nix;
         vm-claude-mcp-import = mkLane ./tests/claude-mcp-import.nix;
@@ -427,6 +428,18 @@
           pkgs = pkgsLinux;
           hostConfig = primaryConfig;
         };
+        # Not a VM lane: the CodeRabbit nudge broker's tool (owner, open PR,
+        # CodeRabbit's live review status, key scrubbing), called through an
+        # MCP client against a mocked CodeRabbit REST API
+        # (modules/nixos/coderabbit-broker). Seconds. The socket service and
+        # key isolation are vm-coderabbit-broker's.
+        coderabbit-broker = pkgsLinux.runCommand "coderabbit-broker-unit" {
+          nativeBuildInputs = [ (pkgsLinux.python3.withPackages (ps: [ ps.mcp ps.httpx ps.respx ])) ];
+        } ''
+          CODERABBIT_BROKER_SRC=${./modules/nixos/coderabbit-broker/server.py} \
+            python3 ${./tests/coderabbit-broker/test_broker.py} -v
+          touch $out
+        '';
         # Not a VM lane: runtime-invocation harness for the feature-vm
         # launcher (locked-by-default sandbox invariants). Seconds.
         feature-vm-ctl = import ./tests/feature-vm-ctl.nix { pkgs = pkgsLinux; };

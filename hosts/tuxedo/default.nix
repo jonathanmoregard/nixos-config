@@ -62,6 +62,9 @@
   ];
   # secrets/github-app-key.age is encrypted to this host's key only.
   services.githubAppBroker.enable = true;
+  # The CodeRabbit key is encrypted to this host's key only, like the App
+  # key above (secrets/secrets.nix).
+  services.coderabbitBroker.enable = true;
   # claude-code-dev-box (public: `gh api /apps/claude-code-dev-box`).
   services.githubAppBroker.appId = 3433130;
 
