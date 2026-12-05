@@ -198,8 +198,7 @@ class Broker:
             # socket.create_connection gives every address the full timeout; here
             # each one gets only what is left of the call deadline.
             failure: OSError = TimeoutError("call budget exhausted")
-            for family, kind, proto, _, addr in socket.getaddrinfo(
-                    *address, type=socket.SOCK_STREAM):
+            for family, kind, proto, _, addr in self._resolve(*address):
                 left = self._deadline - time.monotonic()
                 if left <= 0:
                     break
@@ -240,6 +239,31 @@ class Broker:
 
             handlers.append(Tls(context=ctx))
         return urllib.request.build_opener(*handlers)
+
+    def _resolve(self, host: str, port: int) -> list[Any]:
+        """getaddrinfo within what is left of the call deadline.
+
+        A lookup cannot be interrupted, so it runs in a daemon thread that is
+        abandoned at the deadline; it has no side effects to undo."""
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("call budget exhausted")
+        outcome: dict[str, Any] = {}
+
+        def lookup() -> None:
+            try:
+                outcome["addrs"] = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            except Exception as exc:  # handed to the caller, which raises it
+                outcome["error"] = exc
+
+        worker = threading.Thread(target=lookup, daemon=True)
+        worker.start()
+        worker.join(left)
+        if worker.is_alive():
+            raise TimeoutError("resolving the API host outlasted the call budget")
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["addrs"]
 
     @staticmethod
     def _cut(opened: list[socket.socket]) -> None:

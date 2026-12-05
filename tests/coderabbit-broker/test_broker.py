@@ -584,6 +584,22 @@ class BrokerTest(unittest.TestCase):
         self.assertTrue(is_error)
         self.assertLess(elapsed, 1.6, text)
 
+    def test_a_hung_resolver_does_not_outlast_the_budget(self):
+        self._with_budget(0.5)
+        real = socket.getaddrinfo
+
+        def slow(*args, **kwargs):
+            time.sleep(3)
+            return real(*args, **kwargs)
+
+        with mock.patch("socket.getaddrinfo", slow):
+            started = time.monotonic()
+            is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+            elapsed = time.monotonic() - started
+        self.assertTrue(is_error)
+        self.assertLess(elapsed, 1.5, text)
+        self.assertEqual(self.fake.calls, [])
+
     def test_a_slow_call_elsewhere_does_not_outlast_the_budget(self):
         # One session's slow call must not hang another past the MCP timeout.
         self._with_budget(10)
