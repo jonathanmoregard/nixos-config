@@ -126,8 +126,10 @@ class CodeRabbit:
         self.open_head(pr_path, what)
         self.check_review_status(pr_path, what)
         body = self._call("POST", pr_path + "/review", "requesting the review", json={})
-        return {"status": 202, "accepted": body.get("accepted") is True,
-                "message": _text(body.get("message")),
+        if body.get("accepted") is not True:
+            raise ToolError(f"CodeRabbit did not accept the review request for {what}: "
+                            f"{_text(body.get('message'))}")
+        return {"status": 202, "accepted": True, "message": _text(body.get("message")),
                 "head_sha": _text(body.get("observed_head_sha"))}
 
 

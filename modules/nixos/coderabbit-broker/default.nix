@@ -24,6 +24,12 @@
 #     age -R /etc/ssh/ssh_host_ed25519_key.pub -o secrets/coderabbit-broker-key.age; unset KEY
 # then commit it. Revoke the previous key in CodeRabbit's API key settings.
 #
+# Rotating it: an instance gets its credential copy when it starts and keeps
+# it for its connection's life (one Claude Code session), so after deploying
+# a new key, stop the running sessions before revoking the old one:
+#   sudo systemctl stop 'coderabbit-broker@*.service'
+# then restart or reconnect the Claude Code sessions that use the broker.
+#
 # Invariants: no secret on a command line; nothing derived from the key is
 # logged.
 { config, lib, pkgs, ... }:

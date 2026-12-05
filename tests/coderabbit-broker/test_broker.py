@@ -162,6 +162,12 @@ class BrokerTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(is_error)
         self.assertIn("HTTP 302", text)
 
+    async def test_request_coderabbit_did_not_accept_is_an_error(self):
+        self.post.respond(202, json={"accepted": False, "message": "PR is a draft"})
+        is_error, text = await self.call()
+        self.assertTrue(is_error)
+        self.assertIn("PR is a draft", text)
+
     async def test_unreachable_api_is_an_error(self):
         self.pr.mock(side_effect=httpx.ConnectTimeout("timed out"))
         is_error, text = await self.call()
