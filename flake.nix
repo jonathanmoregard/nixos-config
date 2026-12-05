@@ -172,7 +172,7 @@
     # Source-only MCP servers built by overlays/source-mcp-servers.nix. Same
     # bump rule as aggregator-src: edit the rev, then `nix flake lock`.
     research-agent-src = {
-      url = "github:jonathanmoregard/research-agent/2cdb1889a19a3c652e1cf10d7e1894b91d6ee118";
+      url = "github:jonathanmoregard/research-agent/27e41543775be5b8019bf3e928ab616b7a4da9bd";
       flake = false;
     };
     gdocs-review-mcp-src = {
