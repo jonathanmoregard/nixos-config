@@ -659,10 +659,12 @@ let
 
   # ExecStopPost: a roll killed outright (SIGKILL skips its EXIT trap)
   # leaves the marker. Removed only while the roll lock is free: a busy
-  # lock is a live roll (the other VM's), and the marker is its.
+  # lock is a live roll (the other VM's), and the marker is its. Exits 0
+  # either way: sparing a live roll's marker is this working, and a
+  # failing ExecStopPost would fail the unit (a switch reports it failed).
   unmarkScript = pkgs.writeShellScript "research-vm-roll-unmark" ''
     ${pkgs.util-linux}/bin/flock -n /var/lib/research-vm-roll/roll.lock \
-      ${pkgs.coreutils}/bin/rm -f /run/research-agent/rolling
+      ${pkgs.coreutils}/bin/rm -f /run/research-agent/rolling || true
   '';
 
   # G3 (§12.6): may the contract step (nixos-B) merge? Only when no MCP

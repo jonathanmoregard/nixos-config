@@ -155,7 +155,7 @@ if want "$CASE"; then
   marker || fail "$CASE: precondition: the killed roll left no marker"
   cat > "$WB/on-restart" <<STUB
 [ -e "$FSA/run/research-agent/rolling" ] && echo yes > "$WB/before" || echo no > "$WB/before"
-bash "$WA/backstop" scraper
+bash "$WA/backstop" scraper; echo \$? > "$WB/backstop-rc"
 [ -e "$FSA/run/research-agent/rolling" ] && echo yes > "$WB/after" || echo no > "$WB/after"
 STUB
   as_b; run_roll
@@ -163,6 +163,10 @@ STUB
   [ "$(cat "$WB/before")" = yes ] || fail "$CASE: precondition: the research roll was not marked at its restart"
   [ "$(cat "$WB/after")" = yes ] \
     || fail "$CASE: the killed scraper roll's backstop removed the marker of the live research roll"
+  # ExecStopPost: a non-zero exit fails the unit (a switch reports it
+  # failed) though sparing the marker is the backstop working.
+  [ "$(cat "$WB/backstop-rc")" = 0 ] \
+    || fail "$CASE: the backstop exited $(cat "$WB/backstop-rc") with a live roll holding the lock (fails its unit)"
   as_a; FS=$FSA
   marker && fail "$CASE: marker left after the research roll"
   # No live roll: the killed roll's backstop removes its marker.
@@ -171,7 +175,7 @@ STUB
   wait_marker
   kill -KILL -- "-$RA"; wait "$RA" 2>/dev/null
   marker || fail "$CASE: precondition: the second killed roll left no marker"
-  bash "$WA/backstop" scraper
+  bash "$WA/backstop" scraper || fail "$CASE: the backstop exited $? with no live roll"
   marker && fail "$CASE: with no live roll, the backstop left a killed roll's marker"
   echo "$CASE: the backstop spares a live roll's marker and clears a dead one's: ok"
 fi
