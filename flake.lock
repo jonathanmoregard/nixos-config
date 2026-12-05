@@ -627,6 +627,40 @@
         "type": "github"
       }
     },
+    "research-agent-new": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796465244,
+        "narHash": "sha256-q/nbfKr1wxgKUGI8EzZxErGecUFfC4r2iMnaiiP1Pco=",
+        "owner": "jonathanmoregard",
+        "repo": "research-agent",
+        "rev": "195477c5dcc4405a1d5cfa4d284bfbf3d5ccf396",
+        "type": "github"
+      },
+      "original": {
+        "owner": "jonathanmoregard",
+        "repo": "research-agent",
+        "rev": "195477c5dcc4405a1d5cfa4d284bfbf3d5ccf396",
+        "type": "github"
+      }
+    },
+    "research-agent-old": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1793044951,
+        "narHash": "sha256-h0R1D3nmgpUKmUXNagCOfsIStnjgFgMgc44cWGYzn8I=",
+        "owner": "jonathanmoregard",
+        "repo": "research-agent",
+        "rev": "2cdb1889a19a3c652e1cf10d7e1894b91d6ee118",
+        "type": "github"
+      },
+      "original": {
+        "owner": "jonathanmoregard",
+        "repo": "research-agent",
+        "rev": "2cdb1889a19a3c652e1cf10d7e1894b91d6ee118",
+        "type": "github"
+      }
+    },
     "research-agent-src": {
       "flake": false,
       "locked": {
@@ -659,6 +693,8 @@
         "prose-decorate": "prose-decorate",
         "pyproject-build-systems": "pyproject-build-systems_2",
         "pyproject-nix": "pyproject-nix_2",
+        "research-agent-new": "research-agent-new",
+        "research-agent-old": "research-agent-old",
         "research-agent-src": "research-agent-src",
         "substack-url-tool": "substack-url-tool",
         "tts-tool": "tts-tool",

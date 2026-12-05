@@ -23,8 +23,25 @@ let
   # Captured here: inside the guest module below, `config` is the guest's.
   hostJonathanUid = config.users.users.jonathan.uid;
   researchAgentSrc = pkgs.research-agent-mcp.src;
+  # Egress-broker switchover (research-vm-roll.nix): while true, the old
+  # direct paths stay open next to the broker.
+  legacyPaths = config.researchAgent.legacyPaths;
+  # Guest memory (MiB; see `mem` below for its history) and the two terms
+  # of research-agent's sizing invariant `slots * cap + guest_base <= mem`
+  # (scripts/lib/memguard.sh, tests/test_memguard.py): the per-call memguard
+  # cap and the guest's own base. Its third term, the slot count, is set
+  # here (researchAgent.slots), so the check is made here too.
+  guestMemMiB = 4224;
+  memguardCapMiB = 1536;
+  guestBaseMiB = 1100;
+  slots = config.researchAgent.slots;
 in
 {
+  assertions = [{
+    assertion = slots * memguardCapMiB + guestBaseMiB <= guestMemMiB;
+    message = "research-agent microvm: ${toString slots} slots x ${toString memguardCapMiB} MiB (memguard cap) + ${toString guestBaseMiB} MiB (guest base) = ${toString (slots * memguardCapMiB + guestBaseMiB)} MiB > mem ${toString guestMemMiB} MiB; the per-call cap could not stop VM-wide reclaim. Raise mem with researchAgent.slots (or lower both)";
+  }];
+
   # microvm.nix restarts the VM only when the guest toplevel changes,
   # which a share-source bump does not.
   systemd.services."microvm@research-agent".restartTriggers = [ researchAgentSrc ];
@@ -41,6 +58,7 @@ in
       # Egress allowlist + the resolver that fills it (dnsmasq nftset).
       # The allowlist itself lives there.
       imports = [ ./research-agent-egress.nix ];
+      researchAgent.egress.legacyPaths = legacyPaths;
 
       microvm = {
         hypervisor = "qemu";
@@ -69,7 +87,15 @@ in
         # the OOM incident that motivated the swap+zram PR (#152) was
         # exactly this class of oversubscription. Still well clear of the
         # 2048 DSDT-corruption boundary noted above.
-        mem = 4096;
+        #
+        # 4224 (was 4096), 2026-10-04: research-agent now runs 2 concurrent
+        # slots with a 1536 MiB per-call memguard cap, and its sizing
+        # invariant `slots * cap + guest_base <= mem` needs
+        # 2 * 1536 + ~1100 = 4172 MiB (research-agent scripts/lib/memguard.sh,
+        # tests/test_memguard.py). 6 slots x 1536 MiB had broken it, so the
+        # per-call cap could not stop VM-wide reclaim. Not near 2048.
+        # Asserted against researchAgent.slots above.
+        mem = guestMemMiB;
 
         shares = [
           {
@@ -129,6 +155,7 @@ in
             tag = "tool-cache";
             proto = "virtiofs";
           }
+        ] ++ lib.optionals legacyPaths [
           {
             # Bearer token for the scraper microvm's HTTP API. The file
             # lives on the host at /var/lib/scraper-bearer/token
