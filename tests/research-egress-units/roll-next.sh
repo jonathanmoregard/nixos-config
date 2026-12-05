@@ -303,6 +303,111 @@ if want "$CASE"; then
   echo "$CASE: exit 1 at once, the watchdog's to restart: ok"
 fi
 
+# ---- A runner staged while the roll gives up is still rolled ---------------
+# A switch during the roll's ready wait stages a runner (the installer, which
+# arms the retry timer). That timer fires scraperQuietSeconds on, into the
+# roll still waiting: starting a running unit does nothing. The roll then
+# gives up (unready past readyTimeoutSeconds, or a start failed for good);
+# it must arm its retry itself, or nothing rolls the runner staged meanwhile.
+for plan in mute fail; do
+  CASE=giveup-relink-$plan
+  if want "$CASE"; then
+    ws "$CASE" research-agent
+    [ -s "$W/install" ] || fail "$CASE: precondition: no installer (env install)"
+    runner "$FS/store-a" "$NEW" bootable
+    runner "$FS/store-c" "$C" bootable
+    echo "$plan" > "$W/restart-plan"
+    echo "bash '$W/install' research-agent '$FS/store-c' '$FS/toplevel-c' >> '$W/install.log' 2>&1" > "$W/on-restart"
+    run_roll
+    [ "$RC" = 1 ] || fail "$CASE: precondition: the roll did not give up (rc=$RC)"
+    [ "$(link current)" = "$FS/store-a" ] && [ "$(link next)" = "$FS/store-c" ] \
+      || fail "$CASE: precondition: current $(link current) next $(link next), want store-a and the staged store-c"
+    [ "$(retry_arms)" -ge 1 ] \
+      || fail "$CASE: gave up with store-c staged (next != current) and armed no retry: nothing rolls it"
+    marker && fail "$CASE: marker left"
+    held 0 || held 1 && fail "$CASE: a slot is still held"
+    if [ "$plan" = fail ]; then
+      # The retry, once the scraper runs store-c's code: the VM is still
+      # failed, and the runner staged meanwhile becomes `current`. (It runs
+      # scraperQuietSeconds after the give-up, long past the handoff.)
+      scraper_at "$C/scraper"
+      set_var "$W/roll" HANDOFF_S 0
+      run_roll
+      [ "$RC" = 0 ] || fail "$CASE: the retry: rc=$RC"
+      [ "$(link current)" = "$FS/store-c" ] \
+        || fail "$CASE: the retry left current at $(link current), not the staged store-c"
+    fi
+    echo "$CASE: gave up, retry armed for the runner staged meanwhile: ok"
+  fi
+done
+
+# ---- A VM that runs no guest still takes a change ---------------------------
+# The promoted runner (store-a) cannot start: microvm@ failed for good, or
+# sits between two of Restart='s attempts (activating, auto-restart). A revert
+# stages the previous runner (store-b) as `next`. Nothing to drain: the roll
+# approves it (its checks passed, every slot held) and starts nothing; the
+# next start, Restart='s or the watchdog's, boots it. Left as it was, every
+# start boots store-a again.
+for st in failed auto-restart; do
+  CASE=down-revert-$st
+  if want "$CASE"; then
+    ws "$CASE" research-agent
+    S=$FS/var/lib/microvms/research-agent
+    ln -sfn "$FS/store-a" "$S/current"; ln -sfn "$FS/store-a" "$S/booted"
+    ln -sfn "$FS/store-b" "$S/next"
+    scraper_at "$OLD/scraper"           # the scraper's revert rolled first
+    if [ "$st" = failed ]; then echo failed > "$W/vmstate"
+    else echo activating > "$W/vmstate"; echo auto-restart > "$W/substate"; fi
+    run_roll
+    [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+    [ "$(link current)" = "$FS/store-b" ] \
+      || fail "$CASE: current $(link current): a $st VM's every start boots the runner that cannot start, not the staged store-b"
+    [ "$(starts)" = 0 ] || fail "$CASE: the roll started the VM ($(starts) starts); its next start is Restart='s or the watchdog's"
+    [ "$(cat "$W/vmstate")" = "$([ "$st" = failed ] && echo failed || echo activating)" ] \
+      || fail "$CASE: the roll changed the unit's state to $(cat "$W/vmstate")"
+    marker && fail "$CASE: marker left"
+    held 0 || held 1 && fail "$CASE: a slot is still held"
+    echo "$CASE: current := the staged runner, nothing started: ok"
+  fi
+done
+
+# The same order as any roll: a research VM that runs no guest is not
+# approved onto code the scraper does not run yet; it defers, retry armed.
+CASE=down-gated
+if want "$CASE"; then
+  ws "$CASE" research-agent
+  echo failed > "$W/vmstate"
+  scraper_at "$OLD/scraper"
+  run_roll
+  [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+  [ "$(link current)" = "$FS/store-b" ] || fail "$CASE: current moved to $(link current) ahead of the scraper"
+  logs "the scraper still runs $OLD, not $NEW; the research VM rolls after it" \
+    || fail "$CASE: no order check for a VM that runs no guest"
+  [ "$(retry_arms)" = 1 ] || fail "$CASE: a pending change was dropped: no retry armed"
+  logs "holding slot" && fail "$CASE: took a slot for a roll the scraper's code forbids"
+  echo "$CASE: deferred on the scraper, current unchanged: ok"
+fi
+
+# The scraper the same, without its quiet wait: a scraper that runs no guest
+# has no session to wait for (scraperQuietSeconds raised to tell).
+CASE=down-revert-scraper
+if want "$CASE"; then
+  ws "$CASE" scraper
+  set_var "$W/roll" QUIET 30
+  S=$FS/var/lib/microvms/scraper
+  ln -sfn "$FS/store-a" "$S/current"; ln -sfn "$FS/store-a" "$S/booted"
+  ln -sfn "$FS/store-b" "$S/next"
+  echo failed > "$W/vmstate"
+  run_roll 60
+  [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+  [ "$(link current)" = "$FS/store-b" ] || fail "$CASE: current $(link current), not the staged store-b"
+  [ "$(starts)" = 0 ] || fail "$CASE: the roll started the scraper"
+  [ "$ELAPSED" -lt 20 ] || fail "$CASE: ${ELAPSED}s: the roll waited for a scraper that runs no guest to go quiet"
+  grep -qx "systemctl start --no-block research-vm-roll@research-agent.service" "$W/calls.log" \
+    || fail "$CASE: the research roll was not started after the scraper's"
+  echo "$CASE: current := the staged runner in ${ELAPSED}s: ok"
+fi
+
 # `next` moving on during every roll: after three rolls, defer (retry armed),
 # never just stop.
 CASE=relink-cap

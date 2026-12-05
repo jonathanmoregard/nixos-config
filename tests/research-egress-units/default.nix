@@ -18,7 +18,11 @@
 #     next pass, at most 3 a run, then a deferral. An operator's stop at
 #     any point stays a stop; a start that failed for good releases every
 #     slot and the marker at once and exits 1 (the watchdog recovers it);
-#     past readyTimeoutSeconds unready the same. The marker exists only
+#     past readyTimeoutSeconds unready the same; either give-up arms the
+#     retry, so a runner a switch staged meanwhile is still rolled. A VM
+#     that runs no guest (failed, or between two of Restart='s attempts)
+#     takes a staged runner as `current` without a start, after the same
+#     order check: a revert of a runner that cannot start lands. The marker exists only
 #     while a live roll holds the roll lock: a roll stopped mid-mark
 #     removes it, the ExecStopPost backstop spares a live roll's. A scraper
 #     whose /health is unreachable or malformed for the whole quiet cap

@@ -116,6 +116,8 @@ staged() {
 # `current` = `booted` (store-b, mounting OLD), the runner the last roll
 # approved and the VM runs. Behaviour files:
 #   vmstate         microvm@<inst> ActiveState
+#   substate        its SubState, when a case sets one (`auto-restart`: between
+#                   two of Restart='s attempts, ActiveState activating)
 #   restart-plan    one word per restart of microvm@ (`systemctl restart` or
 #                   `try-restart` of a running unit): ok | fail | slow
 #                   (activating, no guest yet: the case finishes the start)
@@ -169,6 +171,7 @@ ws() {
 echo "systemctl \$*" >> "$W/calls.log"
 case "\$*" in
   "show -P ActiveState microvm@$INST.service") cat "$W/vmstate" ;;
+  "show -P SubState microvm@$INST.service") cat "$W/substate" 2>/dev/null || true ;;
   "show -P ActiveState research-vm-roll@$INST.service") cat "$W/rollstate" ;;
   "is-active microvm@$INST.service") cat "$W/vmstate" ;;
   "reset-failed microvm@$INST.service")

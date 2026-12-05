@@ -350,6 +350,7 @@ def last_ts(unit, pattern):
 
 
 NAV_PRESENT = "[broker] scraper nav-gate=present policy-body-max=4194304"
+NAV_ABSENT = "[broker] scraper nav-gate=absent"
 
 
 def broker_browse_meets_gated_scraper(step, since):
@@ -1452,8 +1453,8 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     assert journal_count("research-vm-roll@scraper.service",
                          "scraper idle: 0 open sessions, 0 pending artifacts") > idle0, roll_log
 
-# ------------------------------------------- T6, wrong order (§12.5 sub-run)
-with subtest("T6 wrong order: code^-1 without B^-1 fails closed, never legacy"):
+# ---------------------------------------------------------------- W1
+with subtest("W1: back into expand-new; both guests roll forward"):
     set_step("W1")
     n_agent = released("research-agent")
     n_scraper = released("scraper")
@@ -1463,6 +1464,121 @@ with subtest("T6 wrong order: code^-1 without B^-1 fails closed, never legacy"):
     wait_released("scraper", n_scraper)
     agent_phase("expand-new")
     wait_ok("W1", 2, mcp="new-mcp", mode="broker")
+
+# ---------------------------------------------------------------- T6r
+# A rollback overtaken by the switch forward. The roll orders only what
+# its own promotion approves: code^-1 rolls the scraper back to the old pin
+# first, and the research VM's roll back waits until that scraper answers.
+# A switch forward that lands meanwhile (here: while the scraper's restart
+# is held at its start, lane scaffolding, vmctl.py) stages again the new
+# runner the research VM never left: next == current == booted, nothing to
+# roll. Its guest runs the new pin, the scraper boots the old one, and the
+# scraper's roll forward waits (a run holds a slot, the scraper is busy)
+# as long as it must: slot 0 held here. The broker meets that pre-broker
+# scraper, reads `nav-gate=absent` and sends it a nav_policy trimmed to its
+# 64 KiB body cap (runs carry a 300+ URL ledger: over 64 KiB untrimmed),
+# which it ignores, ungated as before the switchover. Then the scraper's
+# roll forward, after which the broker reads the gate again.
+T6R_LEDGER = 320  # prompt URLs of ~240 bytes: ~77 KB of nav_policy untrimmed
+
+with subtest("T6r: a rollback overtaken by the switch forward: the broker meets the old scraper and trims"):
+    set_step("T6r")
+    links0 = links_of()
+    assert booted_src("scraper") == f"{SRC['new']}/scraper" and booted_src("research-agent") == SRC["new"], \
+        f"T6r precondition: both guests on the new pin: {booted_src('scraper')}, {booted_src('research-agent')}"
+    n_scraper = released("scraper")
+    n_agent = released("research-agent")
+    ready0 = readies("research-agent")
+    # Drained by hand: no broker run in flight across code^-1's broker stop
+    # (T6b drives that one).
+    pause("new-mcp")
+    T6R = int(now())
+    MARK["T6r"] = T6R
+    host.succeed("touch /run/lane-ctl/hold-scraper-start")
+    switch("expand-old")
+    host.wait_until_succeeds(
+        f"journalctl -u microvm@scraper.service -o cat --since @{T6R} | grep -q 'scraper start held'", timeout=600)
+    assert link("scraper", "current") == link("scraper", "next") != links0["scraper"]["next"], \
+        f"T6r: the scraper's roll back must have approved expand-old's runner: {links_of()}"
+    # The switch forward, while that restart is held: in a unit of its own,
+    # as T2s (its start of microvms.target joins the held start job).
+    host.succeed("systemd-run --unit=lane-t6r-switch --remain-after-exit "
+                 "/run/booted-system/specialisation/expand-new/bin/switch-to-configuration test")
+    host.wait_until_succeeds(
+        f"test \"$(readlink /var/lib/microvms/scraper/next)\" = {links0['scraper']['next']} && "
+        f"test \"$(readlink /var/lib/microvms/research-agent/next)\" = {links0['research-agent']['next']}",
+        timeout=300)
+    assert link("research-agent", "current") == links0["research-agent"]["current"], \
+        f"T6r precondition: the research VM's roll back ran before the switch forward: {links_of()}"
+    # Slot 0, taken the moment the scraper's roll back releases it: its roll
+    # forward waits behind it (holding nothing).
+    host.succeed("systemd-run --unit=lane-slot-hold-t6r --setenv=PATH=/run/current-system/sw/bin "
+                 f"flock -x {SLOT0} sh -c 'touch /run/lane-ctl/slot-held-t6r; exec sleep infinity'")
+    host.succeed("rm /run/lane-ctl/hold-scraper-start")
+    host.wait_until_succeeds("test \"$(systemctl show -P SubState lane-t6r-switch.service)\" = exited", timeout=600)
+    res = host.succeed("systemctl show -P Result lane-t6r-switch.service").strip()
+    say("T6r switch forward:\n" + host.succeed("journalctl -u lane-t6r-switch.service -o cat"))
+    assert res == "success", f"T6r: the switch forward during the scraper's roll back: {res}"
+    host.succeed("systemctl stop lane-t6r-switch.service")
+    host.wait_until_succeeds("test -e /run/lane-ctl/slot-held-t6r", timeout=600)
+    wait_released("scraper", n_scraper)
+    host.wait_until_succeeds(
+        f"journalctl -u research-vm-roll@scraper.service -o cat --since @{T6R} | grep -q 'waiting for slot 0'",
+        timeout=120)
+    # The research VM: nothing to roll (on demand too, deterministically).
+    wait_roll_done("research-agent", timeout=300)
+    host.succeed("systemctl start research-vm-roll@research-agent.service")
+    wait_roll_done("research-agent", timeout=120)
+    ra_log = host.succeed(f"journalctl -u research-vm-roll@research-agent.service -o cat --since @{T6R}")
+    say(f"T6r research roll:\n{ra_log}")
+    assert "not needed: next == current == booted" in ra_log, f"T6r: {ra_log}"
+    assert released("research-agent") == n_agent and readies("research-agent") == ready0, \
+        "T6r: the research VM rolled or restarted"
+    assert links_of()["research-agent"] == links0["research-agent"], f"T6r: research VM links moved: {links_of()}"
+    agent_phase("expand-new")
+    skew = {"research-agent": booted_src("research-agent"), "scraper": booted_src("scraper")}
+    say(f"T6r booted workspace sources: {skew}")
+    assert skew == {"research-agent": SRC["new"], "scraper": f"{SRC['old']}/scraper"}, \
+        f"T6r: not the skew state (the new research guest with the old scraper): {skew}"
+    resume("new-mcp")
+    names = []
+    for i, v in enumerate(("browse", "intercept", "browse", "browse")):
+        name = f"t6r-skew-{v}-{i}"
+        names.append(name)
+        req("new-mcp", name, {"v": v, "canary": False, "envcheck": False, "nonce": name, "ledger": T6R_LEDGER})
+    for name in names:
+        r = wait_req(name)
+        assert r["ok"] and r["mode"] == "broker", f"T6r: broker call, new guest, old scraper: {r}"
+        line = dial_line(r["id"])
+        assert "mode=broker reason=broker-present era=legacy-ok" in line, f"T6r dial: {line!r}"
+        reg = host.succeed(f"journalctl -u research-broker.service -o cat | grep -F 'run={r['id']} registered' || true")
+        m = re.search(r"prompt_urls=(\d+)", reg)
+        assert m and int(m.group(1)) > 300, f"T6r: run {r['id']} must carry a 300+ URL ledger: {reg!r}"
+        opened = host.succeed(f"journalctl -u research-broker.service -o cat | grep -cF "
+                              f"'run={r['id']} POST /v1/scraper/' || true").strip()
+        assert int(opened or 0) > 0, f"T6r: run {r['id']} sent nothing to the scraper"
+    wait_ok("T6r", 3, mcp="new-mcp", mode="broker")
+    caps = host.succeed(f"journalctl -u research-broker.service -o cat --since @{T6R} "
+                        "| grep -E 'scraper (nav-gate|capability)=' || true").splitlines()
+    say(f"T6r broker capability reads with the scraper rolled back: {caps}")
+    assert caps and set(caps) == {NAV_ABSENT}, f"T6r: the broker must read the old scraper as nav-gate=absent: {caps}"
+    check_no_failures("T6r")
+    # The scraper's roll forward: the broker re-reads it and finds the gate.
+    host.succeed("systemctl stop lane-slot-hold-t6r.service")
+    wait_released("scraper", n_scraper + 1)
+    # The window ends at the scraper's restart, read off the roll: it holds
+    # every slot from before it until the scraper is ready, so no broker
+    # call (no capability read) falls between this second and the restart,
+    # and every read after it is of the new scraper.
+    MARK["T6rrolled"] = int(last_ts("research-vm-roll@scraper.service", "; restarting microvm@scraper"))
+    broker_browse_meets_gated_scraper("T6r", MARK["T6rrolled"])
+    wait_roll_done("research-agent", timeout=300)
+    assert released("research-agent") == n_agent, "T6r: the research VM rolled (it already runs current)"
+    assert links_of() == links0, f"T6r: not back at expand-new everywhere: {links_of()} vs {links0}"
+    check_no_failures("T6r")
+
+# ------------------------------------------- T6, wrong order (§12.5 sub-run)
+with subtest("T6 wrong order: code^-1 without B^-1 fails closed, never legacy"):
     set_step("W2")
     n_agent = released("research-agent")
     switch("contract-new")
@@ -1545,7 +1661,6 @@ with subtest("T6c: back to base (nixos-A reverted), drained by hand first (§12.
 # restart, calls from new-mcp (legacy: its guest is pre-broker) and from a
 # legacy-protocol MCP spawned in base; then the scraper's roll and the
 # research roll it kicks, in that order.
-NAV_ABSENT = "[broker] scraper nav-gate=absent"
 
 with subtest("T7: a watchdog restart with the scraper's roll deferred boots the approved old guest"):
     set_step("T7")
@@ -1657,15 +1772,22 @@ with subtest("End: aggregate"):
     bad = [r for r in rs if failed(r)]
     say(f"total calls={len(rs)} failed={len(bad)}")
     assert not bad, json.dumps(bad[:5])
-    # No start, roll or other, brings the broker an older scraper: a guest
-    # boots only what a roll approved, and the research roll only onto
-    # code the scraper runs. The whole lane reads nav-gate=present only,
-    # and nowhere an unreadable capability.
-    whole = host.succeed("journalctl -u research-broker.service -o cat "
-                         "| grep -E 'scraper (nav-gate|capability)=' || true").splitlines()
-    say(f"broker capability reads, whole lane: {sorted(set(whole))} ({len(whole)})")
-    assert whole and set(whole) == {NAV_PRESENT}, \
-        f"the broker met a scraper without the nav gate, or could not read it: {sorted(set(whole))}"
+    # No roll brings the broker an older scraper (the research roll goes
+    # only onto code the scraper runs, a start boots only what a roll
+    # approved): outside T6r's window (a rollback overtaken by the switch
+    # forward, until its scraper roll) only nav-gate=present, and nowhere
+    # an unreadable capability.
+    caps_cmd = "journalctl -u research-broker.service -o cat {} | grep -E 'scraper (nav-gate|capability)=' || true"
+    before = host.succeed(caps_cmd.format(f"--until @{MARK['T6r']}")).splitlines()
+    after = host.succeed(caps_cmd.format(f"--since @{MARK['T6rrolled']}")).splitlines()
+    whole = host.succeed(caps_cmd.format("")).splitlines()
+    say(f"broker capability reads: before T6r {sorted(set(before))} ({len(before)}); "
+        f"after T6r's scraper roll {sorted(set(after))} ({len(after)}); whole lane {sorted(set(whole))}")
+    assert before and set(before) == {NAV_PRESENT}, \
+        f"before T6r, the broker met a scraper without the nav gate: {sorted(set(before))}"
+    assert after and set(after) == {NAV_PRESENT}, \
+        f"after T6r's scraper roll, the broker met a scraper without the nav gate: {sorted(set(after))}"
+    assert set(whole) <= {NAV_PRESENT, NAV_ABSENT}, f"an unreadable scraper capability: {sorted(set(whole))}"
     # Fail-closed only where designed: every `research-broker unavailable` is
     # one of the driven xfail- requests, for its expected reason.
     unavailable = {r.get("req"): r.get("reason") for r in rs if r.get("error") == "research-broker unavailable"}

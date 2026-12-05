@@ -32,7 +32,14 @@
 #   1. need:    `next` != `current`, or the VM active and `booted` !=
 #               `current`. A VM starting or stopping outside the roll
 #               defers (below); a stopped one is left alone: its next start
-#               boots `current`, and the path unit runs the roll after it;
+#               boots `current`, and the path unit runs the roll after it.
+#               One that runs no guest (failed, or between two of Restart='s
+#               attempts) has nothing to drain and no start of the roll's
+#               to wait for: the roll approves `next` all the same (order,
+#               drain, mark, promote, below) and starts nothing; its next
+#               start (Restart=, its watchdog, an operator) boots it. Else a
+#               revert of a runner that cannot start never lands: every
+#               start boots that runner again;
 #      order:   research VM only: the scraper must already RUN the code the
 #               roll would boot (its booted runner's workspace source is the
 #               store path `next` mounts) and answer /health ok, checked
@@ -84,15 +91,18 @@
 #               /health ok. Stopped meanwhile: release, exit 0. Failed (a
 #               start that failed for good): release, notify, exit 1: the
 #               watchdog owns recovery (Restart=always retries a start
-#               before that);
+#               before that). Every give-up arms
+#               research-vm-roll-retry-<vm>.timer: a switch during the roll
+#               staged a runner it never looked at, and the installer's
+#               retry of it fired into this run, a no-op while it ran;
 #   7. release: marker, slots, then the roll lock; then need() again with
 #               a fresh `next` (a switch during the roll): at most 3 rolls a
 #               run, then defer.
 # A guest that does not come back keeps the marker and the slots (queued
 # calls wait instead of dialling a dead VM) for at most readyTimeoutSeconds
-# from the restart. Past that the roll releases both, notifies and exits 1:
-# the VM's watchdog, which skips its probe only while a roll runs, then
-# restarts it under its own cooldown and give-up rules.
+# from the restart. Past that the roll releases both, notifies, arms its
+# retry and exits 1: the VM's watchdog, which skips its probe only while a
+# roll runs, then restarts it under its own cooldown and give-up rules.
 let
   cfg = config.researchAgent;
   lockDir = "/home/jonathan/.cache/research-agent";
@@ -313,6 +323,7 @@ let
 
       # ---- state probes
       vm_state() { systemctl show -P ActiveState "microvm@$inst.service"; }
+      vm_substate() { systemctl show -P SubState "microvm@$inst.service"; }
       link() { readlink "$STATE/$1" 2>/dev/null || echo none; }
       health() { curl -fsS -m 5 http://127.0.0.1:8123/health 2>/dev/null; }
 
@@ -381,13 +392,16 @@ let
         return 1
       }
 
-      # need [next]: 0 = roll (REASON says why), 1 = nothing to do (logged),
+      # need [next]: 0 = roll (REASON says why; DOWN=1: the VM runs no
+      # guest, so approve without a start), 1 = nothing to do (logged),
       # 2 = defer (DEFER_WHY). `next` as given (the value the roll read
       # once), else read now.
       REASON=""
       DEFER_WHY=""
+      DOWN=0
       need() {
         local st nxt cur bt
+        DOWN=0
         st=$(vm_state)
         nxt=''${1:-$(link next)}
         cur=$(link current)
@@ -409,11 +423,32 @@ let
             log "not needed: next == current == booted"
             return 1 ;;
           activating|deactivating|reloading|refreshing)
+            # Between two of Restart='s attempts: no guest, and the next
+            # attempt boots `current`.
+            if [ "$st" = activating ] && [[ "$(vm_substate)" == auto-restart* ]]; then
+              if [ "$nxt" != "$cur" ]; then
+                DOWN=1
+                REASON="next $nxt != current $cur; microvm@$inst runs no guest (between Restart= attempts)"
+                return 0
+              fi
+              log "not needed: next == current, and microvm@$inst's next Restart= attempt boots it"
+              return 1
+            fi
             if [ "$nxt" != "$cur" ] || [ "$bt" != "$cur" ]; then
               DEFER_WHY="microvm@$inst is $st (started or stopped outside the roll)"
               return 2
             fi
             log "not needed: next == current, and microvm@$inst is $st"
+            return 1 ;;
+          failed)
+            # Failed for good: no guest. Its watchdog restarts it, booting
+            # `current`; a runner staged since is approved for that start.
+            if [ "$nxt" != "$cur" ]; then
+              DOWN=1
+              REASON="next $nxt != current $cur; microvm@$inst runs no guest (failed)"
+              return 0
+            fi
+            log "not needed: next == current, and microvm@$inst is failed (its watchdog restarts it)"
             return 1 ;;
           *)
             # Stopped: nothing to drain. Its next start boots `current`
@@ -503,11 +538,17 @@ let
 
       # Give every slot and the marker back and fail the unit: the VM's own
       # watchdog (which skips its probe only while a roll runs) then takes
-      # it over with its restart, cooldown and give-up logic.
+      # it over with its restart, cooldown and give-up logic. And arm the
+      # retry: a switch during this roll may have staged a runner it never
+      # looked at, and the installer's arming of the timer then fired into
+      # this run (a start of a running unit does nothing). need() decides
+      # then; without it that runner would wait for the next switch.
       give_up() {
         unmark
         release_all
         notify "$1"
+        systemctl restart "research-vm-roll-retry-$inst.timer" \
+          || log "could not arm research-vm-roll-retry-$inst.timer; the next path trigger retries"
         exit 1
       }
 
@@ -594,7 +635,13 @@ let
         # their wait over the scraper's quiet wait too (research-agent
         # mcp_server/server.py, _ROLL_MARKER_PATH), not only the restart.
         mark
-        if [ "$inst" = scraper ] && ! scraper_idle; then defer "the scraper reported work for ''${QUIET}s"; fi
+        # A scraper that runs no guest has no session to wait for; one that
+        # came up since need() said so waits below.
+        quiet=0
+        if [ "$inst" = scraper ] && [ "$DOWN" = 0 ]; then
+          scraper_idle || defer "the scraper reported work for ''${QUIET}s"
+          quiet=1
+        fi
         # What this roll boots is decided now, once, with every slot held.
         # Still running and still behind? An operator's stop meanwhile is
         # left alone (need() logs why).
@@ -606,7 +653,17 @@ let
           break
         fi
         [ "$rc" = 2 ] && defer "$DEFER_WHY"
+        if [ "$inst" = scraper ] && [ "$DOWN" = 0 ] && [ "$quiet" = 0 ] && ! scraper_idle; then
+          defer "the scraper reported work for ''${QUIET}s"
+        fi
         if [ "$inst" = research-agent ] && ! scraper_reached "$T"; then defer "$GATE"; fi
+        if [ "$DOWN" = 1 ]; then
+          promote "$T"
+          unmark
+          release_all
+          log "microvm@$inst runs no guest; $T approved without a start: its next start (Restart=, its watchdog, an operator) boots it"
+          continue
+        fi
         roll "$T"
         # A switch during the roll staged a newer `next`: need() again.
       done
