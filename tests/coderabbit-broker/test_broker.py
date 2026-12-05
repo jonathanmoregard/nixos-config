@@ -416,6 +416,16 @@ class BrokerTest(unittest.TestCase):
         self.assertTrue(is_error)
         self.assertIn("rate limit", text)
 
+    def test_a_call_in_flight_is_recorded_until_its_budget_ends(self):
+        # A worker killed mid-call never writes its end: the record on disk must
+        # already cover every request the call could still make.
+        started = self.clock.t
+        seen = []
+        self.fake.on_list = lambda: seen.append(
+            json.loads((self.tmp / "state" / "state.json").read_text())["attempts"])
+        self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertGreaterEqual(seen[0][-1], started + cb.CALL_BUDGET_SEC)
+
     def test_rate_limit_holds_across_broker_processes(self):
         for n in range(cb.RATE_MAX):
             self.fake.pr["head_sha"] = f"{n:040x}"
@@ -847,6 +857,15 @@ class BrokerTest(unittest.TestCase):
                                                 "pr": 7})
                     self.assertTrue(is_error)
                     self.assertNotIn("s9s9s9", text)
+
+    def test_a_long_key_echoed_as_a_status_is_redacted_before_the_clip(self):
+        long_key = "cr-" + "L0ng" * 15  # longer than the status clip
+        self.key_file.write_text(long_key + "\n")
+        self._review(long_key)
+        with mock.patch.dict(globals(), {"KEY": long_key}):
+            is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertNotIn("L0ngL0ng", text)
 
     def test_key_cut_by_the_message_clip_is_still_redacted(self):
         self.fake.post_status = 403

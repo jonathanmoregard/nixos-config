@@ -411,11 +411,11 @@ class Broker:
         if state in _REVIEW_OPEN:
             return
         if state != _REVIEW_DONE and state not in _REVIEW_RUNNING:
-            raise Refused(f"CodeRabbit reported review status '{state[:40]}' for {repo}#{pr}, "
+            raise Refused(f"CodeRabbit reported review status '{self.scrub(state)[:40]}' for {repo}#{pr}, "
                           "which the broker does not know; nothing was requested")
         if not isinstance(target, str) or not _SHA_RE.fullmatch(target):
             # A running or finished review of an unnamed commit may be of the head.
-            raise Refused(f"{what}: review status '{state[:40]}' names no commit")
+            raise Refused(f"{what}: review status '{self.scrub(state)[:40]}' names no commit")
         if target != head:
             return
         if state == _REVIEW_DONE:
@@ -452,14 +452,14 @@ class Broker:
                 raise Refused(f"rate limit: {RATE_MAX} requests per {RATE_WINDOW_SEC}s; "
                               f"retry in {wait}s")
             key = self._read_key()
-            attempts.append(now)
+            attempts.append(now + CALL_BUDGET_SEC)  # until the call ends: its latest request
             state["attempts"] = attempts
             self._save_state(state)
             try:
                 status, payload = self._requests(key, repo, pr)
             finally:
-                # The call's requests may run up to its budget after admission:
-                # its record counts from its end, so the window covers them all.
+                # A record counts from the call's last request: a killed call keeps
+                # the admission record, which covers its whole budget.
                 attempts[-1] = max(now, self.clock())
                 self._save_state(state)
             body = payload if isinstance(payload, dict) else {}
