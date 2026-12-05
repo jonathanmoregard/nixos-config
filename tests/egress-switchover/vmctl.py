@@ -7,10 +7,15 @@ of booting a microVM, they drive the test node that plays it over a shared
 9p control directory (/var/lib/lane-vmctl/<vm>, watched by nodectl.py on that
 node):
 
-  start  ask the node to come up in the specialisation matching the host's
-         current one (/etc/lane/phase) with the source the runner it would
-         boot shares (`current`'s virtiofs `workspace` source, i.e. the
-         store path microvm.nix hands virtiofsd), wait for it, wait for what the roll
+  start  ask the node to come up in the specialisation of the phase whose
+         runner `current` names (/run/lane-ctl/runners.json, written by the
+         testScript from every host specialisation's declared runner; the
+         host's own phase, /etc/lane/phase, when that runner is its too or
+         the map is absent): a start boots `current`, the runner the last
+         roll approved, which may be an older phase's than the host's. With
+         the source that runner shares (its virtiofs `workspace` source,
+         i.e. the store path microvm.nix hands virtiofsd), wait for it,
+         wait for what the roll
          and the MCP see of a booted VM (sshd banner on the hostfwd port, or
          the scraper's /health), send READY=1 and stay as the main process;
   stop   ask the node to go down (sshd and every agent process gone, as on
@@ -80,19 +85,44 @@ def notify(msg: str) -> None:
         s.sendto(msg.encode(), addr)
 
 
+RUNNERS = "/run/lane-ctl/runners.json"
+
+
+def phase_of(vm: str, runner: str, host_phase: str) -> str:
+    """The phase whose specialisation declares `runner` for `vm` (several
+    phases may share one: then the host's own if it is among them)."""
+    try:
+        with open(RUNNERS) as f:
+            phases = json.load(f)[vm].get(runner) or []
+    except (OSError, ValueError, KeyError):
+        return host_phase
+    if not phases or host_phase in phases:
+        return host_phase
+    return phases[0]
+
+
 def main() -> None:
     vm, op = sys.argv[1], sys.argv[2]
     d = f"/var/lib/lane-vmctl/{vm}"
     with open("/etc/lane/phase") as f:
-        phase = f.read().strip()
+        host_phase = f.read().strip()
     try:
         current = os.readlink(f"/var/lib/microvms/{vm}/current")
     except OSError:
         current = "none"
-    log(f"{vm} {op} phase={phase} current={current}")
+    phase = phase_of(vm, current, host_phase)
+    log(f"{vm} {op} phase={phase} host-phase={host_phase} current={current}")
     if op == "stop":
         request(d, "stop", phase, 120)
         return
+    # Lane scaffolding: a start held until the testScript removes the file
+    # (a switch staged during a roll's restart).
+    hold = f"/run/lane-ctl/hold-{vm}-start"
+    if os.path.exists(hold):
+        log(f"{vm} start held ({hold})")
+        while os.path.exists(hold):
+            time.sleep(0.5)
+        log(f"{vm} start released")
     # What the runner being started shares as /workspace (agent) or
     # /workspace/scraper (scraper): the code that VM boots with.
     with open(f"/var/lib/microvms/{vm}/current/share/microvm/virtiofs/workspace/source") as f:

@@ -36,8 +36,9 @@
 #
 # A microVM restart is emulated: microvm@<vm>'s ExecStop/ExecStart (vmctl.py)
 # ask the matching node (nodectl.py) to power off (sshd down, agent processes
-# killed) or to come up in the specialisation matching the host's own, with
-# that specialisation's pinned source mounted. Every other line of those units
+# killed) or to come up in the specialisation of the phase whose runner
+# `current` names (the runner the last roll approved, which a start boots),
+# with that runner's pinned source mounted. Every other line of those units
 # is microvm.nix's, so T1 tests the real restartTriggers / X-RestartIfChanged.
 #
 # Shared state between nodes uses virtiofs directories under the driver's
@@ -668,9 +669,21 @@ pkgs.testers.runNixOSTest {
       };
     };
 
-  testScript = ''
+  testScript = { nodes, ... }: ''
     # The research-agent source of each code pin (pkgs.research-agent-mcp.src).
     LANE_SRCS = ${builtins.toJSON (lib.mapAttrs (code: _: "${srcOf code}") pkgsFor)}
+    # Each VM's declared runner per host phase, as {vm: {runner: [phase,
+    # ...]}}: vmctl.py boots the node in the phase of the runner `current`
+    # names (a start boots what the last roll approved, not the host's).
+    LANE_RUNNERS = ${builtins.toJSON (lib.genAttrs [ "research-agent" "scraper" ] (vm:
+      lib.mapAttrs (_: lib.unique) (lib.foldl' (acc: p:
+        let
+          # An attribute name cannot carry store context; the runners are
+          # in the host's closure regardless.
+          r = builtins.unsafeDiscardStringContext
+            "${nodes.host.specialisation.${p}.configuration.microvm.vms.${vm}.config.config.microvm.declaredRunner}";
+          ph = if phases.${p}.rotated or false then "contract-new" else p;
+        in acc // { ${r} = (acc.${r} or [ ]) ++ [ ph ]; }) { } (builtins.attrNames phases))))}
     LANE = ${builtins.toJSON {
       # The 8 exact values: T5/T5b grep for these, never for the bare
       # LANEKEY- prefix, which fake_agent.py itself carries as KEY_MARK
