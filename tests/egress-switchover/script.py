@@ -796,14 +796,18 @@ with subtest("T3 logrotate: logrotate.service renames server.log under a live MC
     host.succeed(f"runuser -u jonathan -- sh -c 'yes \"lane filler, no timestamp\" | head -c 21000000 >> {LOG}'")
     ino = host.succeed(f"stat -c %i {LOG}").strip()
     # Negative control: the unit as nixpkgs ships it (ProtectHome=yes, no
-    # bind) sees no /home and, missingok, rotates nothing, exit 0.
+    # bind) cannot stat the log (/home inaccessible, EACCES, which missingok
+    # does not cover): it fails and rotates nothing.
     dropin = "/run/systemd/system/logrotate.service.d/lane-nixpkgs-sandbox.conf"
     host.succeed(f"mkdir -p $(dirname {dropin}) && printf '[Service]\\nProtectHome=yes\\nBindPaths=\\n' > {dropin} "
                  "&& systemctl daemon-reload")
-    host.succeed("systemctl start logrotate.service")
+    T3ROT_CTL = int(now())
+    host.fail("systemctl start logrotate.service")
+    host.succeed(f"journalctl -u logrotate.service -o cat --since @{T3ROT_CTL} "
+                 f"| grep -qF 'stat of {LOG} failed: Permission denied'")
     host.succeed(f"test ! -e {LOG}.1 && test $(stat -c %i {LOG}) = {ino}")
-    say("T3rot: with nixpkgs' ProtectHome=yes, logrotate.service left server.log alone (control)")
-    host.succeed(f"rm {dropin} && systemctl daemon-reload")
+    say("T3rot: with nixpkgs' ProtectHome=yes, logrotate.service failed and left server.log alone (control)")
+    host.succeed(f"rm {dropin} && systemctl daemon-reload && systemctl reset-failed logrotate.service")
     host.succeed("systemctl start logrotate.service")
     say(host.succeed(f"ls -li {LOG}* || true"))
     assert host.succeed(f"stat -c %i {LOG}.1").strip() == ino, "T3rot: logrotate did not rename server.log to .1"

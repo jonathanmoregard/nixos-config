@@ -865,11 +865,12 @@ in
     microvm.vms = lib.genAttrs vms (_: { restartIfChanged = false; });
 
     systemd.services = {
-      # nixpkgs runs logrotate.service with ProtectHome=true: /home is empty
-      # to it, so the server.log stanza above would find no file and,
-      # missingok, rotate nothing, silently. An empty /home with only that
-      # directory bound in instead (`-`: a host where it does not exist yet
-      # still starts the unit).
+      # nixpkgs runs logrotate.service with ProtectHome=true: /home is
+      # inaccessible to it, so the server.log stanza above fails its stat
+      # (EACCES, which missingok does not cover), the unit fails every hour
+      # and nothing rotates. An empty /home with only that directory bound
+      # in instead (`-`: a host where it does not exist yet still starts the
+      # unit, and missingok skips the stanza).
       logrotate.serviceConfig = {
         ProtectHome = lib.mkForce "tmpfs";
         BindPaths = [ "-/home/jonathan/.local/state/research-agent" ];
