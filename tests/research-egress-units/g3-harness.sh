@@ -27,17 +27,23 @@ py=$(head -n 1 "$bin" | sed -n 's/^#! *//p')
 
 NEW=/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-research-agent-src
 OLD=/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-research-agent-src
-OLDLINE='2000-01-01T00:00:00.000 INFO pid=1 research-agent lane: older than the window'
+# research-agent (195477c on) stamps server.log in UTC, with the Z.
+OLDLINE='2000-01-01T00:00:00.000Z INFO pid=1 research-agent lane: older than the window'
 legacy_line() {
-  printf '%s.000 INFO pid=2 research-agent egress dial id=r%s mode=legacy reason=guest-pre-broker era=legacy-ok\n' \
-    "$(date -d '-10 min' +%Y-%m-%dT%H:%M:%S)" "$1"
+  printf '%s.000Z INFO pid=2 research-agent egress dial id=r%s mode=legacy reason=guest-pre-broker era=legacy-ok\n' \
+    "$(date -u -d '-10 min' +%Y-%m-%dT%H:%M:%S)" "$1"
 }
 
 # g3 <name>: run G3 against $G=$PWD/g3/<name>; sets RC, output in $G/out.
 # Knobs (env, reset after each run):
-#   SB / SC   the scraper's booted / current workspace source ($NEW/scraper)
-#   RB / RCUR the research VM's booted / current workspace source ($NEW)
-#             (`none`: that runner names no source)
+#   SB / SC / SN    the scraper's booted / current / next workspace source
+#                   ($NEW/scraper; SN defaults to SC)
+#   RB / RCUR / RN  the research VM's ($NEW; RN defaults to RCUR)
+#                   (`none`: that runner names no source)
+#   WIN       --window-hours (1)
+#   G3_NOW    pin time.time() (epoch seconds) for G3
+#   G3_PRE    python run in G3's interpreter before it (test hooks)
+#   TZ_G3     TZ for G3 (default: the build's)
 #   LOGMODE   env:  RESEARCH_AGENT_LOG=$G/server.log (default)
 #             xdg:  no RESEARCH_AGENT_LOG, XDG_STATE_HOME=$G/state
 #             home: no RESEARCH_AGENT_LOG, XDG_STATE_HOME empty, HOME=$G/home
@@ -49,12 +55,14 @@ g3() {
   local vm r v
   for vm in scraper research-agent; do
     mkdir -p "$G/microvms/$vm"
-    for r in booted current; do
+    for r in booted current next; do
       case $vm/$r in
         scraper/booted) v=${SB:-$NEW/scraper} ;;
         scraper/current) v=${SC:-$NEW/scraper} ;;
+        scraper/next) v=${SN:-${SC:-$NEW/scraper}} ;;
         research-agent/booted) v=${RB:-$NEW} ;;
         research-agent/current) v=${RCUR:-$NEW} ;;
+        research-agent/next) v=${RN:-${RCUR:-$NEW}} ;;
       esac
       mkdir -p "$G/$vm-$r"
       if [ "$v" != none ]; then
@@ -74,10 +82,19 @@ g3() {
   mkdir -p "$(dirname "$LOG")"
   if [ -n "${SETUP:-}" ]; then "$SETUP"; else printf '%s\n' "$OLDLINE" > "$LOG"; fi
   [ -z "${CHMOD:-}" ] || chmod 000 "$G/$CHMOD"
-  env "${envs[@]}" XDG_RUNTIME_DIR="$G/run" "$py" "$G/g3.py" --window-hours 1 > "$G/out" 2>&1
+  [ -z "${TZ_G3:-}" ] || envs+=(TZ="$TZ_G3")
+  # G3 itself, through a shim that may pin its clock and run a hook first.
+  env "${envs[@]}" XDG_RUNTIME_DIR="$G/run" G3_NOW="${G3_NOW:-}" G3_PRE="${G3_PRE:-}" "$py" -c '
+import os, runpy, sys, time
+if os.environ["G3_NOW"]:
+    now = float(os.environ["G3_NOW"])
+    time.time = lambda: now
+exec(os.environ["G3_PRE"])
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")' "$G/g3.py" --window-hours "${WIN:-1}" > "$G/out" 2>&1
   RC=$?
   [ -z "${CHMOD:-}" ] || chmod 644 "$G/$CHMOD"
-  unset SB SC RB RCUR LOGMODE SETUP CHMOD
+  unset SB SC SN RB RCUR RN LOGMODE SETUP CHMOD WIN G3_NOW G3_PRE TZ_G3
 }
 
 # Rolled: both VMs' booted and current mount the same source; the log
@@ -86,7 +103,7 @@ g3 rolled
 [ "$RC" = 0 ] && grep -qx "G3 PASS" "$G/out" || fail "g3-rolled: rc=$RC, want a pass"
 grep -qx "ok   scraper runs current code $NEW" "$G/out" || fail "g3-rolled: no scraper ok line"
 grep -qx "ok   research VM runs current code $NEW" "$G/out" || fail "g3-rolled: no research VM ok line"
-grep -q "^ok   server.log: no mode=legacy dial in the 1 h window since .* ($G/server.log and its rotations reach back to 2000-01-01T00:00:00)$" "$G/out" \
+grep -q "^ok   server.log: no mode=legacy dial in the 1 h window since .* ($G/server.log and its rotations reach back to 2000-01-01T00:00:00Z)$" "$G/out" \
   || fail "g3-rolled: no server.log ok line"
 echo "g3-rolled: PASS, ok for scraper, research VM and server.log: ok"
 
@@ -172,3 +189,101 @@ LOGMODE=home g3 default-home-clean
 grep -qF "($G/home/.local/state/research-agent/server.log and its rotations reach back to" "$G/out" \
   || fail "g3-default-home-clean: the ok line does not name the default log"
 echo "g3-default-home-clean: PASS on the default log: ok"
+
+# ---- Three links (#444 tVbH): `next` is what the switch staged, `current`
+# what the roll approved. G3 passes only once both VMs run their `next`:
+# booted == current == next.
+C3=/nix/store/cccccccccccccccccccccccccccccccc-research-agent-src
+RN=$C3 g3 ra-next-ahead
+[ "$RC" = 1 ] || fail "g3-ra-next-ahead: rc=$RC: a staged runner the roll has not approved must refuse"
+grep -qF "FAIL research VM: current code $NEW != next $C3" "$G/out" \
+  || fail "g3-ra-next-ahead: refusal does not name current and next"
+echo "g3-ra-next-ahead: FAIL on booted == current != next: ok"
+
+SN=$C3/scraper g3 scraper-next-ahead
+[ "$RC" = 1 ] || fail "g3-scraper-next-ahead: rc=$RC, want a refusal"
+grep -qF "FAIL scraper: current code $NEW != next $C3" "$G/out" \
+  || fail "g3-scraper-next-ahead: refusal does not name current and next"
+echo "g3-scraper-next-ahead: FAIL: ok"
+
+# ---- One snapshot (#444 AEVvJ): G3 reads every VM's links once and
+# re-reads them at its end. Here a switch plus an out-of-roll start move the
+# research VM's booted, current and next to N2 right after G3's second
+# source read: at no instant did both VMs run what was staged.
+N2=/nix/store/22222222222222222222222222222222-research-agent-src
+G3_PRE="
+import builtins, os
+_open, _n = builtins.open, [0]
+def _hook(p, *a, **k):
+    f = _open(p, *a, **k)
+    if str(p).endswith('/workspace/source'):
+        _n[0] += 1
+        if _n[0] == 2:
+            g = os.environ['XDG_RUNTIME_DIR'][:-len('/run')]
+            for r in ('booted', 'current', 'next'):
+                d = g + '/n2-' + r + '/share/microvm/virtiofs/workspace'
+                os.makedirs(d, exist_ok=True)
+                with _open(d + '/source', 'w') as w:
+                    w.write('$N2' + chr(10))
+                os.symlink(g + '/n2-' + r, g + '/microvms/research-agent/.' + r)
+                os.rename(g + '/microvms/research-agent/.' + r, g + '/microvms/research-agent/' + r)
+    return f
+builtins.open = _hook
+" g3 toctou
+[ -d "$G/n2-booted" ] || fail "g3-toctou: precondition: the hook never ran"
+[ "$RC" = 1 ] || fail "g3-toctou: rc=$RC: links that moved during the check must refuse"
+grep -qF "FAIL runner links changed during the check: research-agent/booted" "$G/out" \
+  || fail "g3-toctou: refusal does not name the moved link"
+echo "g3-toctou: FAIL on links moved mid-check: ok"
+
+# ---- Aware timestamps (#444 vxOr): server.log is stamped in UTC with the
+# Z; G3 compares instants, never local wall-clock strings, so on a host
+# whose clock repeats an hour (Europe/Stockholm, 2026-10-25 03:00 CEST ->
+# 02:00 CET; a POSIX TZ, no tzdata needed) it neither drops a dial nor
+# claims coverage.
+STHLM='CET-1CEST,M3.5.0,M10.5.0/3'
+utc() { date -u -d "$1" +%s; }
+# A: now 2026-10-26 00:30Z, cutoff 2026-10-25 00:30Z (02:30 CEST). The dial
+# at 01:15Z is 02:15 CET, 45 min inside the window.
+dstA() {
+  printf '%s\n' '2026-10-24T10:00:00.000Z INFO pid=4 research-agent egress dial id=b1 mode=broker reason=broker-present era=legacy-ok' \
+    '2026-10-25T01:15:00.000Z INFO pid=4 research-agent egress dial id=l1 mode=legacy reason=broker-unavailable era=legacy-ok' >> "$LOG"
+}
+TZ_G3=$STHLM WIN=24 G3_NOW=$(utc '2026-10-26 00:30') SETUP=dstA g3 dst-dial
+[ "$RC" = 1 ] || fail "g3-dst-dial: rc=$RC, want a refusal"
+grep -qF "FAIL mode=legacy dial inside the window: $G/server.log: 2026-10-25T01:15:00.000Z " "$G/out" \
+  || fail "g3-dst-dial: the dial in the repeated hour was not seen"
+[ "$(grep -c '^FAIL ' "$G/out")" = 1 ] || fail "g3-dst-dial: refused for more than the dial"
+echo "g3-dst-dial: FAIL on a dial in the repeated hour: ok"
+
+# B: cutoff 00:10Z; the oldest retained line is 01:05Z, after it.
+dstB() {
+  printf '%s\n' '2026-10-25T01:05:00.000Z INFO pid=4 research-agent egress dial id=b1 mode=broker reason=broker-present era=legacy-ok' >> "$LOG.9"
+  printf '%s\n' '2026-10-25T12:00:00.000Z INFO pid=4 research-agent egress dial id=b2 mode=broker reason=broker-present era=legacy-ok' >> "$LOG"
+}
+TZ_G3=$STHLM WIN=24 G3_NOW=$(utc '2026-10-26 00:10') SETUP=dstB g3 dst-coverage
+[ "$RC" = 1 ] || fail "g3-dst-coverage: rc=$RC, want a refusal"
+grep -qF "FAIL $G/server.log: covers only since 2026-10-25T01:05:00Z, not the whole 24 h window (since 2026-10-25T00:10:00Z)" "$G/out" \
+  || fail "g3-dst-coverage: coverage not judged in UTC"
+echo "g3-dst-coverage: FAIL, the log starts inside the window: ok"
+
+# C: the same instants, the legacy dial before the cutoff: a pass, the
+# window and the reach both named in UTC.
+dstC() {
+  printf '%s\n' '2026-10-24T10:00:00.000Z INFO pid=4 research-agent egress dial id=l0 mode=legacy reason=broker-unavailable era=legacy-ok' \
+    '2026-10-25T01:15:00.000Z INFO pid=4 research-agent egress dial id=b1 mode=broker reason=broker-present era=legacy-ok' >> "$LOG"
+}
+TZ_G3=$STHLM WIN=24 G3_NOW=$(utc '2026-10-26 00:30') SETUP=dstC g3 dst-pass
+[ "$RC" = 0 ] || fail "g3-dst-pass: rc=$RC, want a pass"
+grep -qF "ok   server.log: no mode=legacy dial in the 24 h window since 2026-10-25T00:30:00Z ($G/server.log and its rotations reach back to 2026-10-24T10:00:00Z)" "$G/out" \
+  || fail "g3-dst-pass: no UTC ok line"
+echo "g3-dst-pass: PASS with the dial before the cutoff: ok"
+
+# A stamped line without an offset (#444 AEVvE): its instant is unknown, so
+# it can neither prove coverage nor be cleared of a dial. Fail closed.
+naive() { printf '%s\n' '2000-01-01T00:00:00.000 INFO pid=1 research-agent egress dial id=b0 mode=broker reason=broker-present era=legacy-ok' >> "$LOG"; }
+SETUP=naive g3 naive-stamp
+[ "$RC" = 1 ] || fail "g3-naive-stamp: rc=$RC: a line stamped without an offset must refuse"
+grep -qF "FAIL $G/server.log: 1 line(s) stamped without a UTC offset" "$G/out" \
+  || fail "g3-naive-stamp: refusal does not name the offset-less line"
+echo "g3-naive-stamp: FAIL closed: ok"

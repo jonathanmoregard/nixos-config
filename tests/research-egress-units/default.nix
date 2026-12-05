@@ -7,16 +7,25 @@
 #     a restart trigger of research-broker.service, so a rotation changes
 #     the unit; the unit stays reloadIfChanged, so the switch reloads it
 #     and the broker hands over to a successor started with the new keys.
-#   drained roll (roll-harness.sh): the generated research-vm-roll script
-#     run against a private file tree with systemctl/curl/ssh stubbed. A VM
-#     start that fails is reset-failed and retried with back-off; past
-#     readyTimeoutSeconds the roll releases every slot and the marker,
-#     notifies and exits 1, and the watchdog (skipping while the roll
-#     ran) restarts the VM. A scraper whose /health is unreachable or
-#     malformed for the whole quiet cap (never busy) is rolled anyway; a
-#     busy one defers; a slot a run holds past slotWaitSeconds makes the
-#     roll give every slot back and defer. The research VM rolls only onto
-#     code the scraper already runs (checked before the drain and with
+#   drained roll (roll-harness.sh, roll-next.sh, sharing roll-lib.sh): the
+#     generated research-vm-roll script and research-vm-install (the
+#     install-microvm script) run against a private file tree with
+#     systemctl/curl/ssh stubbed. The installer stages a switch's runner as
+#     `next`, seeds `current` only when it names no bootable runner, and
+#     arms the retry timer when `next` changed. The roll reads `next` once
+#     with every slot held, checks it, makes it `current` and restarts once
+#     (try-restart); a runner staged during the restart is rolled by the
+#     next pass, at most 3 a run, then a deferral. An operator's stop at
+#     any point stays a stop; a start that failed for good releases every
+#     slot and the marker at once and exits 1 (the watchdog recovers it);
+#     past readyTimeoutSeconds unready the same. The marker exists only
+#     while a live roll holds the roll lock: a roll stopped mid-mark
+#     removes it, the ExecStopPost backstop spares a live roll's. A scraper
+#     whose /health is unreachable or malformed for the whole quiet cap
+#     (never busy) is rolled anyway; a busy one defers; a slot a run holds
+#     past slotWaitSeconds makes the roll give every slot back and defer.
+#     The research VM rolls only onto code the scraper already runs
+#     (checked before the drain and against the runner it promotes, with
 #     every slot held, fail closed), and every scraper roll run that ends
 #     starts the research roll. The drain probes first: with a slot busy
 #     the roll holds none while it waits for it (calls keep the others),
@@ -78,12 +87,20 @@ let
     config.age.secrets = lib.genAttrs (credentials ++ [ "research-agent-host-key" ]) (_: { });
   };
 
-  # research-vm-roll.nix sets microvm.vms.<vm>.restartIfChanged.
+  # research-vm-roll.nix sets microvm.vms.<vm>.restartIfChanged and reads
+  # each guest's declared runner and toplevel (the installer's arguments).
   microvmStub = { lib, ... }: {
     options.microvm.vms = lib.mkOption {
-      type = lib.types.attrsOf (lib.types.submodule {
+      type = lib.types.attrsOf (lib.types.submodule ({ name, ... }: {
         options.restartIfChanged = lib.mkOption { type = lib.types.bool; default = true; };
-      });
+        options.config = lib.mkOption {
+          type = lib.types.raw;
+          default.config = {
+            microvm.declaredRunner = "/nix/store/00000000000000000000000000000000-microvm-${name}-runner";
+            system.build.toplevel = "/nix/store/00000000000000000000000000000000-nixos-system-${name}";
+          };
+        };
+      }));
       default = { };
     };
   };
@@ -117,6 +134,10 @@ let
   # scripts as their modules fill them.
   rollExec = base.systemd.services."research-vm-roll@".serviceConfig.ExecStart;
   roll = lib.removeSuffix " %i" rollExec;
+  # The roll's ExecStopPost backstop, and install-microvm's script.
+  backstop = lib.removeSuffix " %i" base.systemd.services."research-vm-roll@".serviceConfig.ExecStopPost;
+  installCmd = base.systemd.services."install-microvm-research-agent".script;
+  install = builtins.head (lib.splitString " " installCmd);
   # G3, the package the host installs.
   protocheck = lib.findFirst (p: (p.name or "") == "research-mcp-protocheck")
     (throw "research-mcp-protocheck is no longer in environment.systemPackages")
@@ -132,6 +153,9 @@ let
 in
 assert lib.assertMsg (roll != rollExec && lib.hasSuffix "/bin/research-vm-roll" roll)
   "research-vm-roll@'s ExecStart is no longer `<script> %i`: ${rollExec}";
+assert lib.assertMsg (installCmd == "${install} research-agent ${base.microvm.vms.research-agent.config.config.microvm.declaredRunner} ${base.microvm.vms.research-agent.config.config.system.build.toplevel}"
+    && lib.hasSuffix "/bin/research-vm-install" install)
+  "install-microvm-research-agent's script is no longer `research-vm-install <vm> <declaredRunner> <toplevel>`: ${installCmd}";
 assert lib.assertMsg ((brokerOf base).reloadIfChanged)
   "research-broker.service must stay reloadIfChanged: a restart is the terminal stop, a reload the handover";
 assert lib.assertMsg ((brokerOf base).restartTriggers == expectedTriggers) ''
@@ -148,8 +172,9 @@ pkgs.runCommand "research-egress-units"
   rotatedUnit = "${unitOf rotated}/research-broker.service";
   expected = lib.concatStringsSep "\n" expectedTriggers;
   rotatedFile = rotated.age.secrets.tradera-app-key.file;
-  inherit roll healthcheck scraperHealthcheck protocheck;
-  nativeBuildInputs = with pkgs; [ bash coreutils util-linux gnused gnugrep ];
+  inherit roll install backstop healthcheck scraperHealthcheck protocheck;
+  rollLib = ./roll-lib.sh;
+  nativeBuildInputs = with pkgs; [ bash coreutils util-linux gnused gnugrep procps ];
 } ''
   fail() { echo "FAIL: $*"; exit 1; }
   # The rendered unit, as the switch reads it.
@@ -169,6 +194,7 @@ pkgs.runCommand "research-egress-units"
   done
   echo "broker key-rotation triggers: ok"
   bash ${./roll-harness.sh}
+  bash ${./roll-next.sh}
   bash ${./g3-harness.sh}
   touch $out
 ''

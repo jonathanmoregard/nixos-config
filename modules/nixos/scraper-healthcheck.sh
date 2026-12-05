@@ -87,10 +87,11 @@ restart_or_give_up() {
 # dialling it. Like a fresh heartbeat: skip the probe, no strike.
 # Only while that roll unit is actually running: the marker lives in
 # a jonathan-owned dir, so a stale or planted one must not silence
-# the watchdog. BEFORE the state switch: a roll whose restart left
-# the unit `failed` is the roll's to finish, and the `failed` arm
-# below would otherwise issue a competing restart and spend the
-# give-up budget while the roll still holds every slot.
+# the watchdog. BEFORE the state switch: while the roll runs, a unit
+# its restart left `failed` is the roll's to report (it releases every
+# slot and exits at once, and this watchdog recovers the VM from its
+# next tick), and the `failed` arm below would otherwise restart it
+# while the roll still holds every slot.
 stand_down_for_roll "not probing"
 
 state=$(systemctl is-active microvm@scraper.service 2>/dev/null || true)

@@ -6,34 +6,46 @@
 #
 # Why a roll at all: microvm.nix restarts a declarative VM whenever its
 # guest toplevel changes (restartIfChanged, default true), i.e. in the
-# middle of whatever research call is running. Both VMs now set
-# restartIfChanged = false, so a switch only re-links
-# /var/lib/microvms/<vm>/current; this unit then restarts the VM at an
-# idle moment:
+# middle of whatever research call is running. Both VMs set
+# restartIfChanged = false, and which runner a VM boots is decided by three
+# links in /var/lib/microvms/<vm> (the A/B shape of /run/current-system and
+# /run/booted-system):
 #
-#   1. need:    current != booted (a guest change is pending). A guest's
-#               code is its share source, a pinned store path that changes
-#               only with a switch, which re-links `current`, so this is the
-#               only trigger, for both VMs;
-#      order:   research VM only: the scraper must already RUN the code this
+#   next     what the last switch staged. install-microvm-<vm> (its script
+#            replaced here, `installScript`) re-links it on every switch, and
+#            points `current` at it only when `current` names no bootable
+#            runner (a first install, a runner gone). A changed `next` arms
+#            research-vm-roll-retry-<vm>.timer.
+#   current  the last runner a roll approved. Only the roll moves it, once
+#            per roll, holding every slot, after its checks. Every start of
+#            microvm@<vm> boots it (microvm.nix's ExecStart), whoever starts
+#            it: the roll, Restart=always, the watchdog after failed probes,
+#            an operator, a host boot.
+#   booted   what the running VM booted (microvm-set-booted@, at its start).
+#
+# `current` can lag the system profile, so it and `booted` are GC roots
+# (tmpfiles, indirect: /nix/var/nix/gcroots/microvm/<vm>-{current,booted});
+# their runners name their share source with the store context dropped, so
+# research-vm-<vm>-{current,booted}-src pin that too.
+#
+# The roll, research-vm-roll@<vm>:
+#   1. need:    `next` != `current`, or the VM active and `booted` !=
+#               `current`. A VM starting or stopping outside the roll
+#               defers (below); a stopped one is left alone: its next start
+#               boots `current`, and the path unit runs the roll after it;
+#      order:   research VM only: the scraper must already RUN the code the
 #               roll would boot (its booted runner's workspace source is the
-#               store path `current` mounts) and answer /health ok, checked
-#               before the drain and again with every slot held. Otherwise
-#               the roll defers
-#               (below), holding nothing; every scraper roll run that ends
-#               starts this one again, and a deferred one is retried every
-#               scraperQuietSeconds and notified past 24 h pending. This
-#               orders the code the ROLL moves, nothing more: any other start
-#               of microvm@research-agent (its watchdog's restart after
-#               failed probes, Restart=always, an operator's restart, a host
-#               boot) boots `current` whatever the scraper runs, so a new
-#               guest can run ahead of a scraper whose roll is deferred. The
-#               broker tolerates that skew: it reads the scraper's
-#               capability per scraper boot and sends a pre-broker scraper a
-#               nav_policy trimmed to its 64 KiB body cap, which that
-#               scraper ignores (ungated, as before the switchover).
-#               vm-egress-switchover T7 drives it. G3 refuses broker-only
-#               until the scraper runs current code;
+#               store path `next` mounts) and answer /health ok, checked
+#               before the drain and again, against the runner the roll
+#               then promotes, with every slot held. Otherwise the roll
+#               defers (below), holding nothing; every scraper roll run that
+#               ends starts this one again, and a deferred one is retried
+#               every scraperQuietSeconds and notified past 24 h pending.
+#               No start boots a runner the roll did not approve, so the
+#               research VM never runs code ahead of the scraper. When the
+#               scraper rolls, the research VM's `current` is one generation
+#               behind until its own roll, kicked by the scraper's, ends
+#               (G3 refuses in that window);
 #   2. drain:   flock the roll lock (one roll at a time); within 5 s of
 #               the last roll's release, let the calls queued behind it
 #               take their slots first; then every
@@ -56,19 +68,26 @@
 #               which extends queued research() calls' slot wait, and this
 #               VM's own /run/research-vm-roll/<vm>/marked, which its
 #               watchdog skips its probe for while this unit is running.
-#               A deferral clears both. Then, still active and still
-#               behind? An operator's stop meanwhile is left alone;
-#   4. restart: systemctl restart microvm@<vm> (its own graceful ExecStop);
-#               a start that leaves the unit failed or inactive is
-#               reset-failed and restarted, with back-off;
-#   5. ready:   the unit active again (the restart job done), then
-#               research VM: sshd answers for `agent`; scraper: /health ok;
-#   6. release: marker, slots, then the roll lock.
-# Every run also points /nix/var/nix/gcroots/research-vm-<vm>-booted-src at
-# the store path the BOOTED guest mounts: its runner names the share source
-# with the store context dropped, so once a bump's switch has moved the
-# profile on and the old generations are collected, nothing else pins the
-# source a not-yet-rolled guest still runs from.
+#               The marker exists only while a live roll holds the roll
+#               lock: the roll holding it removes it (release, deferral,
+#               its exit trap); the next roll removes a stale one as it
+#               takes the lock; ExecStopPost removes it only while the lock
+#               is free (a busy lock is a live roll, and the marker its);
+#   4. promote: still behind after the waits? Read `next` once (T); the
+#               order re-check runs against T; pin T's share source;
+#               `current` := T, atomically;
+#   5. restart: one `systemctl try-restart microvm@<vm>` (its own graceful
+#               ExecStop). try-restart leaves a stopped unit stopped, so an
+#               operator's stop at any point is final;
+#   6. ready:   the unit active again (the restart job done) and `booted`
+#               == T, then research VM: sshd answers for `agent`; scraper:
+#               /health ok. Stopped meanwhile: release, exit 0. Failed (a
+#               start that failed for good): release, notify, exit 1: the
+#               watchdog owns recovery (Restart=always retries a start
+#               before that);
+#   7. release: marker, slots, then the roll lock; then need() again with
+#               a fresh `next` (a switch during the roll): at most 3 rolls a
+#               run, then defer.
 # A guest that does not come back keeps the marker and the slots (queued
 # calls wait instead of dialling a dead VM) for at most readyTimeoutSeconds
 # from the restart. Past that the roll releases both, notifies and exits 1:
@@ -97,6 +116,7 @@ let
       MARKER=/run/research-agent/rolling
       OWN=/run/research-vm-roll/$inst/marked
       GCROOT=/nix/var/nix/gcroots/research-vm-$inst-booted-src
+      CUR_GCROOT=/nix/var/nix/gcroots/research-vm-$inst-current-src
       NOTIFY=/run/microvm-healthcheck-notify/roll-$inst
       QUIET=${toString cfg.roll.scraperQuietSeconds}
       READY_TIMEOUT=${toString cfg.roll.readyTimeoutSeconds}
@@ -111,6 +131,8 @@ let
       # Each command of the readiness probe, whole (ready()).
       READY_PROBE_S=15
       PENDING_NOTIFY_S=86400
+      # Rolls one run makes while `next` keeps moving, before it defers.
+      MAX_ROLLS=3
       RESEARCH_VM_KEY=${config.age.secrets.research-agent-host-key.path}
       HOST_PUB=/var/lib/research-agent/vm-ssh/ssh_host_ed25519_key.pub
 
@@ -124,6 +146,11 @@ let
       # through a name there (a planted symlink would aim root's write).
       # mktemp is O_EXCL, rename replaces a symlink rather than following
       # it, unlink never follows.
+      # Invariant: the marker exists only while a live roll holds the roll
+      # lock. Only a roll holding it marks (every slot held, so the lock
+      # too) and unmarks; each removes a stale one as it takes the lock;
+      # ExecStopPost (unmarkScript) only while the lock is free.
+      LOCK_HELD=0
       mark() {
         local tmp
         if tmp=$(mktemp /run/research-agent/.rolling.XXXXXX) && mv -fT "$tmp" "$MARKER"; then
@@ -134,7 +161,7 @@ let
         fi
       }
       unmark() {
-        if [ -e "$OWN" ]; then rm -f "$MARKER" "$OWN"; fi
+        if [ "$LOCK_HELD" = 1 ]; then rm -f "$MARKER" "$OWN"; fi
       }
 
       # ---- roll lock and slots
@@ -149,6 +176,7 @@ let
           date +%s > "$RELEASED" 2>/dev/null || true
         fi
         if [ -n "$ROLL_FD" ]; then
+          LOCK_HELD=0
           exec {ROLL_FD}<&-
           ROLL_FD=""
         fi
@@ -217,6 +245,12 @@ let
       # and every slot back and defers, DRAIN_WHY saying why), so queued
       # calls never wait behind a long run AND the roll.
       DRAIN_WHY=""
+      # got_lock: the roll lock is this roll's. A marker now is stale (the
+      # invariant above: no other roll is alive to own it).
+      got_lock() {
+        LOCK_HELD=1
+        rm -f "$MARKER" "$OWN"
+      }
       acquire_all() {
         local i busy="" left released
         DEADLINE=$(( $(date +%s) + SLOT_WAIT ))
@@ -235,6 +269,7 @@ let
             log "still waiting for the roll lock"
           done
         fi
+        got_lock
         # Back-to-back drains (this run rolling again for a change that
         # landed during its roll, or the scraper roll's kick of the research
         # roll): the calls that queued behind the last roll go first. Their
@@ -281,24 +316,6 @@ let
       link() { readlink "$STATE/$1" 2>/dev/null || echo none; }
       health() { curl -fsS -m 5 http://127.0.0.1:8123/health 2>/dev/null; }
 
-      # The GC root for the source the booted guest mounts. The runner
-      # records its `workspace` share source as text (the scraper's is
-      # <src>/scraper); pin the store path that holds it.
-      pin_booted_src() {
-        local f=$STATE/booted/share/microvm/virtiofs/workspace/source src
-        src=$(cat "$f" 2>/dev/null || true)
-        case "$src" in
-          /nix/store/?*) src=$(printf '%s\n' "$src" | cut -d/ -f1-4) ;;
-          *)
-            log "booted ($(link booted)) names no store workspace source; $GCROOT left as is"
-            return 0 ;;
-        esac
-        if [ "$(readlink "$GCROOT" 2>/dev/null || true)" != "$src" ]; then
-          ln -sfnT "$src" "$GCROOT.tmp" && mv -fT "$GCROOT.tmp" "$GCROOT" \
-            && log "GC root $GCROOT -> $src (what the booted guest mounts)"
-        fi
-      }
-
       # The store path a runner's guest mounts as /workspace (the scraper's
       # share is <src>/scraper), or nothing when it names none.
       src_of() {
@@ -309,20 +326,49 @@ let
         esac
       }
 
-      # Research VM: does the scraper already run the code `current` would
+      # pin <gcroot> <runner> <what>: a GC root for the source <runner>'s
+      # guest mounts. The runner records its `workspace` share source as
+      # text, with the store context dropped: once the profile has moved on
+      # and the old generations are collected, nothing else pins the
+      # source a runner that lags it (`current`, `booted`) still mounts.
+      pin() {
+        local root=$1 runner=$2 src
+        src=$(src_of "$runner")
+        if [ -z "$src" ]; then
+          log "$3 ($runner) names no store workspace source; $root left as is"
+          return 0
+        fi
+        if [ "$(readlink "$root" 2>/dev/null || true)" != "$src" ]; then
+          ln -sfnT "$src" "$root.tmp" && mv -fT "$root.tmp" "$root" \
+            && log "GC root $root -> $src (what $3 mounts)"
+        fi
+      }
+      pin_booted_src() { pin "$GCROOT" "$STATE/booted" "the booted guest"; }
+
+      # promote <runner>: `current` := <runner>, atomically, owned as
+      # microvm.nix's install-microvm leaves it. The only writer of
+      # `current` but the installer's first-install seed.
+      promote() {
+        if [ "$(link current)" = "$1" ]; then return 0; fi
+        pin "$CUR_GCROOT" "$1" "the approved runner"
+        ln -sfnT "$1" "$STATE/.current.tmp"
+        chown -h microvm:kvm "$STATE/.current.tmp"
+        mv -fT "$STATE/.current.tmp" "$STATE/current"
+        log "current -> $1 (approved)"
+      }
+
+      # Research VM: does the scraper already run the code <runner> would
       # boot, and answer? Fail closed: a source that cannot be read is not
       # reached. `booted` is set when the scraper STARTS, so a scraper roll
       # that booted the code and then gave up unready leaves it naming the
       # new code; its /health must say ok too.
-      # This gates the roll only; a start outside it boots `current`
-      # regardless (header, `order`).
       GATE=""
       scraper_reached() {
         local want have
-        want=$(src_of "$STATE/current")
+        want=$(src_of "$1")
         have=$(src_of /var/lib/microvms/scraper/booted)
         if [ -z "$want" ]; then
-          GATE="current ($(link current)) names no store workspace source"
+          GATE="$1 names no store workspace source"
         elif [ -z "$have" ]; then
           GATE="the scraper's booted runner names no store workspace source"
         elif [ "$want" != "$have" ]; then
@@ -335,24 +381,46 @@ let
         return 1
       }
 
+      # need [next]: 0 = roll (REASON says why), 1 = nothing to do (logged),
+      # 2 = defer (DEFER_WHY). `next` as given (the value the roll read
+      # once), else read now.
       REASON=""
+      DEFER_WHY=""
       need() {
-        local st
+        local st nxt cur bt
         st=$(vm_state)
-        # A VM that is not running boots `current` at its next start, and
-        # nothing here orders that start against the scraper (header,
-        # `order`): whatever starts it next (its watchdog, an operator, a
-        # boot) may run a research guest ahead of the scraper.
-        if [ "$st" != active ]; then
-          log "not needed: microvm@$inst is $st (it boots current when started, unordered)"
+        nxt=''${1:-$(link next)}
+        cur=$(link current)
+        bt=$(link booted)
+        if [ "$nxt" = none ]; then
+          log "not needed: no $STATE/next (install-microvm-$inst has not run)"
           return 1
         fi
-        if [ "$(link current)" != "$(link booted)" ]; then
-          REASON="current $(link current) != booted $(link booted)"
-          return 0
-        fi
-        log "not needed: booted == current"
-        return 1
+        case "$st" in
+          active)
+            if [ "$nxt" != "$cur" ]; then
+              REASON="next $nxt != current $cur"
+              return 0
+            fi
+            if [ "$bt" != "$cur" ]; then
+              REASON="booted $bt != current $cur"
+              return 0
+            fi
+            log "not needed: next == current == booted"
+            return 1 ;;
+          activating|deactivating|reloading|refreshing)
+            if [ "$nxt" != "$cur" ] || [ "$bt" != "$cur" ]; then
+              DEFER_WHY="microvm@$inst is $st (started or stopped outside the roll)"
+              return 2
+            fi
+            log "not needed: next == current, and microvm@$inst is $st"
+            return 1 ;;
+          *)
+            # Stopped: nothing to drain. Its next start boots `current`
+            # (approved), and the path unit runs this after that start.
+            log "not needed: microvm@$inst is $st (its next start boots current, and the roll follows)"
+            return 1 ;;
+        esac
       }
 
       # Scraper: may it restart now? 0 = roll, 1 = defer. Every slot is
@@ -443,38 +511,37 @@ let
         exit 1
       }
 
-      # Restart, then wait for readiness, bounded by READY_TIMEOUT from the
-      # first restart. Nothing else restarts the VM meanwhile (its watchdog
-      # skips while the marker is set), so a start that leaves the unit
-      # failed or inactive is retried here: reset-failed and restart,
-      # backing off RESTART_BACKOFF s, doubling, at most RESTART_BACKOFF_MAX.
-      RESTART_BACKOFF=10
-      RESTART_BACKOFF_MAX=120
+      # roll <T>: promote T, restart once, wait until the VM runs T and
+      # answers, bounded by READY_TIMEOUT from the restart. Nothing else
+      # restarts the VM meanwhile (its watchdog skips while the marker is
+      # set); systemd's Restart= may retry a start (the unit activating).
       roll() {
-        local deadline now st next backoff=$RESTART_BACKOFF attempts=1
+        local t=$1 deadline st
+        promote "$t"
         log "all $SLOTS slots held; restarting microvm@$inst ($REASON)"
-        CUR_AT_RESTART=$(link current)
         deadline=$(( $(date +%s) + READY_TIMEOUT ))
-        timeout "$READY_TIMEOUT" systemctl restart "microvm@$inst.service" \
+        # try-restart: a unit stopped since need() stays stopped.
+        timeout "$READY_TIMEOUT" systemctl try-restart "microvm@$inst.service" \
           || log "restart job did not finish cleanly; waiting for readiness anyway"
-        next=$(( $(date +%s) + backoff ))
         until ready; do
-          now=$(date +%s)
-          if [ "$now" -ge "$deadline" ]; then
-            give_up "microvm@$inst not ready ''${READY_TIMEOUT}s after a drained restart ($attempts start attempt(s)); released every slot and the marker, its watchdog takes over"
-          fi
           st=$(vm_state || true)
-          if { [ "$st" = failed ] || [ "$st" = inactive ]; } && [ "$now" -ge "$next" ]; then
-            attempts=$((attempts + 1))
-            log "microvm@$inst is $st; reset-failed and start attempt $attempts"
-            systemctl reset-failed "microvm@$inst.service" 2>/dev/null || true
-            timeout "$((deadline - now))" systemctl restart "microvm@$inst.service" \
-              || log "start attempt $attempts did not finish cleanly"
-            backoff=$(( backoff * 2 > RESTART_BACKOFF_MAX ? RESTART_BACKOFF_MAX : backoff * 2 ))
-            next=$(( $(date +%s) + backoff ))
+          case "$st" in
+            inactive)
+              unmark
+              release_all
+              log "microvm@$inst is inactive: stopped outside the roll; left stopped, every slot and the marker released (its next start boots current, $t)"
+              exit 0 ;;
+            failed)
+              give_up "microvm@$inst failed to start $t; released every slot and the marker, its watchdog takes over" ;;
+          esac
+          if [ "$(date +%s)" -ge "$deadline" ]; then
+            give_up "microvm@$inst not ready ''${READY_TIMEOUT}s after a drained restart; released every slot and the marker, its watchdog takes over"
           fi
           sleep 5
         done
+        if [ "$(link booted)" != "$t" ]; then
+          give_up "microvm@$inst booted $(link booted), not the approved $t; released every slot and the marker"
+        fi
         log "ready"
         pin_booted_src
         unmark
@@ -511,36 +578,37 @@ let
 
       pin_booted_src
       rolls=0
-      while need; do
+      while :; do
+        rc=0; need || rc=$?
+        [ "$rc" = 1 ] && break
+        [ "$rc" = 2 ] && defer "$DEFER_WHY"
+        if [ "$rolls" -ge "$MAX_ROLLS" ]; then
+          defer "next moved during $MAX_ROLLS consecutive rolls"
+        fi
         rolls=$((rolls + 1))
         log "roll needed: $REASON"
-        # Before the drain (no slot taken for a roll that cannot happen),
-        # and again with every slot held (what is booted is decided now).
-        if [ "$inst" = research-agent ] && ! scraper_reached; then defer "$GATE"; fi
+        # Before the drain: no slot taken for a roll that cannot happen.
+        if [ "$inst" = research-agent ] && ! scraper_reached "$(link next)"; then defer "$GATE"; fi
         if ! acquire_all; then defer "$DRAIN_WHY"; fi
         # Marked from here, while every slot is held: queued calls extend
         # their wait over the scraper's quiet wait too (research-agent
         # mcp_server/server.py, _ROLL_MARKER_PATH), not only the restart.
         mark
-        if [ "$inst" = research-agent ] && ! scraper_reached; then defer "$GATE"; fi
         if [ "$inst" = scraper ] && ! scraper_idle; then defer "the scraper reported work for ''${QUIET}s"; fi
-        # After the waits: still running and still behind? An
-        # operator's stop meanwhile is left alone (need() logs why).
-        if ! need; then
+        # What this roll boots is decided now, once, with every slot held.
+        # Still running and still behind? An operator's stop meanwhile is
+        # left alone (need() logs why).
+        T=$(link next)
+        rc=0; need "$T" || rc=$?
+        if [ "$rc" = 1 ]; then
           unmark
           release_all
           break
         fi
-        roll
-        # Re-check only for a change that landed during this roll (its
-        # trigger was swallowed while this unit ran).
-        if [ "$(link current)" = "$CUR_AT_RESTART" ]; then
-          break
-        fi
-        if [ "$rolls" -ge 3 ]; then
-          log "changed again during 3 consecutive rolls; leaving it to the next trigger"
-          break
-        fi
+        [ "$rc" = 2 ] && defer "$DEFER_WHY"
+        if [ "$inst" = research-agent ] && ! scraper_reached "$T"; then defer "$GATE"; fi
+        roll "$T"
+        # A switch during the roll staged a newer `next`: need() again.
       done
       rm -f "$PENDING_SINCE" "$PENDING_NOTIFIED"
       # The scraper now runs what it will run: a research VM roll deferred
@@ -552,11 +620,49 @@ let
     '';
   };
 
-  # Backstop for a roll killed outright (SIGKILL skips the EXIT trap).
+  # install-microvm-<vm>'s script (microvm.nix's re-links `current`, which
+  # would boot the switch's runner at the VM's next start, whoever starts
+  # it): stage the runner as `next`; `current` only when it names no
+  # bootable runner (first install, or its runner gone). A changed `next`
+  # arms the roll's retry timer: a roll running now (whose unit a start does
+  # not re-run) may already have made its last check.
+  installScript = pkgs.writeShellApplication {
+    name = "research-vm-install";
+    runtimeInputs = with pkgs; [ coreutils systemd ];
+    text = ''
+      vm=''${1:?vm}
+      runner=''${2:?runner}
+      toplevel=''${3:?toplevel}
+      STATE=/var/lib/microvms/$vm
+      # relink <name> <target>: atomically, owned as microvm.nix's links.
+      relink() {
+        ln -sfnT "$2" "$STATE/.$1.tmp"
+        chown -h microvm:kvm "$STATE/.$1.tmp"
+        mv -fT "$STATE/.$1.tmp" "$STATE/$1"
+      }
+      was=$(readlink "$STATE/next" 2>/dev/null || true)
+      relink next "$runner"
+      # microvm.nix's own: the toplevel in the unit keeps it changing with
+      # the guest.
+      ln -sfnT "$toplevel" "$STATE/toplevel"
+      if [ ! -e "$STATE/current/bin/microvm-run" ]; then
+        relink current "$runner"
+        echo "install-microvm-$vm: current names no bootable runner; seeded it from next ($runner)"
+      fi
+      if [ "$was" != "$runner" ]; then
+        echo "install-microvm-$vm: next $was -> $runner"
+        systemctl restart --no-block "research-vm-roll-retry-$vm.timer" \
+          || echo "install-microvm-$vm: could not arm research-vm-roll-retry-$vm.timer; the path unit's trigger remains"
+      fi
+    '';
+  };
+
+  # ExecStopPost: a roll killed outright (SIGKILL skips its EXIT trap)
+  # leaves the marker. Removed only while the roll lock is free: a busy
+  # lock is a live roll (the other VM's), and the marker is its.
   unmarkScript = pkgs.writeShellScript "research-vm-roll-unmark" ''
-    if [ -e "/run/research-vm-roll/$1/marked" ]; then
-      ${pkgs.coreutils}/bin/rm -f /run/research-agent/rolling "/run/research-vm-roll/$1/marked"
-    fi
+    ${pkgs.util-linux}/bin/flock -n /var/lib/research-vm-roll/roll.lock \
+      ${pkgs.coreutils}/bin/rm -f /run/research-agent/rolling
   '';
 
   # G3 (§12.6): may the contract step (nixos-B) merge? Only when no MCP
@@ -575,20 +681,35 @@ let
          the whole window and holds no `mode=legacy` dial inside it. The log
          is where research-agent's server.py writes it: $RESEARCH_AGENT_LOG,
          else $XDG_STATE_HOME/research-agent/server.log, else
-         ~/.local/state/research-agent/server.log. Defense in depth: checks
-         1 and 4 do not depend on any log line surviving,
-      3. the scraper microVM runs the code the host is switched to: its
-         booted runner's workspace source is the store path its current
-         runner names. broker-only sends every call through the broker, which
-         must not meet an older scraper (a pre-broker one has a 64 KiB body
-         cap and no nav gate); its drained roll may be deferred for a while,
+         ~/.local/state/research-agent/server.log. Its lines are stamped in
+         UTC with an explicit offset (`...Z`, research-agent 195477c on);
+         the window is compared as instants, so a local clock change (DST)
+         neither hides a dial nor fakes coverage. A stamped line without an
+         offset has no known instant: it fails the check. Defense in depth:
+         checks 1 and 4 do not depend on any log line surviving,
+      3. the scraper microVM runs the code the host is switched to: the
+         workspace source of its `booted`, `current` and `next` runners
+         (its microvm state directory: what it booted, what its drained roll
+         approved, what the switch staged) is one store path. broker-only
+         sends every call through the broker, which must not meet an older
+         scraper (a pre-broker one has a 64 KiB body cap and no nav gate);
+         its drained roll may be deferred for a while,
       4. the research microVM runs the code the host is switched to, read
          the same way. Its guest code, scripts/.guest-protocol included (what
          the MCP's guest probe reads), is its /workspace share, not its
          runner closure. A guest still pre-broker makes every dial
          `mode=legacy reason=guest-pre-broker` now and fails every call
          closed under broker-only.
+    Checks 3 and 4 read all six links once, resolve each source from the
+    runner read then, and read the links again at the end: any change (a
+    switch, a roll, a start outside the roll meanwhile) fails, so the pass
+    describes one instant.
     Unreadable state fails closed. Run as jonathan.
+
+    Known limitation: check 2 reads the log of G3's own environment. An MCP
+    session started with its own RESEARCH_AGENT_LOG or XDG_STATE_HOME logs
+    elsewhere, and its dials are not seen here; checks 1 and 4 still hold
+    for it (a live legacy-capable process, a pre-broker guest).
     """
     import argparse
     import os
@@ -596,6 +717,7 @@ let
     import re
     import sys
     import time
+    from datetime import datetime, timezone
 
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--window-hours", type=float, default=24.0)
@@ -623,6 +745,30 @@ let
     failures = []
     passed = []
     examined = 0  # MCP processes of this user found, whatever their verdict
+
+    # Checks 3 and 4 judge one instant: every runner link read now, once;
+    # read again at the end (below).
+    VMS = ("scraper", "research-agent")
+    LINKS = ("booted", "current", "next")
+
+
+    def link_path(vm, r):
+        return f"/var/lib/microvms/{vm}/{r}"
+
+
+    def read_links():
+        out = {}
+        for vm in VMS:
+            for r in LINKS:
+                path = link_path(vm, r)
+                try:
+                    out[(vm, r)] = os.path.join(os.path.dirname(path), os.readlink(path))
+                except OSError as e:
+                    out[(vm, r)] = f"<unreadable: {type(e).__name__}>"
+        return out
+
+
+    snapshot = read_links()
 
 
     def is_mcp(argv):
@@ -676,8 +822,18 @@ let
             continue
         passed.append(pid)
 
-    cutoff = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(time.time() - args.window_hours * 3600))
-    stamp = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)\.\d{3} ")
+
+    # Instants, not wall-clock strings: lines are stamped in UTC with the
+    # offset written out; the cutoff is an aware UTC datetime.
+    def utc(dt):
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+    cutoff = datetime.fromtimestamp(time.time() - args.window_hours * 3600, timezone.utc)
+    # A stamp is the date and time at the start of a line; the offset is
+    # optional HERE so that a stamp without one is seen (and refused), not
+    # skipped as an unstamped line.
+    stamp = re.compile(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?)(Z|[+-]\d\d:?\d\d)? ")
     legacy = re.compile(r"(^|\s)mode=legacy(\s|$)")
     oldest = None
     hits = []
@@ -686,31 +842,43 @@ let
             f = open(path, encoding="utf-8", errors="replace")
         except FileNotFoundError:
             continue
+        naive = []
         with f:
             for line in f:
                 m = stamp.match(line)
                 if not m:
                     continue
-                ts = m.group(1)
+                if not m.group(2):
+                    naive.append(line.rstrip())
+                    continue
+                try:
+                    ts = datetime.fromisoformat(m.group(1) + m.group(2))
+                except ValueError:
+                    naive.append(line.rstrip())
+                    continue
                 if oldest is None or ts < oldest:
                     oldest = ts
                 if ts >= cutoff and legacy.search(line):
                     hits.append(f"{path}: {line.rstrip()}")
+        if naive:
+            failures.append(f"{path}: {len(naive)} line(s) stamped without a UTC offset (or unparseable), their instant unknown; first: {naive[0]}")
     if oldest is None or oldest > cutoff:
-        failures.append(f"{log}: covers {'nothing' if oldest is None else 'only since ' + oldest}, not the whole {args.window_hours:g} h window (since {cutoff})")
+        failures.append(f"{log}: covers {'nothing' if oldest is None else 'only since ' + utc(oldest)}, not the whole {args.window_hours:g} h window (since {utc(cutoff)})")
     for h in hits:
         failures.append(f"mode=legacy dial inside the window: {h}")
     if oldest is not None and oldest <= cutoff and not hits:
-        print(f"ok   server.log: no mode=legacy dial in the {args.window_hours:g} h window since {cutoff} ({log} and its rotations reach back to {oldest})")
+        print(f"ok   server.log: no mode=legacy dial in the {args.window_hours:g} h window since {utc(cutoff)} ({log} and its rotations reach back to {utc(oldest)})")
 
 
     def workspace_src(vm, runner):
         # The store path <vm>'s <runner> mounts as /workspace (the research
         # VM's share is <src>, the scraper's <src>/scraper); the same
-        # reading as the roll's src_of.
-        path = f"/var/lib/microvms/{vm}/{runner}/share/microvm/virtiofs/workspace/source"
+        # reading as the roll's src_of. Read through the runner the
+        # snapshot holds, not the link: the link may have moved since.
+        path = f"{link_path(vm, runner)}/share/microvm/virtiofs/workspace/source"
+        target = snapshot[(vm, runner)]
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(f"{target}/share/microvm/virtiofs/workspace/source", encoding="utf-8") as f:
                 parts = f.read().strip().split("/")
         except (OSError, UnicodeDecodeError) as e:
             return None, f"{path} unreadable ({type(e).__name__})"
@@ -724,12 +892,21 @@ let
             ("research-agent", "research VM", "its guest may still be pre-broker, and broker-only fails every dial to it closed")):
         booted, err_b = workspace_src(vm, "booted")
         current, err_c = workspace_src(vm, "current")
-        if err_b or err_c:
-            failures.append(f"{name}: cannot prove it runs current code: {err_b or err_c}")
+        nxt, err_n = workspace_src(vm, "next")
+        if err_b or err_c or err_n:
+            failures.append(f"{name}: cannot prove it runs current code: {err_b or err_c or err_n}")
         elif booted != current:
             failures.append(f"{name}: booted code {booted} != current {current} (its drained roll has not run; {why})")
+        elif current != nxt:
+            failures.append(f"{name}: current code {current} != next {nxt} (the switch staged code its drained roll has not approved; {why})")
         else:
             print(f"ok   {name} runs current code {current}")
+
+    # The end of the one instant checks 3 and 4 describe.
+    moved = [f"{vm}/{r} {snapshot[(vm, r)]} -> {now}"
+             for (vm, r), now in read_links().items() if now != snapshot[(vm, r)]]
+    if moved:
+        failures.append(f"runner links changed during the check: {'; '.join(moved)} (run G3 again once switches and rolls are done)")
 
     for p in passed:
         print(f"ok   pid {p}: protocol marker present")
@@ -796,9 +973,10 @@ in
         default = 600;
         description = ''
           Ceiling on a drained restart: how long after it the roll keeps
-          every slot and the marker while the VM is not ready (re-starting
-          a unit that failed, with back-off). Past it the roll releases
-          both, notifies and exits 1, and the VM's watchdog takes over.
+          every slot and the marker while the VM is not ready (systemd's
+          Restart= may retry a start meanwhile). Past it, or as soon as the
+          unit has failed for good, the roll releases both, notifies and
+          exits 1, and the VM's watchdog takes over.
         '';
       };
     };
@@ -860,7 +1038,14 @@ in
       "d /home/jonathan/.cache 0755 jonathan users -"
       "d ${lockDir} 0700 jonathan users -"
     ] ++ map (i: "f ${lockDir}/agent.lock.${toString i} 0600 jonathan users -")
-      (lib.range 0 (cfg.slots - 1));
+      (lib.range 0 (cfg.slots - 1))
+    # `current` and `booted` can name runners the system profile no longer
+    # holds (`current` lags until the roll; `booted` until the restart).
+    # Indirect GC roots, as /nix/var/nix/gcroots/auto's: a link to a link
+    # outside the store roots what that link names, whatever it is now.
+    ++ [ "d /nix/var/nix/gcroots/microvm 0755 root root -" ]
+    ++ lib.concatMap (vm: map (l: "L+ /nix/var/nix/gcroots/microvm/${vm}-${l} - - - - /var/lib/microvms/${vm}/${l}")
+      [ "current" "booted" ]) vms;
 
     microvm.vms = lib.genAttrs vms (_: { restartIfChanged = false; });
 
@@ -877,7 +1062,8 @@ in
       };
       "research-vm-roll@" = {
         description = "Drained restart of microVM %i";
-        # Re-check after every re-link, whoever made it.
+        # After the switch's re-link of `next`: a run started with it
+        # (microvms.target wants both) sees the new `next`.
         after = [ "install-microvm-%i.service" ];
         # A running roll holds every slot and may be mid-restart: a switch
         # must not kill it.
@@ -900,32 +1086,45 @@ in
     } // lib.genAttrs (map (vm: "research-vm-roll@${vm}") vms) (_: {
       overrideStrategy = "asDropin";
       # Every switch starts microvms.target, which re-runs install-microvm
-      # (the re-link of `current`) and then this. Needed at the switch that
+      # (the re-link of `next`) and then this. Needed at the switch that
       # introduces the path units below: they may start watching after
       # that switch's re-link already happened.
       wantedBy = [ "microvms.target" ];
-    });
+    }) // lib.genAttrs (map (vm: "install-microvm-${vm}") vms) (name:
+      let
+        vm = lib.removePrefix "install-microvm-" name;
+        guest = config.microvm.vms.${vm}.config.config;
+      in {
+        # Stage the switch's runner as `next`; only the roll moves
+        # `current` (installScript above).
+        script = lib.mkForce
+          "${installScript}/bin/research-vm-install ${vm} ${guest.microvm.declaredRunner} ${guest.system.build.toplevel}";
+      });
 
     systemd.paths = lib.genAttrs (map (vm: "research-vm-roll-${vm}") vms) (name:
       let vm = lib.removePrefix "research-vm-roll-" name; in {
         wantedBy = [ "paths.target" ];
         pathConfig = {
           Unit = "research-vm-roll@${vm}.service";
-          # The switch re-links `current`. Watch the state DIRECTORY, not
-          # `current`: on a symlink, PathChanged triggers only for events
+          # The switch re-links `next`. Watch the state DIRECTORY, not
+          # `next`: on a symlink, PathChanged triggers only for events
           # on the followed target (systemd src/core/path.c, primary_wd),
           # and a re-link replaces the link without touching any target.
           # The directory also changes on every VM start (`booted`,
-          # sockets); those runs end at "not needed".
+          # sockets), so a start outside the roll that left `booted` !=
+          # `current` is caught too; the rest end at "not needed".
           PathChanged = "/var/lib/microvms/${vm}";
         };
       });
 
     # Retry for a deferred roll (a slot held past slotWaitSeconds, the
-    # scraper busy for the whole cap, or the research VM waiting for the
-    # scraper to run its code). Not wanted by anything: only the
-    # roll arms it (`systemctl restart` re-arms OnActiveSec), so an idle
-    # host runs no periodic checks.
+    # scraper busy for the whole cap, the research VM waiting for the
+    # scraper to run its code, the VM starting or stopping outside the
+    # roll, `next` moving during 3 rolls), and the installer's nudge when a
+    # switch changes `next` (a roll running then may be past its last
+    # look). Not wanted by anything: only the roll and the installer arm it
+    # (`systemctl restart` re-arms OnActiveSec), so an idle host runs no
+    # periodic checks.
     systemd.timers = lib.genAttrs (map (vm: "research-vm-roll-retry-${vm}") vms) (name:
       let vm = lib.removePrefix "research-vm-roll-retry-" name; in {
         description = "Retry a deferred drained roll of microVM ${vm}";

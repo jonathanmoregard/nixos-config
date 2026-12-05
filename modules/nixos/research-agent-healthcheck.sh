@@ -151,9 +151,9 @@ restart_or_give_up() {
   # budget. The guest console lives in the HOST journal, which the
   # qemu restart does not erase, so snapshotting after the restart
   # loses no evidence while removing any risk of blocking recovery.
-  # The restart boots `current`, outside the drained roll's scraper order:
-  # with the scraper's roll deferred, the new guest runs ahead of it, which
-  # the broker tolerates (research-vm-roll.nix, `order`).
+  # The restart boots `current`, the runner the last drained roll approved
+  # (research-vm-roll.nix), never one a switch merely staged (`next`): the
+  # guest never runs ahead of the scraper's code.
   systemctl restart --no-block microvm@research-agent.service
   snapshot_console "$why"
   exit 0
@@ -177,10 +177,11 @@ restart_or_give_up() {
 # dialling it. Like a fresh heartbeat: skip the probe, no strike.
 # Only while that roll unit is actually running: the marker lives in
 # a jonathan-owned dir, so a stale or planted one must not silence
-# the watchdog. BEFORE the state switch: a roll whose restart left
-# the unit `failed` is the roll's to finish, and the `failed` arm
-# below would otherwise issue a competing restart and spend the
-# give-up budget while the roll still holds every slot.
+# the watchdog. BEFORE the state switch: while the roll runs, a unit
+# its restart left `failed` is the roll's to report (it releases every
+# slot and exits at once, and this watchdog recovers the VM from its
+# next tick), and the `failed` arm below would otherwise restart it
+# while the roll still holds every slot.
 stand_down_for_roll "not probing"
 
 state=$(systemctl is-active microvm@research-agent.service 2>/dev/null || true)
