@@ -1,15 +1,15 @@
 # CodeRabbit nudge broker: agents may ask CodeRabbit to review a PR's
 # current head, and never hold the API key.
 #
-# The key is readable by the `coderabbit` system user only. server.py, the
-# one-tool MCP server (`request_review(repo, pr)`), runs as that user, one
+# server.py, the one-tool MCP server (`request_review(repo, pr)`, on the
+# official mcp SDK and httpx), runs as the `coderabbit` system user, one
 # instance per connection to a root-owned unix socket only
 # `coderabbit-broker-clients` may connect to (lib/socket-broker.nix, the
 # github-app-broker pattern). Claude Code reaches it through a store-path
 # socat relay (./relay.nix, registered in ../claude-mcp-servers.nix). The
-# broker's only state (the rate limit) lives in its
-# StateDirectory, which only `coderabbit` can write, so a caller cannot reset
-# the rate limit.
+# key reaches it as the systemd credential `coderabbit-key` (LoadCredential):
+# the secret file stays root 0400, and only the service instance sees its
+# copy. The broker keeps no state.
 #
 # ── Where the key lives ───────────────────────────────────────────────
 #
@@ -77,12 +77,7 @@ in
     }
 
     (lib.mkIf serving {
-      age.secrets.coderabbit-broker-key = {
-        file = cfg.keyCiphertext;
-        owner = "coderabbit";
-        group = "coderabbit";
-        mode = "0400";
-      };
+      age.secrets.coderabbit-broker-key.file = cfg.keyCiphertext;
 
       systemd.sockets.coderabbit-broker = brokers.brokerSocket {
         clientsGroup = "coderabbit-broker-clients";
@@ -93,20 +88,15 @@ in
         user = "coderabbit";
         description = "CodeRabbit nudge broker MCP session";
         execStart = lib.escapeShellArgs [
-          "${pkgs.python3}/bin/python3"
+          "${pkgs.python3.withPackages (ps: [ ps.mcp ps.httpx ])}/bin/python3"
           "-I"
           "${./server.py}"
           "--api-url"
           cfg.apiUrl
-          "--ca-file"
-          "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
-          "--key-file"
-          config.age.secrets.coderabbit-broker-key.path
         ];
         extra = {
-          StateDirectory = "coderabbit-broker";
-          StateDirectoryMode = "0700";
-          MemoryMax = "128M";
+          LoadCredential = "coderabbit-key:${config.age.secrets.coderabbit-broker-key.path}";
+          MemoryMax = "256M";
         };
       };
     })

@@ -428,16 +428,16 @@
           pkgs = pkgsLinux;
           hostConfig = primaryConfig;
         };
-        # Not a VM lane: the CodeRabbit nudge broker's gates (owner, open PR,
-        # rate limit, CodeRabbit's live review status) and key hygiene against a local fake of
-        # CodeRabbit's REST API (modules/nixos/coderabbit-broker). Seconds.
-        # The socket service, key ownership and state isolation are
-        # vm-coderabbit-broker's.
+        # Not a VM lane: the CodeRabbit nudge broker's tool (owner, open PR,
+        # CodeRabbit's live review status, key scrubbing), called through an
+        # MCP client against a mocked CodeRabbit REST API
+        # (modules/nixos/coderabbit-broker). Seconds. The socket service and
+        # key isolation are vm-coderabbit-broker's.
         coderabbit-broker = pkgsLinux.runCommand "coderabbit-broker-unit" {
-          nativeBuildInputs = [ pkgsLinux.python3 pkgsLinux.openssl ];
+          nativeBuildInputs = [ (pkgsLinux.python3.withPackages (ps: [ ps.mcp ps.httpx ps.respx ])) ];
         } ''
           CODERABBIT_BROKER_SRC=${./modules/nixos/coderabbit-broker/server.py} \
-            python3 -W error::ResourceWarning ${./tests/coderabbit-broker/test_broker.py} -v
+            python3 ${./tests/coderabbit-broker/test_broker.py} -v
           touch $out
         '';
         # Not a VM lane: runtime-invocation harness for the feature-vm

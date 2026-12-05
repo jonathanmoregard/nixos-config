@@ -112,8 +112,9 @@ in
   "github-app-key.age".publicKeys = [ tuxedo-host ];
 
   # The CodeRabbit agentic API key (modules/nixos/coderabbit-broker):
-  # readable on the host by the coderabbit user only, so agents (jonathan)
-  # ask for reviews through its socket and never hold the key. Tuxedo only.
+  # root-only on the host and handed to the broker as a systemd credential,
+  # so agents (jonathan) ask for reviews through its socket and never hold
+  # the key. Tuxedo only.
   # Creating or rotating it: see the header of that module (age -R to the
   # host key, from stdin), then revoke the old key in CodeRabbit.
   "coderabbit-broker-key.age".publicKeys = [ tuxedo-host ];

@@ -39,8 +39,9 @@
     # The GitHub App private key, readable only by the github-app user;
     # agents get tokens and the GitHub MCP through its sockets.
     ../../modules/nixos/github-app-broker
-    # The CodeRabbit API key, readable only by the coderabbit user; agents
-    # ask for a review of a PR head through its socket (request_review).
+    # The CodeRabbit API key, root-only and handed to the broker as a systemd
+    # credential; agents ask for a review of a PR head through its socket
+    # (request_review).
     ../../modules/nixos/coderabbit-broker
 
     # research-agent microvm. The MCP server spawned by Claude Code

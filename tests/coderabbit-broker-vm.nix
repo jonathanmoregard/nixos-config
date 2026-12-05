@@ -6,9 +6,8 @@
 # Code does: as jonathan, through the store-path relay that the MCP
 # registration runs. Invariants:
 #
-#   the key file             owned by `coderabbit`, 0400; jonathan cannot read it
-#   the broker's state       owned by `coderabbit`; jonathan cannot write it,
-#                            so an agent cannot reset the rate limit
+#   the key file             root 0400, handed to the service as a systemd
+#                            credential; jonathan cannot read it
 #   the socket               root:coderabbit-broker-clients 0660; another
 #                            local user cannot connect
 #   one request per head     the first request_review returns 202 with the
@@ -17,8 +16,7 @@
 #                            CodeRabbit's status (review in progress) and is
 #                            refused without reaching the review endpoint
 #
-# The request-handling gates themselves are the coderabbit-broker unit
-# check's (tests/coderabbit-broker/test_broker.py).
+# The tool's gates themselves are the coderabbit-broker unit check's (tests/coderabbit-broker/test_broker.py).
 #
 # Run: nix build .#checks.x86_64-linux.vm-coderabbit-broker -L
 { pkgs, inputs }:
@@ -30,8 +28,9 @@ let
   mcp = method: params: builtins.toJSON ({ jsonrpc = "2.0"; id = 1; inherit method; }
     // pkgs.lib.optionalAttrs (params != null) { inherit params; });
   requestLines = pkgs.writeText "coderabbit-broker-requests.jsonl" ''
-    ${mcp "initialize" { }}
-    ${mcp "tools/call" { name = "request_review"; arguments = { repo = "jonathanmoregard/claude-config"; pr = 7; }; }}
+    ${mcp "initialize" { protocolVersion = "2025-06-18"; capabilities = { }; clientInfo = { name = "vm"; version = "1"; }; }}
+    ${builtins.toJSON { jsonrpc = "2.0"; method = "notifications/initialized"; }}
+    ${builtins.toJSON { jsonrpc = "2.0"; id = 2; method = "tools/call"; params = { name = "request_review"; arguments = { repo = "jonathanmoregard/claude-config"; pr = 7; }; }; }}
   '';
 in
 (import ./lib/common.nix { inherit pkgs inputs; }).mkMinimalTest {
@@ -59,16 +58,14 @@ in
 
     key = "/run/agenix/coderabbit-broker-key"
     sock = "/run/coderabbit-broker/mcp.sock"
-    state = "/var/lib/coderabbit-broker"
 
     workstation.wait_for_unit("multi-user.target")
     workstation.wait_for_unit("coderabbit-broker.socket")
     workstation.wait_for_unit("fake-coderabbit.service")
     workstation.wait_for_open_port(${toString port})
 
-    with subtest("only the coderabbit user can read the key"):
-        assert workstation.succeed(f"stat -L -c '%U %a' {key}").strip() == "coderabbit 400"
-        workstation.succeed(f"runuser -u coderabbit -- test -r {key}")
+    with subtest("the key is root's, and jonathan cannot read it"):
+        assert workstation.succeed(f"stat -L -c '%U %a' {key}").strip() == "root 400"
         workstation.fail(f"su - jonathan -c 'cat {key}'")
 
     with subtest("the socket admits the client group only"):
@@ -81,7 +78,7 @@ in
         )
         replies = [json.loads(line) for line in out.splitlines() if line.strip()]
         assert replies[0]["result"]["serverInfo"]["name"] == "coderabbit-broker", replies
-        return replies[1]["result"]
+        return next(r["result"] for r in replies if r.get("id") == 2)
 
     def requests():
         text = workstation.succeed("cat ${log} || true")
@@ -94,7 +91,7 @@ in
         assert reply["status"] == 202 and reply["accepted"] is True, reply
         posts = [r for r in requests() if r["method"] == "POST"]
         assert len(posts) == 1 and posts[0]["key_ok"], posts
-        assert all(r["user_agent"] == "coderabbit-broker/1.0.0" for r in requests()), requests()
+        assert all(r["user_agent"] == "coderabbit-broker/2.0.0" for r in requests()), requests()
 
     with subtest("a second request for the same head is refused before the review endpoint"):
         second = nudge()
@@ -103,10 +100,5 @@ in
         assert len([r for r in requests() if r["path"].endswith("/review")
                     and r["method"] == "GET"]) == 2, requests()
         assert len([r for r in requests() if r["method"] == "POST"]) == 1, requests()
-
-    with subtest("jonathan cannot reset the broker's state"):
-        assert workstation.succeed(f"stat -c '%U %a' {state}").strip() == "coderabbit 700"
-        workstation.fail(f"su - jonathan -c 'rm -f {state}/state.json'")
-        workstation.fail(f"su - jonathan -c 'ls {state}'")
   '';
 }
