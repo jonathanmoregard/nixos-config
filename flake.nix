@@ -227,7 +227,7 @@
       flake = false;
     };
     research-agent-new = {
-      url = "github:jonathanmoregard/research-agent/6a7dd416e8bc848fed3ca2494de6fe623e6bbc17";
+      url = "github:jonathanmoregard/research-agent/ff8337f6bdd87a2312a6fc9637c80aed3106f1e9";
       flake = false;
     };
   };

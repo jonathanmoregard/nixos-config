@@ -571,14 +571,24 @@ let
          exactly its own kernel start tick (written by the dual-mode
          server.py; a pre-pull process writes none; a missing, unreadable,
          malformed or mismatching marker fails),
-      2. server.log (with its rotations) reaches back over the whole window
-         and holds no `mode=legacy` dial inside it,
+      2. server.log (with its logrotate rotations .1 to .9) reaches back over
+         the whole window and holds no `mode=legacy` dial inside it. The log
+         is where research-agent's server.py writes it: $RESEARCH_AGENT_LOG,
+         else $XDG_STATE_HOME/research-agent/server.log, else
+         ~/.local/state/research-agent/server.log. Defense in depth: checks
+         1 and 4 do not depend on any log line surviving,
       3. the scraper microVM runs the code the host is switched to: its
          booted runner's workspace source is the store path its current
          runner names. broker-only sends every call through the broker, which
          must not meet an older scraper (a pre-broker one has a 64 KiB body
-         cap and no nav gate); its drained roll may be deferred for a while.
-    Run as jonathan.
+         cap and no nav gate); its drained roll may be deferred for a while,
+      4. the research microVM runs the code the host is switched to, read
+         the same way. Its guest code, scripts/.guest-protocol included (what
+         the MCP's guest probe reads), is its /workspace share, not its
+         runner closure. A guest still pre-broker makes every dial
+         `mode=legacy reason=guest-pre-broker` now and fails every call
+         closed under broker-only.
+    Unreadable state fails closed. Run as jonathan.
     """
     import argparse
     import os
@@ -605,8 +615,11 @@ let
     uid = want_uid
     rundir = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
     markers = os.path.join(rundir, "research-agent-mcp")
-    log = os.environ.get("RESEARCH_AGENT_LOG") or os.path.expanduser(
-        "~/.cache/research-agent/server.log")
+    # The path research-agent's server.py (_default_log_path) writes; an
+    # empty XDG_STATE_HOME counts as unset, as there.
+    log = os.environ.get("RESEARCH_AGENT_LOG") or os.path.join(
+        os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+        "research-agent", "server.log")
     failures = []
     passed = []
     examined = 0  # MCP processes of this user found, whatever their verdict
@@ -687,12 +700,15 @@ let
         failures.append(f"{log}: covers {'nothing' if oldest is None else 'only since ' + oldest}, not the whole {args.window_hours:g} h window (since {cutoff})")
     for h in hits:
         failures.append(f"mode=legacy dial inside the window: {h}")
+    if oldest is not None and oldest <= cutoff and not hits:
+        print(f"ok   server.log: no mode=legacy dial in the {args.window_hours:g} h window since {cutoff} ({log} and its rotations reach back to {oldest})")
 
 
-    def scraper_src(runner):
-        # The store path the scraper's <runner> mounts as /workspace (its
-        # share is <src>/scraper); the same reading as the roll's src_of.
-        path = f"/var/lib/microvms/scraper/{runner}/share/microvm/virtiofs/workspace/source"
+    def workspace_src(vm, runner):
+        # The store path <vm>'s <runner> mounts as /workspace (the research
+        # VM's share is <src>, the scraper's <src>/scraper); the same
+        # reading as the roll's src_of.
+        path = f"/var/lib/microvms/{vm}/{runner}/share/microvm/virtiofs/workspace/source"
         try:
             with open(path, encoding="utf-8") as f:
                 parts = f.read().strip().split("/")
@@ -703,14 +719,17 @@ let
         return "/".join(parts[:4]), None
 
 
-    booted, err_b = scraper_src("booted")
-    current, err_c = scraper_src("current")
-    if err_b or err_c:
-        failures.append(f"scraper: cannot prove it runs current code: {err_b or err_c}")
-    elif booted != current:
-        failures.append(f"scraper: booted code {booted} != current {current} (its drained roll has not run; the broker would meet an older scraper)")
-    else:
-        print(f"ok   scraper runs current code {current}")
+    for vm, name, why in (
+            ("scraper", "scraper", "the broker would meet an older scraper"),
+            ("research-agent", "research VM", "its guest may still be pre-broker, and broker-only fails every dial to it closed")):
+        booted, err_b = workspace_src(vm, "booted")
+        current, err_c = workspace_src(vm, "current")
+        if err_b or err_c:
+            failures.append(f"{name}: cannot prove it runs current code: {err_b or err_c}")
+        elif booted != current:
+            failures.append(f"{name}: booted code {booted} != current {current} (its drained roll has not run; {why})")
+        else:
+            print(f"ok   {name} runs current code {current}")
 
     for p in passed:
         print(f"ok   pid {p}: protocol marker present")
@@ -813,6 +832,25 @@ in
     };
 
     environment.systemPackages = [ protocheck ];
+
+    # Rotation of research-agent's server.log, which every MCP process
+    # (one per Claude Code session) appends to and none rotates: its
+    # WatchedFileHandler reopens the path on the next record once this has
+    # renamed it. G3's log check reads server.log and .1 to .9, so plain
+    # numbered renames, uncompressed: no dateext, no compress. nocreate:
+    # the next record creates the file; a `create` here would race the
+    # writers' own reopen of the same path.
+    services.logrotate.settings.research-agent-server-log = {
+      files = "/home/jonathan/.local/state/research-agent/server.log";
+      su = "jonathan users";
+      size = "20M";
+      rotate = 9;
+      compress = false;
+      dateext = false;
+      create = false;
+      missingok = true;
+      notifempty = true;
+    };
 
     # The slot files, owned by jonathan (see open_slot above). `d` on the
     # two dirs keeps the chain jonathan's on a fresh host instead of

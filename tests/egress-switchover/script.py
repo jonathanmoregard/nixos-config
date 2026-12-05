@@ -26,7 +26,12 @@ assert len(KEYS) == 8, KEYS
 # T4k's rotated eBay secret is a key value too, wherever the jail looks.
 KEYGREP = "grep -lsaF " + " ".join(f"-e {k}" for k in [*KEYS, EBAY["rotatedSecret"]])
 REPORTS = "/home/jonathan/Repos/research-agent/reports"
-LOG = "/home/jonathan/.cache/research-agent/server.log"
+# Where research-agent writes it since ff8337f (WatchedFileHandler, no
+# in-process rotation): $XDG_STATE_HOME/research-agent/server.log, and the
+# lane's MCP processes have no XDG_STATE_HOME. logrotate (research-vm-roll.nix)
+# renames it to .1 .. .9; every whole-run read below reads all of them.
+LOG = "/home/jonathan/.local/state/research-agent/server.log"
+LOGS = f"{LOG} {LOG}.[1-9]"
 ADMIN = "/run/research-broker/admin.sock"
 CODE_LINK = "/etc/research-broker/code"
 SLOT0 = "/home/jonathan/.cache/research-agent/agent.lock.0"
@@ -389,7 +394,20 @@ def agent_phase(p):
 
 
 def dial_line(rid):
-    return host.succeed(f"grep -h 'egress dial id={rid} ' {LOG} || true").strip()
+    return host.succeed(f"grep -hs 'egress dial id={rid} ' {LOGS} || true").strip()
+
+
+def log_count(pattern):
+    """Lines matching `pattern` in server.log and its rotations."""
+    return int(host.succeed(f"cat {LOGS} 2>/dev/null | grep -c -- {json.dumps(pattern)} || true").strip() or 0)
+
+
+G3 = "runuser -u jonathan -- env XDG_RUNTIME_DIR=/run/user/{uid} research-mcp-protocheck --window-hours {hours}"
+
+
+def g3(hours):
+    rc, out = host.execute(G3.format(uid=UID, hours=hours))
+    return rc, out
 
 
 def scraper_health():
@@ -554,11 +572,12 @@ with subtest("T2: pin bump (expand-old -> expand-new): sockets start, `current` 
     assert link("research-agent", "booted") == before["research-agent"][1], "T2: the research VM rolled first"
     assert released("research-agent") == n_agent, "T2: the research VM rolled ahead of the scraper"
     # G3 refuses broker-only while the scraper runs older code than current.
-    rc, out = host.execute(f"runuser -u jonathan -- env XDG_RUNTIME_DIR=/run/user/{UID} "
-                           "research-mcp-protocheck --window-hours 1")
+    rc, out = g3(1)
     say(f"G3 with the scraper un-rolled: rc={rc}\n{out}")
     assert rc == 1 and f"FAIL scraper: booted code {SRC['old']} != current {SRC['new']}" in out, \
         f"T2: G3 must refuse while the scraper runs the old pin: {out}"
+    assert f"FAIL research VM: booted code {SRC['old']} != current {SRC['new']}" in out, \
+        f"T2: G3 must refuse while the research VM runs the old pin: {out}"
     # Test scaffolding, not the mechanism: in production the scraper's roll
     # starts the research roll the moment it ends; T2gc and T2d need the
     # window between the two, so the research roll is masked until T2r.
@@ -607,6 +626,17 @@ with subtest("T2d: the scraper rolls first; an old-guest run opens a session on 
     assert r["ok"] and r.get("mode") == "legacy", f"T2d: an old-guest run on the new scraper: {r}"
     assert r.get("artifacts", 0) >= 1, f"T2d: the run's screenshot artifact did not reach the host: {r}"
     check_no_failures("T2d")
+    # Check 4 (§12.6, G3): the scraper runs the new pin now, the research VM
+    # still the old one, whose guest answers pre-broker. Under broker-only
+    # every dial to it would fail closed, whatever server.log kept (the
+    # T2 skew dials' `reason=guest-pre-broker` lines were G3's only other
+    # evidence, and a lost log line let it pass). G3 names the guest itself.
+    rc, out = g3(1)
+    say(f"G3 with the scraper rolled and the research VM not: rc={rc}\n{out}")
+    assert rc == 1 and f"FAIL research VM: booted code {SRC['old']} != current {SRC['new']}" in out, \
+        f"T2d: G3 must refuse while the research VM runs the old pin: {out}"
+    assert f"ok   scraper runs current code {SRC['new']}" in out and "FAIL scraper" not in out, \
+        f"T2d: the scraper has rolled; only the research VM may fail the code checks: {out}"
 
 with subtest("T2r: the research VM's roll; new-mcp broker, legacy-mcp legacy guest-side"):
     # Calls that start before the roll takes its slots still run on the old
@@ -737,18 +767,70 @@ with subtest("T3: G3 gate fails while legacy-mcp lives, passes once it has stopp
     # server.log reaches back over it, so rc=1 below can only come from a
     # marker.
     hours = (now() - MARK["log"] - 5) / 3600
-    gate = (f"runuser -u jonathan -- env XDG_RUNTIME_DIR=/run/user/{UID} "
-            f"research-mcp-protocheck --window-hours {hours:.4f}")
-    rc, out = host.execute(gate)
+    rc, out = g3(f"{hours:.4f}")
     say(f"G3 with legacy-mcp alive: rc={rc}\n{out}")
     assert rc == 1 and "no protocol marker" in out, "T3: G3 must fail while a pre-bump MCP process lives"
     assert "not the whole" not in out, "T3: the G3 window reaches back before server.log (lane bug)"
     pause("legacy-mcp")
     host.succeed("systemctl stop lane-legacy-mcp.service")
-    rc, out = host.execute(gate)
+    rc, out = g3(f"{hours:.4f}")
     say(f"G3 after legacy-mcp stopped: rc={rc}\n{out}")
     assert rc == 0, "T3: G3 must pass once every MCP process runs new code"
     assert f"ok   scraper runs current code {SRC['new2']}" in out, f"T3: G3 did not check the scraper's code: {out}"
+
+with subtest("T3 logrotate: logrotate.service renames server.log under a live MCP; G3 reads the rotation"):
+    set_step("T3rot")
+    # The T2 skew dials (new-mcp on the un-rolled guest) are the real
+    # `reason=guest-pre-broker` lines G3's log check exists for. A window
+    # from T2 holds them (new-mcp's log starts after T2, so its coverage
+    # may also refuse; only the legacy lines are asserted here).
+    wide = (now() - MARK["T2"] + 60) / 3600
+    rc, out = g3(f"{wide:.4f}")
+    say(f"G3 over the T2 skew dials, before the rotation: rc={rc}\n{out}")
+    assert rc == 1 and f"mode=legacy dial inside the window: {LOG}: " in out \
+        and "reason=guest-pre-broker" in out, f"T3rot: G3 must see the T2 skew dials in server.log: {out}"
+    # The real unit, in its own sandbox (ProtectHome: research-vm-roll.nix
+    # opens only this directory), at its real `size 20M` criterion: the
+    # log grows past it (lines without a timestamp, which G3 skips) while
+    # new-mcp's workers keep writing to it.
+    host.succeed(f"runuser -u jonathan -- sh -c 'yes \"lane filler, no timestamp\" | head -c 21000000 >> {LOG}'")
+    ino = host.succeed(f"stat -c %i {LOG}").strip()
+    host.succeed("systemctl start logrotate.service")
+    say(host.succeed(f"ls -li {LOG}* || true"))
+    assert host.succeed(f"stat -c %i {LOG}.1").strip() == ino, "T3rot: logrotate did not rename server.log to .1"
+    host.succeed(f"test $(stat -c %U:%G {LOG}.1) = jonathan:users")
+    # new-mcp's WatchedFileHandler reopens the path on its next record: a
+    # dial now lands in a fresh server.log, not in the renamed inode.
+    req("new-mcp", "t3-rot", {"v": "exa", "canary": False, "envcheck": False, "nonce": "t3rot"})
+    r = wait_req("t3-rot")
+    assert r["ok"] and r["mode"] == "broker", f"T3rot: {r}"
+    fresh = host.succeed(f"grep -h 'egress dial id={r['id']} ' {LOG} || true").strip()
+    say(f"T3rot dial line in the fresh server.log: {fresh!r}")
+    assert "mode=broker reason=broker-present" in fresh, f"T3rot: the dial did not land in a fresh {LOG}"
+    host.fail(f"grep -q 'egress dial id={r['id']} ' {LOG}.1")
+    assert host.succeed(f"stat -c %i {LOG}").strip() != ino, "T3rot: server.log is still the rotated inode"
+    # G3 still sees the skew dials, now only in .1.
+    wide = (now() - MARK["T2"] + 60) / 3600
+    rc, out = g3(f"{wide:.4f}")
+    say(f"G3 over the T2 skew dials, after the rotation: rc={rc}\n{out}")
+    assert rc == 1 and f"mode=legacy dial inside the window: {LOG}.1: " in out \
+        and "reason=guest-pre-broker" in out, f"T3rot: G3 lost the rotated legacy dials: {out}"
+    assert f"mode=legacy dial inside the window: {LOG}: " not in out, \
+        f"T3rot: a legacy dial in the fresh server.log: {out}"
+    # The final PASS before contract: all four checks report ok, the log
+    # one on the default path the MCP processes write (no
+    # RESEARCH_AGENT_LOG on either side), reaching back through .1.
+    hours = (now() - MARK["log"] - 5) / 3600
+    rc, out = g3(f"{hours:.4f}")
+    say(f"G3, final PASS before contract: rc={rc}\n{out}")
+    assert rc == 0 and "G3 PASS" in out, f"T3rot: G3 must pass: {out}"
+    for ok in (f"ok   scraper runs current code {SRC['new2']}",
+               f"ok   research VM runs current code {SRC['new2']}",
+               "protocol marker present",
+               f"ok   server.log: no mode=legacy dial in the {float(f'{hours:.4f}'):g} h window since "):
+        assert ok in out, f"T3rot: G3's PASS lacks {ok!r}: {out}"
+    assert f"({LOG} and its rotations reach back to " in out, f"T3rot: G3 read another log than the MCPs write: {out}"
+    check_no_failures("T3rot")
 
 # ---------------------------------------------------------------- T4
 with subtest("T4: switch into contract-new; drained roll; zero failed calls"):
@@ -1131,8 +1213,7 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     assert r["ok"] and r["mode"] == "broker", f"T6b: the broker run in flight across code^-1 failed: {r}"
     window = [r for r in records() if r["step"] == "T6b-serveout"]
     bad = [r for r in window if failed(r)]
-    stopping = int(host.succeed(
-        f"grep -c 'mode=legacy reason=broker-stopping era=legacy-ok' {LOG} || true").strip() or 0)
+    stopping = log_count("mode=legacy reason=broker-stopping era=legacy-ok")
     background = [w for w in window if not w.get("req")]
     # A worker call is stamped with the step when it starts, before its slot
     # wait, so the label alone does not place its dial in the serve-out:
@@ -1165,18 +1246,17 @@ with subtest("T6b: then code^-1: switch into expand-old with a broker run in fli
     # MCP is new code with a marker and server.log now holds legacy dials,
     # so G3 must fail, and for that reason alone (the scraper's roll back
     # to the old pin done first, so its code check passes).
+    # Both guests roll back to the old pin first (the research VM after the
+    # scraper), so both code checks pass.
     wait_released("scraper", n_scraper)
-    hours = (now() - MARK["log"] - 5) / 3600
-    rc, out = host.execute(f"runuser -u jonathan -- env XDG_RUNTIME_DIR=/run/user/{UID} "
-                           f"research-mcp-protocheck --window-hours {hours:.4f}")
-    say(f"G3 at T6b (legacy dials in server.log, every MCP marked): rc={rc}\n{out}")
-    assert rc == 1 and "mode=legacy dial inside the window" in out, "T6b: G3 must fail on the legacy dials"
-    assert "no protocol marker" not in out and "not the whole" not in out and "FAIL scraper" not in out, \
-        f"T6b: G3 failed for a reason other than the legacy dials: {out}"
-    # Both guests roll back to the old pin.
     wait_released("research-agent", n_agent)
     agent_phase("expand-old")
-    wait_released("scraper", n_scraper)
+    hours = (now() - MARK["log"] - 5) / 3600
+    rc, out = g3(f"{hours:.4f}")
+    say(f"G3 at T6b (legacy dials in server.log, every MCP marked): rc={rc}\n{out}")
+    assert rc == 1 and "mode=legacy dial inside the window" in out, "T6b: G3 must fail on the legacy dials"
+    assert "no protocol marker" not in out and "not the whole" not in out and "FAIL scraper" not in out \
+        and "FAIL research VM" not in out, f"T6b: G3 failed for a reason other than the legacy dials: {out}"
     # G2^-1: the keyless MCP, spawned under broker-only, fails closed at
     # code^-1 even in the right order (downtime, not a leak) ...
     req("g2inv-mcp", "xfail-g2inv-t6b", {"v": "exa", "canary": False, "envcheck": False, "nonce": "t6bk"})
@@ -1443,8 +1523,8 @@ with subtest("End: aggregate"):
     assert unavailable == EXPECTED_UNAVAILABLE, unavailable
     # research() logs `research broker-unavailable`; loadgen drives _run_agent
     # below it, so the records above are this lane's account of it.
-    n_log = host.succeed(f"grep -c 'research broker-unavailable' {LOG} || true").strip()
-    n_stop = host.succeed(f"grep -c 'reason=broker-stopping' {LOG} || true").strip()
-    n_warn = host.succeed(f"grep -c 'broker not serving id=' {LOG} || true").strip()
+    n_log = log_count("research broker-unavailable")
+    n_stop = log_count("reason=broker-stopping")
+    n_warn = log_count("broker not serving id=")
     say(f"server.log: 'research broker-unavailable' {n_log}; 'reason=broker-stopping' dials {n_stop}; "
         f"'broker not serving' warnings {n_warn}")

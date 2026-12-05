@@ -29,7 +29,11 @@
 #     before it drains; a readiness probe whose ssh hangs is bounded; and
 #     both watchdogs check for the roll again where they queue a restart.
 #   G3 (g3-harness.sh): the installed research-mcp-protocheck refuses
-#     while the scraper's booted code is not its current code.
+#     while either microVM's booted code is not its current code, or its
+#     runner state is missing or unreadable; it finds a legacy dial in a
+#     logrotate rotation (.1, .9) of server.log, and reads the log where
+#     research-agent writes it by default ($XDG_STATE_HOME, else
+#     ~/.local/state).
 #
 # vm-egress-switchover replays the switchover end to end; this check holds
 # the parts that lane cannot reach (a key rotation) or reaches only slowly.

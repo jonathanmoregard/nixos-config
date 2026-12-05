@@ -1529,7 +1529,10 @@ pkgs.testers.runNixOSTest {
     UID = workstation.succeed("id -u jonathan").strip()
     RUN = f"/run/user/{UID}"
     MARKS = f"{RUN}/research-agent-mcp"
-    LOG = "/home/jonathan/.cache/research-agent/server.log"
+    # research-agent's default (no RESEARCH_AGENT_LOG, no XDG_STATE_HOME),
+    # which G3 reads by default too. No MCP runs here to create it.
+    LOG = "/home/jonathan/.local/state/research-agent/server.log"
+    workstation.succeed(as_jonathan("mkdir -p /home/jonathan/.local/state/research-agent"))
     def protocheck(args=""):
         return workstation.execute(as_jonathan(
             f"env XDG_RUNTIME_DIR={RUN} research-mcp-protocheck {args}"
@@ -1557,6 +1560,10 @@ pkgs.testers.runNixOSTest {
     rc, out = protocheck()
     assert rc == 0, f"no MCP process, clean log: gate must pass: {out}"
     assert f"ok   scraper runs current code {pinned}" in out, f"G3 must report the scraper's code: {out}"
+    # Check 4: the research VM (running since its restart above) mounts
+    # the pinned source too.
+    assert f"ok   research VM runs current code {pinned}" in out, f"G3 must report the research VM's code: {out}"
+    assert f"({LOG} and its rotations reach back to {old_ts})" in out, f"G3 must read the default log: {out}"
     # Zero is a legitimate count, but it must be VISIBLE: a run that
     # inspected nothing must not read like one that inspected everything.
     assert "examined 0 MCP process(es)" in out, f"the gate must state how many MCP processes it examined: {out}"
