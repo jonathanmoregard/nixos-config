@@ -430,6 +430,10 @@ pkgs.testers.runNixOSTest {
     virtualisation.memorySize = 3072;
     virtualisation.cores = 2;
     virtualisation.diskSize = 4096;
+    # nixpkgs' test-instrumentation turns logrotate off in every test VM
+    # (mkOverride 150); T3rot drives the server.log stanza through the real
+    # unit, as the hosts run it (enabled by default once a stanza exists).
+    services.logrotate.enable = true;
 
     users.users.jonathan = {
       isNormalUser = true;

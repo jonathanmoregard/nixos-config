@@ -865,6 +865,15 @@ in
     microvm.vms = lib.genAttrs vms (_: { restartIfChanged = false; });
 
     systemd.services = {
+      # nixpkgs runs logrotate.service with ProtectHome=true: /home is empty
+      # to it, so the server.log stanza above would find no file and,
+      # missingok, rotate nothing, silently. An empty /home with only that
+      # directory bound in instead (`-`: a host where it does not exist yet
+      # still starts the unit).
+      logrotate.serviceConfig = {
+        ProtectHome = lib.mkForce "tmpfs";
+        BindPaths = [ "-/home/jonathan/.local/state/research-agent" ];
+      };
       "research-vm-roll@" = {
         description = "Drained restart of microVM %i";
         # Re-check after every re-link, whoever made it.
