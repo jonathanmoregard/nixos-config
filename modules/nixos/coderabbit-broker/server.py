@@ -25,7 +25,9 @@ Gates, all in this code and all checked before the review request is sent:
     broker keeps no record of what it requested: a request CodeRabbit took
     shows up there, and one it did not take can be made again.
 
-The reply is CodeRabbit's HTTP status, error code and message, nothing else.
+The reply carries only CodeRabbit's HTTP status and whether it accepted the
+request; then, when accepted, its message and the head it observed, or when
+not, its error code, message and retry_after.
 The key is read per call, must be one printable token, is sent only in the
 request header to the API URL, and is scrubbed from every string the broker
 returns.
@@ -44,6 +46,7 @@ import argparse
 import errno
 import fcntl
 import http.client
+import ipaddress
 import json
 import os
 import re
@@ -117,6 +120,10 @@ SERVER_INFO = {"name": "coderabbit-broker", "version": "1.0.0"}
 _REVIEW_DONE = "completed"
 _REVIEW_RUNNING = frozenset({"starting", "reviewing"})
 _REVIEW_OPEN = frozenset({"pending", "failed", "unconfirmed"})
+
+
+def _text(value: object) -> str | None:
+    return value if isinstance(value, str) else None
 
 
 class Refused(Exception):
@@ -213,6 +220,10 @@ class Broker:
                     failure = exc
                     continue
                 opened.append(sock.dup())  # survives the TLS wrap, which detaches `sock`
+                if time.monotonic() >= self._deadline:
+                    # The watchdog may have fired before the socket was listed.
+                    sock.close()
+                    raise TimeoutError("call budget exhausted")
                 return sock
             raise failure
 
@@ -337,7 +348,7 @@ class Broker:
     def _error_text(what: str, status: int, payload: Any) -> str:
         err = payload.get("error") if isinstance(payload, dict) else None
         if isinstance(err, dict):
-            return f"{what}: HTTP {status} {err.get('code')}: {err.get('message')}"
+            return f"{what}: HTTP {status} {_text(err.get('code'))}: {_text(err.get('message'))}"
         return f"{what}: HTTP {status}"
 
     def _repository_id(self, key: str, repo: str) -> str:
@@ -373,7 +384,8 @@ class Broker:
         pull = payload.get("pull_request")
         state = pull.get("state") if isinstance(pull, dict) else None
         if state != "open":
-            raise Refused(f"{repo}#{pr} is {state!r}, not open")
+            # CodeRabbit's text verbatim: repr's escapes would hide a key from the scrub.
+            raise Refused(f"{repo}#{pr} is '{_text(state)}', not open")
         head = payload.get("head_sha")
         if not isinstance(head, str) or not _SHA_RE.fullmatch(head):
             raise RuntimeError(f"CodeRabbit returned no head commit for {repo}#{pr}")
@@ -387,29 +399,30 @@ class Broker:
         if status != 200 or not isinstance(payload, dict) or "review" not in payload:
             raise Refused(self._error_text(what, status, payload))
         review = payload["review"]
+        head = payload.get("head_sha")
+        if not isinstance(head, str) or not _SHA_RE.fullmatch(head):
+            raise Refused(f"{what}: malformed reply")
         if review is None:
             return  # no usable observation: nothing shows the head reviewed
-        head = payload.get("head_sha")
         state = review.get("status") if isinstance(review, dict) else None
         target = review.get("target_commit_sha") if isinstance(review, dict) else None
-        if (not isinstance(head, str) or not _SHA_RE.fullmatch(head)
-                or not isinstance(state, str)):
+        if not isinstance(state, str):
             raise Refused(f"{what}: malformed reply")
         if state in _REVIEW_OPEN:
             return
+        if state != _REVIEW_DONE and state not in _REVIEW_RUNNING:
+            raise Refused(f"CodeRabbit reported review status '{state[:40]}' for {repo}#{pr}, "
+                          "which the broker does not know; nothing was requested")
         if not isinstance(target, str) or not _SHA_RE.fullmatch(target):
             # A running or finished review of an unnamed commit may be of the head.
-            raise Refused(f"{what}: review status {state[:40]!r} names no commit")
+            raise Refused(f"{what}: review status '{state[:40]}' names no commit")
         if target != head:
             return
         if state == _REVIEW_DONE:
             raise Refused(f"CodeRabbit already reviewed {repo}#{pr} head {head}; "
                           "it takes a new commit to request another")
-        if state in _REVIEW_RUNNING:
-            raise Refused(f"CodeRabbit's review of {repo}#{pr} head {head} is in "
-                          f"progress ({state}); wait for it")
-        raise Refused(f"CodeRabbit reported review status {state[:40]!r} for {repo}#{pr}, "
-                      "which the broker does not know; nothing was requested")
+        raise Refused(f"CodeRabbit's review of {repo}#{pr} head {head} is in "
+                      f"progress ({state}); wait for it")
 
     # ---- the verb -------------------------------------------------------------
 
@@ -442,24 +455,34 @@ class Broker:
             attempts.append(now)
             state["attempts"] = attempts
             self._save_state(state)
-
-            rid = self._repository_id(key, repo)
-            self._open_head(key, rid, repo, pr)
-            self._check_review_status(key, rid, repo, pr)
-            status, payload = self._http(
-                key, "POST", f"/v1/repositories/{rid}/pull-requests/{pr}/review", {})
+            try:
+                status, payload = self._requests(key, repo, pr)
+            finally:
+                # The call's requests may run up to its budget after admission:
+                # its record counts from its end, so the window covers them all.
+                attempts[-1] = max(now, self.clock())
+                self._save_state(state)
             body = payload if isinstance(payload, dict) else {}
             if status == 202 and body.get("accepted") is True:
-                observed = body.get("observed_head_sha")
                 return True, {"status": status, "accepted": True,
-                              "message": body.get("message"),
-                              "head_sha": observed if isinstance(observed, str) else None}
+                              "message": _text(body.get("message")),
+                              "head_sha": _text(body.get("observed_head_sha"))}
             err = body.get("error") if isinstance(body.get("error"), dict) else {}
+            # Strings only: the scrub matches the key in a string, not inside
+            # structured values JSON encodes with escapes.
             reply: dict[str, Any] = {"status": status, "accepted": False,
-                                     "code": err.get("code"), "message": err.get("message")}
+                                     "code": _text(err.get("code")),
+                                     "message": _text(err.get("message"))}
             if isinstance(err.get("retry_after"), (int, float)):
                 reply["retry_after"] = err["retry_after"]
             return False, reply
+
+    def _requests(self, key: str, repo: str, pr: int) -> tuple[int, Any]:
+        """The gates that ask CodeRabbit, then the review request itself."""
+        rid = self._repository_id(key, repo)
+        self._open_head(key, rid, repo, pr)
+        self._check_review_status(key, rid, repo, pr)
+        return self._http(key, "POST", f"/v1/repositories/{rid}/pull-requests/{pr}/review", {})
 
     # ---- output hygiene -------------------------------------------------------
 
@@ -544,6 +567,17 @@ def service_config(argv: list[str], environ: Mapping[str, str]) -> dict[str, Any
     state = environ.get("STATE_DIRECTORY", "")
     if not state.startswith("/") or ":" in state:
         sys.exit("coderabbit-broker: run it as a systemd unit with one StateDirectory=")
+    url = urllib.parse.urlsplit(args.api_url)
+    if url.scheme == "http":
+        try:
+            loopback = ipaddress.ip_address(url.hostname or "").is_loopback
+        except ValueError:
+            loopback = False
+        if not loopback:
+            sys.exit("coderabbit-broker: --api-url may use plain http only to a "
+                     "loopback address literal (a local fake); the key goes in a header")
+    elif url.scheme != "https" or not url.hostname:
+        sys.exit("coderabbit-broker: --api-url must be an https:// URL")
     for flag, value in (("--ca-file", args.ca_file), ("--key-file", args.key_file)):
         if not value.startswith("/"):
             sys.exit(f"coderabbit-broker: {flag} must be an absolute path")

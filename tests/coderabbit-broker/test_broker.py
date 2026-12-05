@@ -59,6 +59,7 @@ class FakeCodeRabbit:
         self.user_agents = []  # User-Agent of every request, in order
         self.redirect_to = None  # set -> every request answers 302 to this URL
         self.pr_delay = 0.0  # seconds the PR read takes
+        self.on_list = None  # called on every repository listing request
         self.before_post_reply = None  # called after the POST arrives, before the reply
         self.observed_head = None  # the 202's observed_head_sha; None -> the PR's head
         # CodeRabbit's review observation (GET .../review); None is `review: null`.
@@ -108,6 +109,8 @@ class FakeCodeRabbit:
                     return self._send(401, {"error": {"code": "unauthenticated",
                                                       "message": "bad key"}})
                 if parts.path == "/v1/repositories":
+                    if fake.on_list is not None:
+                        fake.on_list()
                     if "page_size" in parse_qs(parts.query):
                         # The live API answers 400 to this undocumented parameter.
                         return self._send(400, {"error": {"code": "invalid_request",
@@ -147,6 +150,8 @@ class FakeCodeRabbit:
                     return self._send(401, {"error": {"code": "unauthenticated",
                                                       "message": "bad key"}})
                 if fake.post_body is not None:
+                    if fake.before_post_reply is not None:
+                        fake.before_post_reply()
                     return self._send(fake.post_status, fake.post_body)
                 fake.review = {"status": "starting", "reason": None,
                                "target_commit_sha": fake.pr["head_sha"]}
@@ -394,6 +399,23 @@ class BrokerTest(unittest.TestCase):
         is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
         self.assertFalse(is_error, text)
 
+    def test_a_slow_call_counts_from_when_it_ends(self):
+        # A call that ends a window after it began still spent its requests late.
+        def slow_listing():
+            self.clock.t += cb.RATE_WINDOW_SEC + 1
+            self.fake.on_list = None
+        self.fake.on_list = slow_listing
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertFalse(is_error, text)
+        for n in range(cb.RATE_MAX - 1):
+            self.fake.pr["head_sha"] = f"{n:040x}"
+            is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+            self.assertFalse(is_error, text)
+        self.fake.pr["head_sha"] = HEAD2
+        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertIn("rate limit", text)
+
     def test_rate_limit_holds_across_broker_processes(self):
         for n in range(cb.RATE_MAX):
             self.fake.pr["head_sha"] = f"{n:040x}"
@@ -476,8 +498,11 @@ class BrokerTest(unittest.TestCase):
 
     def test_unreadable_review_status_refuses_without_post(self):
         for reply in ((503, {"error": {"code": "unavailable", "message": "later"}}),
-                      (200, {"head_sha": HEAD})):
+                      (200, {"head_sha": HEAD}),
+                      (200, {"review": None}),
+                      (200, {"head_sha": "not-a-sha", "review": None})):
             with self.subTest(reply=reply):
+                self.clock.t += cb.RATE_WINDOW_SEC + 1
                 self.fake.review_reply = reply
                 is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
                 self.assertTrue(is_error)
@@ -485,10 +510,12 @@ class BrokerTest(unittest.TestCase):
         self.assertEqual(self.fake.posts(), [])
 
     def test_unknown_review_status_refuses_without_post(self):
-        self._review("queued")
-        is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
-        self.assertTrue(is_error)
-        self.assertIn("queued", text)
+        for target in (HEAD, HEAD2):  # an unknown status means nothing, whatever its commit
+            with self.subTest(target=target):
+                self._review("queued", target=target)
+                is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+                self.assertTrue(is_error)
+                self.assertIn("queued", text)
         self.assertEqual(self.fake.posts(), [])
 
     def test_a_request_coderabbit_did_not_take_can_be_retried(self):
@@ -584,6 +611,27 @@ class BrokerTest(unittest.TestCase):
         self.assertTrue(is_error)
         self.assertLess(elapsed, 1.6, text)
 
+    def test_a_connect_that_ends_after_the_deadline_is_not_used(self):
+        # The watchdog fired while the connect was still running, so it cut nothing.
+        self._with_budget(1.0)
+        self.fake.drip_headers_sec = 0.05  # only the POST's reply drips
+        real = socket.socket.connect
+        connects = []
+
+        def late(sock, addr):
+            connects.append(addr)
+            if len(connects) == 4:  # list, PR, status, then the POST
+                time.sleep(max(0.0, self.broker._deadline - time.monotonic()) + 0.2)
+            return real(sock, addr)
+
+        with mock.patch.object(socket.socket, "connect", late):
+            started = time.monotonic()
+            is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+            elapsed = time.monotonic() - started
+        self.assertTrue(is_error)
+        self.assertEqual(len(connects), 4)
+        self.assertLess(elapsed, 2.0, text)
+
     def test_a_hung_resolver_does_not_outlast_the_budget(self):
         self._with_budget(0.5)
         real = socket.getaddrinfo
@@ -653,6 +701,18 @@ class BrokerTest(unittest.TestCase):
         for env in ({}, {"STATE_DIRECTORY": "relative"}, {"STATE_DIRECTORY": "/a:/b"}):
             with self.subTest(env=env), self.assertRaises(SystemExit):
                 cb.service_config(argv, env)
+
+    def test_plain_http_api_url_must_be_a_loopback_literal(self):
+        env = {"STATE_DIRECTORY": "/var/lib/coderabbit-broker"}
+        rest = ["--ca-file", "/nix/store/x-ca.crt", "--key-file", "/k"]
+        for url in ("http://api.coderabbit.ai", "http://localhost:9", "http://10.0.0.1:9",
+                    "ftp://127.0.0.1", "api.coderabbit.ai"):
+            with self.subTest(url=url), self.assertRaises(SystemExit):
+                cb.service_config(["--api-url", url] + rest, env)
+        for url in ("https://api.coderabbit.ai", "http://127.0.0.1:8080", "http://[::1]:8080"):
+            with self.subTest(url=url):
+                self.assertEqual(cb.service_config(["--api-url", url] + rest, env)["api_host"],
+                                 url)
 
     def test_service_refuses_incomplete_argv(self):
         env = {"STATE_DIRECTORY": "/var/lib/coderabbit-broker"}
@@ -745,8 +805,48 @@ class BrokerTest(unittest.TestCase):
         self.fake.post_body = {"error": {"code": "forbidden", "message": f"key {KEY} no seat"}}
         self.fake.before_post_reply = lambda: self.key_file.write_text("cr-" + "n3w" * 12)
         is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertEqual(self.key_file.read_text(), "cr-" + "n3w" * 12)  # it did rotate
         self.assertTrue(is_error)
         self.assertNotIn(KEY, text)
+
+    def test_a_key_inside_a_structured_error_field_is_never_echoed(self):
+        # A key JSON must escape (a quote) slips past a scrub of the encoded reply.
+        quoted = 'cr-"' + "q7" * 12
+        self.key_file.write_text(quoted + "\n")
+        self.fake.post_status = 403
+        self.fake.post_body = {"error": {"code": {"k": quoted}, "message": [quoted]}}
+        with mock.patch.dict(globals(), {"KEY": quoted}):
+            is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertNotIn(quoted, text)
+        self.assertNotIn(json.dumps(quoted)[1:-1], text)
+
+    def test_a_key_inside_a_structured_gate_error_is_never_echoed(self):
+        # The gates' error text quotes CodeRabbit's code and message; repr escapes a backslash.
+        slashed = "cr-\\" + "s9" * 12
+        self.key_file.write_text(slashed + "\n")
+        self.fake.review_reply = (403, {"error": {"code": {"k": slashed}, "message": [slashed]}})
+        with mock.patch.dict(globals(), {"KEY": slashed}):
+            is_error, text = self.call({"repo": "jonathanmoregard/claude-config", "pr": 7})
+        self.assertTrue(is_error)
+        self.assertIn("HTTP 403", text)
+        self.assertNotIn("s9s9s9", text)
+
+    def test_a_key_echoed_as_a_status_is_never_echoed(self):
+        slashed = "cr-\\" + "s9" * 12
+        self.key_file.write_text(slashed + "\n")
+        with mock.patch.dict(globals(), {"KEY": slashed}):
+            for where in ("review", "pr"):
+                with self.subTest(where=where):
+                    self.clock.t += cb.RATE_WINDOW_SEC + 1
+                    if where == "review":
+                        self._review(slashed)
+                    else:
+                        self.fake.pr["state"] = slashed
+                    is_error, text = self.call({"repo": "jonathanmoregard/claude-config",
+                                                "pr": 7})
+                    self.assertTrue(is_error)
+                    self.assertNotIn("s9s9s9", text)
 
     def test_key_cut_by_the_message_clip_is_still_redacted(self):
         self.fake.post_status = 403
