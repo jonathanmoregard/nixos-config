@@ -510,6 +510,8 @@ in
         # MCP: ticktick / calendly (aggregator + chief-of-staff surfaces)
         "api.ticktick.com"
         "ticktick.com"
+        # the direct ticktick http MCP server (claude-mcp-servers.nix)
+        "mcp.ticktick.com"
         "api.calendly.com"
         # nix substituters — a rebuild started from inside a session
         "cache.nixos.org"
