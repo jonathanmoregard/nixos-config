@@ -34,6 +34,11 @@ in
         command = "${pkgs.gdocs-review-mcp}/bin/gdocs-review-mcp";
         env.WORKSPACE_MCP_CREDENTIALS_DIR = "/home/jonathan/.google_workspace_mcp/credentials";
       };
+      # Direct, not the claude.ai connector: OAuth once via /mcp.
+      ticktick = {
+        type = "http";
+        url = "https://mcp.ticktick.com";
+      };
       git_broker = served "git-broker" 600000;
       klaffat-app-runner = served "klaffat-app-runner" 1900000;
       agent_e2e_broker = served "agent-e2e-broker" 3900000;
@@ -50,14 +55,12 @@ in
       [ python3 "${runtime}/scripts/dev-mcp/dispatch.py" ]
     ];
 
+    # Anthropic's own endpoint, kept allowed in case a built-in server (e.g.
+    # claude-artifacts) is served from it. claude.ai account connectors are off
+    # (disableClaudeAiConnectors in the policy); third-party connectors in use
+    # are registered above as plain http servers instead.
     connectorUrls = [
       "https://api.anthropic.com/v1/pages/mcp"
-      "https://mcp.airtable.com/mcp"
-      "https://mcp.ticktick.com"
-      "https://mcp.calendly.com"
-      "https://drivemcp.googleapis.com/mcp/v1"
-      "https://calendarmcp.googleapis.com/mcp/v1"
-      "https://gmailmcp.googleapis.com/mcp/v1"
     ];
   };
 }

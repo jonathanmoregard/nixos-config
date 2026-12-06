@@ -40,6 +40,7 @@ let
   checks = {
     noAssertionFails = failing good == [ ];
     onlyManagedAllowlist = policy.allowManagedMcpServersOnly == true;
+    claudeAiConnectorsDisabled = policy.disableClaudeAiConnectors == true;
     noServerName = lib.all (e: lib.attrNames e == [ "serverCommand" ] || lib.attrNames e == [ "serverUrl" ]) policy.allowedMcpServers;
     everyStdioArgvAllowed = lib.all (s: lib.elem ([ s.command ] ++ s.args) commands)
       (lib.filter (s: s.type == "stdio") (lib.attrValues servers));

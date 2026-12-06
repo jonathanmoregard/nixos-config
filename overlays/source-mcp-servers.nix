@@ -87,7 +87,7 @@ in
       server = "${gdocsVenv}/bin/workspace-mcp"
       os.execv(
           server,
-          [server, "--transport", "stdio", "--single-user", "--tools", "docs", "docs_preview", *sys.argv[1:]],
+          [server, "--transport", "stdio", "--single-user", "--tools", "docs", *sys.argv[1:]],
       )
     '';
     derivationArgs.passthru.venv = gdocsVenv;
