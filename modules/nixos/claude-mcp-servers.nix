@@ -30,10 +30,6 @@ in
         timeout = 600000;
       };
       reddit.command = "${pkgs.mcp-server-reddit}/bin/mcp-server-reddit";
-      gdocs-review = {
-        command = "${pkgs.gdocs-review-mcp}/bin/gdocs-review-mcp";
-        env.WORKSPACE_MCP_CREDENTIALS_DIR = "/home/jonathan/.google_workspace_mcp/credentials";
-      };
       # Direct, not the claude.ai connector: OAuth once via /mcp.
       ticktick = {
         type = "http";

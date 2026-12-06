@@ -175,10 +175,6 @@
       url = "github:jonathanmoregard/research-agent/27e41543775be5b8019bf3e928ab616b7a4da9bd";
       flake = false;
     };
-    gdocs-review-mcp-src = {
-      url = "github:jonathanmoregard/google_workspace_mcp/2d6136bef5c4fe693f8469cf9839b6892f1d8d38";
-      flake = false;
-    };
     # github-mux's server.py and its PEP 723 lock. The served checkout keeps
     # deploying the rest of claude-config; this rev only decides github-mux.
     claude-config-src = {
@@ -210,7 +206,7 @@
               tts-tool, substack-url-tool, prose-decorate, claude-desktop, voquill,
               codex-cli-nix,
               aggregator-src, pyproject-nix, uv2nix, pyproject-build-systems,
-              research-agent-src, gdocs-review-mcp-src, claude-config-src,
+              research-agent-src, claude-config-src,
               ... }:
   let
     linuxSystem = "x86_64-linux";
@@ -285,7 +281,7 @@
           inherit pyproject-nix uv2nix pyproject-build-systems;
         })
         (import ./overlays/source-mcp-servers.nix {
-          inherit pyproject-nix uv2nix pyproject-build-systems research-agent-src gdocs-review-mcp-src
+          inherit pyproject-nix uv2nix pyproject-build-systems research-agent-src
             claude-config-src;
         })
         claude-desktop.overlays.default
