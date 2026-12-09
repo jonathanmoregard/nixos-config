@@ -16,7 +16,10 @@
 # MEETILY_PULSE_SOURCE names a missing source and the app takes the default
 # mic instead, so recording never depends on the canceller. A canceller whose
 # source is gone (PipeWire restarted under it: the process lives on,
-# disconnected) is stopped and started again.
+# disconnected) or whose mic is gone (unplugged) is stopped and started again.
+# A default-mic lookup that fails keeps the canceller as it is: only a lookup
+# that names another mic moves it. The follower also ends, with its canceller,
+# when the launcher is gone (killed without running its traps).
 #
 # The canceller keeps its mic open (about 5% of one core).
 #   MEETILY_ECHO_CANCEL=0          off
@@ -29,14 +32,16 @@ source_name=${MEETILY_ECHO_CANCEL_SOURCE:-meetily-echo-cancel-source}
 source_desc=${MEETILY_ECHO_CANCEL_SOURCE:-Echo-cancelled mic (Meetily)}
 mics=${MEETILY_ECHO_CANCEL_MICS:-alsa_input.*}
 
+# The default mic's node name; fails when wpctl does (PipeWire busy or gone).
 default_mic() {
-  wpctl inspect @DEFAULT_AUDIO_SOURCE@ 2>/dev/null \
-    | sed -n 's/^[ *]*node\.name = "\(.*\)"$/\1/p' | head -n 1
+  local info
+  info=$(wpctl inspect @DEFAULT_AUDIO_SOURCE@ 2>/dev/null) || return 1
+  sed -n 's/^[ *]*node\.name = "\(.*\)"$/\1/p' <<<"$info" | head -n 1
 }
 
 # Runs in the background for the app's lifetime; see the header.
 follow_default_mic() {
-  local aec_pid="" conf="" mic="" want nodes _ retry_at=""
+  local aec_pid="" conf="" mic="" want nodes _ retry_at="" launcher=$$
   stop() {
     if [[ -n "$aec_pid" ]]; then kill "$aec_pid" 2>/dev/null || true; wait "$aec_pid" 2>/dev/null || true; fi
     if [[ -n "$conf" ]]; then rm -f "$conf"; fi
@@ -44,19 +49,21 @@ follow_default_mic() {
   }
   trap 'stop; exit 0' TERM INT HUP
   while :; do
-    want=$(default_mic || true)
-    # Our own source as the default: keep whatever runs now.
-    [[ "$want" == "$source_name" ]] && want=$mic
-    # shellcheck disable=SC2053 # $mics is a glob on purpose
-    [[ "$want" == $mics ]] || want=""
+    kill -0 "$launcher" 2>/dev/null || { stop; exit 0; }
     if [[ -n "$aec_pid" ]]; then
       if ! kill -0 "$aec_pid" 2>/dev/null; then
         stop
       else
         nodes=$(pw-cli ls Node 2>/dev/null || true)
-        [[ "$nodes" == *"\"$source_name\""* ]] || stop
+        [[ "$nodes" == *"\"$source_name\""* && "$nodes" == *"\"$mic\""* ]] || stop
       fi
     fi
+    # A failed lookup keeps whatever runs now (checked just above).
+    want=$(default_mic) || want=$mic
+    # Our own source as the default: keep whatever runs now.
+    [[ "$want" == "$source_name" ]] && want=$mic
+    # shellcheck disable=SC2053 # $mics is a glob on purpose
+    [[ "$want" == $mics ]] || want=""
     # A start that failed is tried again after a minute (a busy login, a
     # PipeWire restart), without a message each time.
     if [[ -n "$retry_at" && -z "$aec_pid" && "$want" == "$mic" ]] && ((SECONDS >= retry_at)); then mic=""; fi

@@ -8,8 +8,10 @@ matmul_*" errors that hide the cause. CI hit this on a busy 4-core runner;
 
 Here glslc is started with vfork (no copy of the generator's memory, which
 CI's fork refused with ENOMEM), a launch error is retried with backoff, and
-any shader that still fails ends the generator with exit 1 and glslc's
-message. Each vendored copy (llama.cpp, whisper.cpp) is patched.
+any shader that still fails (stderr output, or a glslc that exits nonzero or
+is killed, which upstream did not check) ends the generator with exit 1,
+glslc's message and its status. Each vendored copy (llama.cpp, whisper.cpp)
+is patched.
 
 usage: vulkan-shaders-gen-fail-loud.py VENDOR_DIR
 """
@@ -43,6 +45,26 @@ EDITS = [
     ("fail when retries run out",
      re.compile(r'(<< "Error executing command for " << name << ": " << e\.what\(\) << std::endl;)'),
      r"\1 _exit(1);"),
+    # Upstream discards glslc's exit status: a glslc killed by a signal (the
+    # OOM killer) writes nothing to stderr, so its shader counted as compiled.
+    # A nonzero status now goes to stderr_str, which fails the shader above.
+    ("fail on a glslc that exits nonzero (POSIX)",
+     re.compile(r"([ \t]*)waitpid\(pid, nullptr, 0\);"),
+     r"""\1int vk_status = 0;
+\1if (waitpid(pid, &vk_status, 0) < 0) {
+\1    stderr_str += "\\nwaitpid failed: " + std::string(strerror(errno));
+\1} else if (WIFSIGNALED(vk_status)) {
+\1    stderr_str += "\\nglslc killed by signal " + std::to_string(WTERMSIG(vk_status));
+\1} else if (WEXITSTATUS(vk_status) != 0) {
+\1    stderr_str += "\\nglslc exited with status " + std::to_string(WEXITSTATUS(vk_status));
+\1}"""),
+    ("fail on a glslc that exits nonzero (Windows)",
+     re.compile(r"([ \t]*)WaitForSingleObject\(pi\.hProcess, INFINITE\);"),
+     r"""\1WaitForSingleObject(pi.hProcess, INFINITE);
+\1DWORD vk_code = 0;
+\1if (!GetExitCodeProcess(pi.hProcess, &vk_code) || vk_code != 0) {
+\1    stderr_str += "\\nglslc exited with status " + std::to_string(vk_code);
+\1}"""),
 ]
 
 HEADERS = "#include <chrono>\n#include <thread>\n#include <unistd.h>\n"
