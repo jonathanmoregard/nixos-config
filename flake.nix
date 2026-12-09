@@ -165,14 +165,14 @@
     # are removed from the package (closure 2.3 -> 1.2 GiB); schema v8 drops
     # the vector tables on the first run after the deploy.
     aggregator-src = {
-      url = "github:jonathanmoregard/aggregator/990afd7b593f8aae7e719c7e0b5458da6874f935";
+      url = "github:jonathanmoregard/aggregator/71ac7421bc9f116750f7315ee4bf04234211d231";
       flake = false;
     };
 
     # Source-only MCP servers built by overlays/source-mcp-servers.nix. Same
     # bump rule as aggregator-src: edit the rev, then `nix flake lock`.
     research-agent-src = {
-      url = "github:jonathanmoregard/research-agent/2cdb1889a19a3c652e1cf10d7e1894b91d6ee118";
+      url = "github:jonathanmoregard/research-agent/27e41543775be5b8019bf3e928ab616b7a4da9bd";
       flake = false;
     };
     gdocs-review-mcp-src = {
@@ -394,6 +394,7 @@
         vm-listen-tools = mkLane ./tests/listen-tools.nix;
         vm-android-dev  = mkLane ./tests/android-dev.nix;
         vm-claude-egress = mkLane ./tests/claude-egress.nix;
+        vm-coderabbit-broker = mkLane ./tests/coderabbit-broker-vm.nix;
         vm-nix-gc       = mkLane ./tests/nix-gc.nix;
         vm-claude-settings-sync = mkLane ./tests/claude-settings-sync.nix;
         vm-claude-mcp-import = mkLane ./tests/claude-mcp-import.nix;
@@ -432,6 +433,18 @@
           pkgs = pkgsLinux;
           hostConfig = primaryConfig;
         };
+        # Not a VM lane: the CodeRabbit nudge broker's tool (owner, open PR,
+        # CodeRabbit's live review status, key scrubbing), called through an
+        # MCP client against a mocked CodeRabbit REST API
+        # (modules/nixos/coderabbit-broker). Seconds. The socket service and
+        # key isolation are vm-coderabbit-broker's.
+        coderabbit-broker = pkgsLinux.runCommand "coderabbit-broker-unit" {
+          nativeBuildInputs = [ (pkgsLinux.python3.withPackages (ps: [ ps.mcp ps.httpx ps.respx ])) ];
+        } ''
+          CODERABBIT_BROKER_SRC=${./modules/nixos/coderabbit-broker/server.py} \
+            python3 ${./tests/coderabbit-broker/test_broker.py} -v
+          touch $out
+        '';
         # Not a VM lane: runtime-invocation harness for the feature-vm
         # launcher (locked-by-default sandbox invariants). Seconds.
         feature-vm-ctl = import ./tests/feature-vm-ctl.nix { pkgs = pkgsLinux; };
