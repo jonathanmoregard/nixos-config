@@ -11,17 +11,19 @@ index 5f59cb9..4f0f4c9 100644
   "once_cell",
   "ort",
 diff --git a/docs/DEVELOPMENT_MAP.md b/docs/DEVELOPMENT_MAP.md
-index 47015f8..f88328e 100644
+index 47015f8..2435e64 100644
 --- a/docs/DEVELOPMENT_MAP.md
 +++ b/docs/DEVELOPMENT_MAP.md
-@@ -199,6 +199,16 @@ state for dialogs, including native activation events and stale-response guards.
+@@ -199,6 +199,18 @@ state for dialogs, including native activation events and stale-response guards.
  Live ASR and post-call ASR defaults are independent. Optional Whisper activation
  saves the **post-call** default; it must not replace the live Parakeet selection.
  
 +Whisper models come from `config.rs::WHISPER_MODEL_CATALOG` plus
 +`whisper_engine.rs::discover_custom_models`: any other `ggml-<name>.bin` in the
-+models directory (at least 1 MiB, ggml/GGUF header) is listed as `<name>`,
-+Available, in both `discover_models` and `discover_models_standalone`. This is
++models directory (at least 1 MiB, starting with the ggml header whisper.cpp
++loads, `lmgg` on disk) is listed as `<name>`, Available, in both
++`discover_models` and `discover_models_standalone`. GGUF files are not listed:
++whisper.cpp cannot load them. This is
 +how fine-tunes such as KB-Whisper (`ggml-kb-whisper-large.bin`) become
 +selectable; they have no download URL. Accuracy/speed labels for these are
 +inferred from the size word in the name. `custom_model_tests` and
@@ -32,7 +34,7 @@ index 47015f8..f88328e 100644
  
  ### October integration interfaces
 diff --git a/docs/LABS_MACWHISPER_FEATURES.md b/docs/LABS_MACWHISPER_FEATURES.md
-index d1e9e4f..d973ca4 100644
+index d1e9e4f..d75932f 100644
 --- a/docs/LABS_MACWHISPER_FEATURES.md
 +++ b/docs/LABS_MACWHISPER_FEATURES.md
 @@ -39,8 +39,9 @@ used:
@@ -47,7 +49,7 @@ index d1e9e4f..d973ca4 100644
  process-only detection still prompts. The frontend stores ownership only after
  a successful start and runs the usual stop/save workflow only for an owned
  recording. Enabling Labs meeting automation also enables the existing Detection
-@@ -50,10 +51,63 @@ The plan's proposal to bind the detected PID directly to per-app capture is not
+@@ -50,10 +51,72 @@ The plan's proposal to bind the detected PID directly to per-app capture is not
  used. Browser PIDs can contain unrelated tabs, and process capture settings are
  independently selected by the user. The detector does not yet meter WASAPI
  sessions or distinguish a muted live call from an idle app with an open media
@@ -71,14 +73,23 @@ index d1e9e4f..d973ca4 100644
 +browser holding the mic is a meeting only when an X11 window owned by the
 +stream's PID or one of its ancestors (Chrome captures in a child process) has a
 +meeting title per `browser_meeting_service`; the titles come from `xprop`, else
-+`wmctrl -lp`, and are only read when a browser holds the mic. That function is
-+shared with Windows and also recognizes Meet's in-call `Meet - abc-defg-hij`
-+title. These results carry `active_media = true`, so Labs automation applies
++`wmctrl -lp`, and are only read for a browser stream not yet tied to a call;
++when they cannot be read in time, such a stream is skipped that scan and the
++other detections stand. That function is shared with Windows and also
++recognizes Meet's in-call `Meet - abc-defg-hij` title. Once a browser call
++has been prompted for, a mic stream from the same browser process is that call
++whatever the windows say: it ends when the browser releases the mic, not when
++the title changes, and two services in one browser process end together.
++These results carry `active_media = true`, so Labs automation applies
 +on Linux too; without it the user gets a prompt.
 +
 +When `pw-dump` is not installed, Linux falls back to the old process-name
 +match. When it runs but fails, times out or prints malformed JSON, nothing is
-+detected. `DetectionTracker` owns prompt/end state: on Linux a mic detection
++known that scan: no call starts or ends, and no start dwell or end grace runs
++across it (calls already prompted for stay so). `DetectionTracker` owns
++prompt/end state and outlives a monitor restart; `meeting_call_live` asks it
++whether a call is still going, so a recording whose call ended before the
++recorder took the start is not started, or is stopped. On Linux a mic detection
 +must persist for `START_DWELL` (10 s, re-scanned when due rather than after a
 +full interval) before it prompts, so a short mic test stays silent; other
 +platforms use a zero dwell and keep their previous timing. The end grace is 10 s
@@ -407,10 +418,10 @@ index 10bd7ca..7c74318 100644
      validate_transcription_model_ready,
 diff --git a/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs b/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs
 new file mode 100644
-index 0000000..7ab0b68
+index 0000000..34226a3
 --- /dev/null
 +++ b/frontend/src-tauri/src/audio/transcription/openai_compatible_provider.rs
-@@ -0,0 +1,605 @@
+@@ -0,0 +1,633 @@
 +// audio/transcription/openai_compatible_provider.rs
 +//
 +// Live transcription through an OpenAI-compatible HTTP endpoint
@@ -484,6 +495,17 @@ index 0000000..7ab0b68
 +        Some(port) => format!("{}://{}:{}{}", url.scheme(), host, port, url.path()),
 +        None => format!("{}://{}{}", url.scheme(), host, url.path()),
 +    }
++}
++
++/// `message` without the values of `url`'s query, as sent or decoded: a
++/// server or proxy may quote the request URL in its error text.
++fn without_query_values(message: &str, url: &reqwest::Url) -> String {
++    let sent = url.query().unwrap_or_default().split('&').filter_map(|pair| pair.split_once('='));
++    let decoded = url.query_pairs().map(|(_, value)| value.into_owned());
++    sent.map(|(_, value)| value.to_string())
++        .chain(decoded)
++        .filter(|value| !value.is_empty())
++        .fold(message.to_string(), |message, value| message.replace(&value, "<redacted>"))
 +}
 +
 +/// A transcript config's `model` as it may appear in a log line: for the
@@ -618,7 +640,7 @@ index 0000000..7ab0b68
 +            .await
 +            .map_err(|e| failed(format!("could not read the reply: {}", e.without_url())))?;
 +        let text = parse_reply(status, &body).map_err(|e| match e {
-+            TranscriptionError::EngineFailed(message) => failed(message),
++            TranscriptionError::EngineFailed(message) => failed(without_query_values(&message, &self.endpoint)),
 +            other => other,
 +        })?;
 +        Ok(TranscriptResult {
@@ -933,6 +955,23 @@ index 0000000..7ab0b68
 +    }
 +
 +    #[tokio::test]
++    async fn error_replies_quoting_the_request_url_never_carry_its_query_values() {
++        // A server or proxy that quotes the request URI in its error text.
++        let (url, _server) = serve_once(
++            "403 Forbidden",
++            r#"{"error":{"message":"denied: POST /v1/audio/transcriptions?token=s3cr%2Bt&org=acme (decoded s3cr+t)"}}"#,
++        )
++        .await;
++        let provider = OpenAiCompatibleProvider::new(&format!("{url}?token=s3cr%2Bt&org=acme")).unwrap();
++        let err = provider.transcribe(vec![0.1; 1600], None, None).await.unwrap_err();
++        let TranscriptionError::EngineFailed(message) = err else { panic!("{err:?}") };
++        assert!(message.contains("403") && message.contains("denied: POST"), "{message}");
++        for value in ["s3cr%2Bt", "s3cr+t", "acme"] {
++            assert!(!message.contains(value), "{value} in {message}");
++        }
++    }
++
++    #[tokio::test]
 +    async fn transcribe_never_follows_a_redirect() {
 +        // A redirect would re-send the request elsewhere, the original URL
 +        // (query token included) in its Referer.
@@ -1070,10 +1109,18 @@ index 2c3fce4..9095d40 100644
                  .commit_from_file(path)?)
          };
 diff --git a/frontend/src-tauri/src/lib.rs b/frontend/src-tauri/src/lib.rs
-index a3203a2..fb3dd61 100644
+index a3203a2..ebd8e13 100644
 --- a/frontend/src-tauri/src/lib.rs
 +++ b/frontend/src-tauri/src/lib.rs
-@@ -908,6 +908,7 @@ pub fn run() {
+@@ -809,6 +809,7 @@ pub fn run() {
+             meeting_detection::set_meeting_detection_settings,
+             meeting_detection::start_meeting_detection,
+             meeting_detection::stop_meeting_detection,
++            meeting_detection::meeting_call_live,
+             diarization::diarization_models_available,
+             diarization::diarization_model_directory,
+             diarization::diarization_download_size,
+@@ -908,6 +909,7 @@ pub fn run() {
              notifications::commands::request_notification_permission,
              notifications::commands::show_notification,
              notifications::commands::show_simple_notification,
@@ -1082,7 +1129,7 @@ index a3203a2..fb3dd61 100644
              notifications::commands::is_dnd_active,
              notifications::commands::get_system_dnd_status,
 diff --git a/frontend/src-tauri/src/meeting_detection.rs b/frontend/src-tauri/src/meeting_detection.rs
-index ec40871..a47bd0c 100644
+index ec40871..42c89e5 100644
 --- a/frontend/src-tauri/src/meeting_detection.rs
 +++ b/frontend/src-tauri/src/meeting_detection.rs
 @@ -4,7 +4,14 @@
@@ -1101,7 +1148,18 @@ index ec40871..a47bd0c 100644
  //!
  //! Everything is user-configurable and persisted install-locally in
  //! `meeting_detection.json`: the poll interval, the list of app keywords to
-@@ -132,7 +139,8 @@ struct MeetingDetectedPayload {
+@@ -20,6 +27,10 @@ use tauri::{AppHandle, Emitter, Runtime};
+ static MONITOR_GENERATION: AtomicU64 = AtomicU64::new(0);
+ /// Current settings, shared with the running loop so changes apply live.
+ static SETTINGS: Mutex<Option<MeetingDetectionSettings>> = Mutex::new(None);
++/// The monitor's call tracker, `None` until the first scan with a snapshot.
++/// Kept here so a monitor restart keeps tracking the calls already prompted
++/// for, and so `meeting_call_live` can ask it.
++static TRACKER: Mutex<Option<DetectionTracker>> = Mutex::new(None);
+ 
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ pub struct MeetingDetectionSettings {
+@@ -132,7 +143,8 @@ struct MeetingDetectedPayload {
      process: String,
      /// Whether the user asked for a native notification too.
      notify: bool,
@@ -1111,7 +1169,7 @@ index ec40871..a47bd0c 100644
      active_media: bool,
  }
  
-@@ -148,19 +156,81 @@ fn is_self_process(name: &str) -> bool {
+@@ -148,19 +160,84 @@ fn is_self_process(name: &str) -> bool {
      n.contains("meetily") || n.contains("meetily-actually")
  }
  
@@ -1167,15 +1225,18 @@ index ec40871..a47bd0c 100644
 +
 +/// Scan the process list once and return every (non-ignored) meeting app
 +/// present, one entry per call. `None` when the scan got no snapshot (Linux:
-+/// `pw-dump` failed or timed out).
++/// `pw-dump` failed or timed out). `alerted` are the calls already prompted
++/// for (Linux: a browser holding the mic for one of them is still that call).
  ///
  /// On Windows, when CapabilityAccessManager reports mic/camera holders, we only
  /// alert if a *known* meeting app is among them. We never invent a name from a
  /// random exe (that produced the nonsense "Meetily meeting detected" toast when
  /// this app itself held the mic).
 -fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String, String, bool)> {
-+fn scan_for_meeting_apps(settings: &MeetingDetectionSettings) -> Option<Vec<Detection>> {
++fn scan_for_meeting_apps(settings: &MeetingDetectionSettings, alerted: &[Detection]) -> Option<Vec<Detection>> {
      use sysinfo::System;
++    #[cfg(not(target_os = "linux"))]
++    let _ = alerted;
  
      let mut sys = System::new_all();
      sys.refresh_all();
@@ -1183,7 +1244,7 @@ index ec40871..a47bd0c 100644
 +    // Linux: the PipeWire mic-holder signal is authoritative when available;
 +    // process names alone fire on idle Zoom in the tray.
 +    #[cfg(target_os = "linux")]
-+    match linux_scan(settings, &sys, &run_with_timeout) {
++    match linux_scan(settings, &sys, alerted, &run_with_timeout) {
 +        Ok(result) => return result,
 +        Err(error) => {
 +            static WARNED: std::sync::Once = std::sync::Once::new();
@@ -1196,7 +1257,7 @@ index ec40871..a47bd0c 100644
      let ignored: Vec<String> = settings
          .ignored_apps
          .iter()
-@@ -196,6 +266,8 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String,
+@@ -196,6 +273,8 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String,
              .any(|m| m == name || m.contains(stem) || stem.contains(m.trim_end_matches(".exe")))
      };
  
@@ -1205,7 +1266,7 @@ index ec40871..a47bd0c 100644
      // 1) Known meeting app that is actively using mic/camera (best signal).
      if !media_in_use.is_empty() {
          for process in sys.processes().values() {
-@@ -205,22 +277,17 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String,
+@@ -205,22 +284,17 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String,
              }
              #[cfg(windows)]
              if is_browser(&name) && browser_meeting_pids.contains(&process.pid().as_u32()) {
@@ -1233,7 +1294,7 @@ index ec40871..a47bd0c 100644
      }
  
      // 2) No CAM signal: process-name match only (macOS/Linux / older Windows).
-@@ -229,17 +296,20 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String,
+@@ -229,17 +303,20 @@ fn scan_for_meeting_app(settings: &MeetingDetectionSettings) -> Option<(String,
          if is_skipped(&name) {
              continue;
          }
@@ -1263,7 +1324,7 @@ index ec40871..a47bd0c 100644
  }
  
  /// Windows: executables currently holding microphone or webcam via
-@@ -324,11 +394,526 @@ fn windows_browser_meeting_pids() -> std::collections::HashSet<u32> {
+@@ -324,11 +401,565 @@ fn windows_browser_meeting_pids() -> std::collections::HashSet<u32> {
      matches
  }
  
@@ -1438,17 +1499,21 @@ index ec40871..a47bd0c 100644
 +
 +#[cfg(any(target_os = "linux", test))]
 +/// Meeting detection from a `pw-dump` snapshot: every call holding the mic,
-+/// empty when none does, `None` when the snapshot does not parse or a browser
-+/// holds the mic and the window list could not be read in time.
++/// empty when none does, `None` when the snapshot does not parse.
 +///
-+/// `parent_of` walks the process tree (Chrome captures in a child process of
-+/// the window owner); `window_titles` lists `(pid, title)` of visible windows
-+/// and is only called when a browser holds the mic.
++/// A browser stream in the process of a call in `alerted` (the calls already
++/// prompted for) is that call for as long as the browser holds the mic.
++/// Window titles only classify new browser streams: `window_titles` lists
++/// `(pid, title)` of visible windows, is only called when there is one, and
++/// when it cannot (`None`) those streams are skipped this scan. `parent_of`
++/// walks the process tree (Chrome captures in a child process of the window
++/// owner).
 +fn linux_mic_meetings(
 +    pw_dump_json: &str,
 +    settings: &MeetingDetectionSettings,
 +    self_pid: u32,
 +    parent_of: &dyn Fn(u32) -> Option<u32>,
++    alerted: &[Detection],
 +    window_titles: &mut dyn FnMut() -> Option<Vec<(u32, String)>>,
 +) -> Option<Vec<Detection>> {
 +    let holders = parse_pw_dump_mic_holders(pw_dump_json)?;
@@ -1478,20 +1543,27 @@ index ec40871..a47bd0c 100644
 +    let process_name = |h: &MicHolder| if h.binary.is_empty() { h.app_name.clone() } else { h.binary.clone() };
 +
 +    let mut found = Vec::new();
-+    let mut browsers: Vec<&MicHolder> = Vec::new();
++    let mut new_browsers: Vec<&MicHolder> = Vec::new();
 +    for holder in &candidates {
 +        let matches = |kw: &str| process_matches_keyword(&holder.binary, kw) || process_matches_keyword(&holder.app_name, kw);
 +        if let Some(kw) = keywords.iter().find(|kw| matches(kw)) {
 +            push_detection(&mut found, Detection::new(friendly_name(kw), process_name(holder), holder.evidence()));
 +        } else if BROWSER_KEYWORDS.iter().any(|kw| matches(kw)) {
-+            browsers.push(holder);
++            let process = process_name(holder);
++            let mut calls = alerted.iter().filter(|call| call.process == process).peekable();
++            if calls.peek().is_none() {
++                new_browsers.push(holder);
++            }
++            for call in calls {
++                push_detection(&mut found, Detection::new(call.app.clone(), process.clone(), holder.evidence()));
++            }
 +        }
 +    }
-+    if browsers.is_empty() {
++    if new_browsers.is_empty() {
 +        return Some(found);
 +    }
-+    let windows = window_titles()?;
-+    for holder in browsers {
++    let Some(windows) = window_titles() else { return Some(found) };
++    for holder in new_browsers {
 +        // Without a PID the stream cannot be tied to a window; stay silent.
 +        let Some(pid) = holder.pid else { continue };
 +        let mut lineage = vec![pid];
@@ -1641,6 +1713,7 @@ index ec40871..a47bd0c 100644
 +fn linux_scan(
 +    settings: &MeetingDetectionSettings,
 +    sys: &sysinfo::System,
++    alerted: &[Detection],
 +    run: RunHelper,
 +) -> std::io::Result<Option<Vec<Detection>>> {
 +    let json = match run("pw-dump", &[], std::time::Duration::from_secs(5))? {
@@ -1653,7 +1726,7 @@ index ec40871..a47bd0c 100644
 +            .map(|p| p.as_u32())
 +    };
 +    let mut window_titles = || x11_window_titles(run, std::time::Duration::from_secs(2));
-+    Ok(linux_mic_meetings(&json, settings, std::process::id(), &parent_of, &mut window_titles))
++    Ok(linux_mic_meetings(&json, settings, std::process::id(), &parent_of, alerted, &mut window_titles))
 +}
 +
 +
@@ -1782,6 +1855,26 @@ index ec40871..a47bd0c 100644
 +        events
 +    }
 +
++    /// A scan that got no snapshot. Nothing is known about any call, so no
++    /// timer runs across it: pending calls start their dwell over, and alerted
++    /// calls (which stay alerted) their end grace.
++    fn unknown_scan(&mut self) {
++        self.pending.clear();
++        for call in &mut self.alerted {
++            call.missing_since = None;
++        }
++    }
++
++    /// The call `app` in `process` was prompted for and has not ended.
++    fn is_alerted(&self, app: &str, process: &str) -> bool {
++        self.alerted.iter().any(|call| call.detection.app == app && call.detection.process == process)
++    }
++
++    /// The calls prompted for and not yet ended.
++    fn alerted_calls(&self) -> Vec<Detection> {
++        self.alerted.iter().map(|call| call.detection.clone()).collect()
++    }
++
 +    /// Time left before a pending mic detection may prompt, so the monitor
 +    /// can re-scan then instead of waiting a full poll interval.
 +    fn dwell_remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
@@ -1790,10 +1883,17 @@ index ec40871..a47bd0c 100644
 +            .map(|(_, since)| self.start_dwell.saturating_sub(now.duration_since(*since)))
 +            .min()
 +    }
++}
++
++/// Whether the call `app` in `process` is still going, from the monitor's
++/// tracker. Before the first scan with a snapshot (`None`) nothing is known,
++/// so every call counts as live.
++fn call_live(tracker: Option<&DetectionTracker>, app: &str, process: &str) -> bool {
++    tracker.map_or(true, |tracker| tracker.is_alerted(app, process))
  }
  
  /// Does a process name match a meeting-app keyword?
-@@ -376,7 +961,6 @@ mod tests {
+@@ -376,7 +1007,6 @@ mod tests {
          assert!(!process_matches_keyword("steamwebhelper.exe", "teams"));
      }
  
@@ -1801,7 +1901,7 @@ index ec40871..a47bd0c 100644
      #[test]
      fn browser_title_requires_meeting_context() {
          assert!(super::browser_title_is_meeting("Google Meet - Project Sync"));
-@@ -384,8 +968,782 @@ mod tests {
+@@ -384,8 +1014,911 @@ mod tests {
          assert!(!super::browser_title_is_meeting("Meetily documentation - Chrome"));
          assert!(!super::browser_title_is_meeting("Microsoft Teams home - Edge"));
      }
@@ -1823,8 +1923,8 @@ index ec40871..a47bd0c 100644
 +        assert!(!super::browser_title_is_meeting("Meet the team - abc-defg - Chromium"));
 +        assert!(!super::browser_title_is_meeting("Weekly notes abc-defg-hij - Firefox"));
 +    }
- }
- 
++}
++
 +/// Linux PipeWire mic-holder detection. Pure functions only: fixtures stand in
 +/// for `pw-dump`, the X11 window list and the process tree.
 +#[cfg(test)]
@@ -1879,7 +1979,15 @@ index ec40871..a47bd0c 100644
 +        settings: &MeetingDetectionSettings,
 +    ) -> Vec<Detection> {
 +        let mut titles = move || Some(windows.clone());
-+        linux_mic_meetings(json, settings, SELF_PID, parent_of, &mut titles).unwrap_or_default()
++        linux_mic_meetings(json, settings, SELF_PID, parent_of, &[], &mut titles).unwrap_or_default()
++    }
++
++    /// Every call detected while `alerted` are the calls already prompted for;
++    /// `windows` is `None` when the window list could not be read.
++    fn detect_tracked(json: &str, alerted: &[Detection], windows: Option<Vec<(u32, String)>>) -> Vec<Detection> {
++        let mut titles = move || windows.clone();
++        linux_mic_meetings(json, &MeetingDetectionSettings::default(), SELF_PID, &no_parent, alerted, &mut titles)
++            .expect("the snapshot parses")
 +    }
 +
 +    fn zoom_dump() -> String {
@@ -1966,6 +2074,66 @@ index ec40871..a47bd0c 100644
 +    fn browser_without_meeting_window_title_is_not_detected() {
 +        let windows = vec![(4242, "Voice memo recorder — Mozilla Firefox".to_string())];
 +        assert_eq!(detect(&firefox_dump(4242), windows), None);
++    }
++
++    fn meet(process: &str, evidence: Evidence) -> Detection {
++        Detection::new("Google Meet", process, evidence)
++    }
++
++    #[test]
++    fn an_alerted_browser_call_is_kept_while_the_browser_holds_the_mic() {
++        // The tab title changed (another tab in front): the mic stream is
++        // still the call that was prompted for.
++        let windows = vec![(4242, "Inbox - Mozilla Firefox".to_string())];
++        let alerted = [meet("firefox", Evidence::MicActive)];
++        assert_eq!(
++            detect_tracked(&firefox_dump(4242), &alerted, Some(windows)),
++            vec![meet("firefox", Evidence::MicActive)]
++        );
++    }
++
++    #[test]
++    fn an_alerted_browser_call_does_not_need_the_window_list() {
++        let alerted = [meet("firefox", Evidence::MicActive)];
++        let mut titles = || -> Option<Vec<(u32, String)>> { panic!("no new browser stream to classify") };
++        let found = linux_mic_meetings(
++            &firefox_dump(4242),
++            &MeetingDetectionSettings::default(),
++            SELF_PID,
++            &no_parent,
++            &alerted,
++            &mut titles,
++        );
++        assert_eq!(found, Some(vec![meet("firefox", Evidence::MicActive)]));
++    }
++
++    #[test]
++    fn an_alerted_browser_call_ends_when_the_browser_releases_the_mic() {
++        let alerted = [meet("firefox", Evidence::MicActive)];
++        assert_eq!(detect_tracked(&dump(vec![]), &alerted, None), vec![]);
++    }
++
++    #[test]
++    fn two_alerted_calls_in_one_browser_are_both_kept() {
++        let zoom_web = Detection::new("Zoom", "firefox", Evidence::MicActive);
++        let alerted = [meet("firefox", Evidence::MicActive), zoom_web.clone()];
++        assert_eq!(detect_tracked(&firefox_dump(4242), &alerted, None), alerted.to_vec());
++    }
++
++    #[test]
++    fn without_the_window_list_new_browser_calls_are_skipped_and_native_calls_kept() {
++        let mut objects: Vec<serde_json::Value> = serde_json::from_str(&firefox_dump(4242)).unwrap();
++        objects.push(zoom_stream());
++        assert_eq!(
++            detect_tracked(&dump(objects), &[], None),
++            vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]
++        );
++    }
++
++    #[test]
++    fn an_alerted_native_call_does_not_claim_a_browser_stream() {
++        let alerted = [Detection::new("Zoom", "zoom", Evidence::MicActive)];
++        assert_eq!(detect_tracked(&firefox_dump(4242), &alerted, Some(vec![])), vec![]);
 +    }
 +
 +    #[test]
@@ -2241,7 +2409,7 @@ index ec40871..a47bd0c 100644
 +/// The Linux scan with stand-ins for `pw-dump`, `xprop` and `wmctrl`.
 +#[cfg(all(test, target_os = "linux"))]
 +mod linux_scan_tests {
-+    use super::{linux_scan, x11_window_titles, Detection, MeetingDetectionSettings};
++    use super::{linux_scan, x11_window_titles, Detection, Evidence, MeetingDetectionSettings};
 +    use std::time::{Duration, Instant};
 +
 +    /// The scan when `pw-dump` printed `pw_dump` (`None`: it failed or timed out).
@@ -2251,7 +2419,7 @@ index ec40871..a47bd0c 100644
 +            assert_eq!(program, "pw-dump", "nothing else runs when no browser holds the mic");
 +            Ok(pw_dump.map(str::to_string))
 +        };
-+        linux_scan(&MeetingDetectionSettings::default(), &sys, &run).expect("pw-dump started")
++        linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).expect("pw-dump started")
 +    }
 +
 +    #[test]
@@ -2272,24 +2440,37 @@ index ec40871..a47bd0c 100644
 +    }
 +
 +    /// A browser holding the mic is a call only with a meeting window: when
-+    /// the window list could not be read in time, the scan knows nothing.
++    /// the window list could not be read in time, a new browser stream is
++    /// skipped, and the calls that need no window are still reported.
 +    #[test]
-+    fn a_browser_call_whose_windows_were_not_read_in_time_is_no_snapshot() {
-+        let firefox = serde_json::json!([{
-+            "id": 80,
-+            "type": "PipeWire:Interface:Node",
-+            "info": { "state": "running", "props": {
-+                "media.class": "Stream/Input/Audio",
-+                "application.name": "Firefox",
-+                "application.process.binary": "firefox",
-+                "application.process.id": 4242
-+            }}
-+        }])
++    fn a_browser_stream_whose_windows_were_not_read_in_time_is_skipped() {
++        let streams = serde_json::json!([
++            {
++                "id": 80,
++                "type": "PipeWire:Interface:Node",
++                "info": { "state": "running", "props": {
++                    "media.class": "Stream/Input/Audio",
++                    "application.name": "Firefox",
++                    "application.process.binary": "firefox",
++                    "application.process.id": 4242
++                }}
++            },
++            {
++                "id": 81,
++                "type": "PipeWire:Interface:Node",
++                "info": { "state": "running", "props": {
++                    "media.class": "Stream/Input/Audio",
++                    "application.name": "ZOOM VoiceEngine",
++                    "application.process.binary": "zoom",
++                    "application.process.id": 31337
++                }}
++            }
++        ])
 +        .to_string();
 +        let sys = sysinfo::System::new();
 +        let run = move |program: &str, args: &[&str], timeout: Duration| -> std::io::Result<Option<String>> {
 +            match (program, args.first().copied()) {
-+                ("pw-dump", _) => Ok(Some(firefox.clone())),
++                ("pw-dump", _) => Ok(Some(streams.clone())),
 +                ("xprop", Some("-root")) => Ok(Some("_NET_CLIENT_LIST(WINDOW): window id # 0x1, 0x2\n".into())),
 +                // The X server stops answering.
 +                _ => {
@@ -2298,8 +2479,8 @@ index ec40871..a47bd0c 100644
 +                }
 +            }
 +        };
-+        let scan = linux_scan(&MeetingDetectionSettings::default(), &sys, &run).unwrap();
-+        assert_eq!(scan, None);
++        let scan = linux_scan(&MeetingDetectionSettings::default(), &sys, &[], &run).unwrap();
++        assert_eq!(scan, Some(vec![Detection::new("Zoom", "zoom", Evidence::MicActive)]));
 +    }
 +
 +    #[test]
@@ -2336,8 +2517,8 @@ index ec40871..a47bd0c 100644
 +        let elapsed = started.elapsed();
 +        assert!(elapsed < budget * 3, "the lookup took {elapsed:?} on a {budget:?} budget");
 +    }
-+}
-+
+ }
+ 
 +/// Live checks against the running PipeWire and X11 session. Ignored by
 +/// default: they need `pw-dump`, `xprop` and a desktop session.
 +#[cfg(all(test, target_os = "linux"))]
@@ -2365,7 +2546,7 @@ index ec40871..a47bd0c 100644
 +/// Start dwell and end grace, independent of the platform scan.
 +#[cfg(test)]
 +mod tracker_tests {
-+    use super::{Detection, DetectionTracker, Evidence, TrackerEvent};
++    use super::{call_live, Detection, DetectionTracker, Evidence, TrackerEvent};
 +    use std::time::{Duration, Instant};
 +
 +    fn zoom(evidence: Evidence) -> Detection {
@@ -2559,6 +2740,54 @@ index ec40871..a47bd0c 100644
 +    }
 +
 +    #[test]
++    fn an_unknown_scan_does_not_carry_the_start_dwell() {
++        let t0 = Instant::now();
++        let mut t = tracker();
++        assert_eq!(t.observe(&[zoom(MicActive)], t0), vec![]);
++        t.unknown_scan();
++        // Seen at 0 s and 12 s with nothing known between: not 10 s of call.
++        assert_eq!(t.observe(&[zoom(MicActive)], t0 + secs(12)), vec![]);
++        assert_eq!(t.dwell_remaining(t0 + secs(12)), Some(secs(10)));
++    }
++
++    #[test]
++    fn an_unknown_scan_does_not_count_toward_the_end_grace() {
++        let t0 = Instant::now();
++        let mut t = DetectionTracker::new(Duration::ZERO, secs(10));
++        assert_eq!(t.observe(&[zoom(MicActive)], t0), detected(zoom(MicActive)));
++        assert_eq!(t.observe(&[], t0 + secs(1)), vec![]);
++        t.unknown_scan();
++        // Missed at 1 s and 12 s with nothing known between: the grace
++        // starts again at 12 s, and the call stays live meanwhile.
++        assert_eq!(t.observe(&[], t0 + secs(12)), vec![]);
++        assert!(t.is_alerted("Zoom", "zoom"));
++        assert_eq!(t.observe(&[], t0 + secs(21)), vec![]);
++        assert_eq!(t.observe(&[], t0 + secs(22)), vec![ended("Zoom", "zoom")]);
++    }
++
++    #[test]
++    fn a_call_is_live_from_its_prompt_until_it_ends() {
++        let t0 = Instant::now();
++        let mut t = DetectionTracker::new(secs(10), secs(10));
++        t.observe(&[zoom(MicActive)], t0);
++        assert!(!t.is_alerted("Zoom", "zoom"), "dwelling: not prompted yet");
++        t.observe(&[zoom(MicActive)], t0 + secs(10));
++        assert!(t.is_alerted("Zoom", "zoom"));
++        assert!(!t.is_alerted("Slack", "zoom"), "another app in the same process");
++        t.observe(&[], t0 + secs(15));
++        assert!(t.is_alerted("Zoom", "zoom"), "inside the end grace");
++        t.observe(&[], t0 + secs(25));
++        assert!(!t.is_alerted("Zoom", "zoom"), "ended");
++    }
++
++    #[test]
++    fn before_the_first_snapshot_every_call_counts_as_live() {
++        assert!(call_live(None, "Zoom", "zoom"));
++        let t = tracker();
++        assert!(!call_live(Some(&t), "Zoom", "zoom"));
++    }
++
++    #[test]
 +    fn two_calls_at_once_are_both_prompted_and_kept() {
 +        let t0 = Instant::now();
 +        let mut t = DetectionTracker::new(Duration::ZERO, secs(10));
@@ -2584,7 +2813,7 @@ index ec40871..a47bd0c 100644
  /// Start (or restart) the background monitor with the given settings.
  fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
      // A generation token prevents an old sleeping loop from reviving after a restart.
-@@ -404,10 +1762,8 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
+@@ -404,10 +1937,6 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
  
      tauri::async_runtime::spawn(async move {
          log::info!("🔍 Meeting detection monitor started");
@@ -2592,17 +2821,16 @@ index ec40871..a47bd0c 100644
 -        // so we prompt once per meeting rather than every tick.
 -        let mut alerted: Option<(String, String, bool)> = None;
 -        let mut missing_since: Option<std::time::Instant> = None;
-+        // Prompts once per meeting rather than every tick (see DetectionTracker).
-+        let mut tracker = DetectionTracker::for_monitor();
  
          // Give the loop a moment before the first heavy scan.
          tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-@@ -422,48 +1778,44 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
+@@ -422,48 +1951,57 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
              }
  
              let scan_settings = current.clone();
 -            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_app(&scan_settings)).await {
-+            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_apps(&scan_settings)).await {
++            let alerted = TRACKER.lock().unwrap().as_ref().map(DetectionTracker::alerted_calls).unwrap_or_default();
++            let scan = match tokio::task::spawn_blocking(move || scan_for_meeting_apps(&scan_settings, &alerted)).await {
                  Ok(scan) => scan,
                  Err(error) => { log::warn!("Meeting detection scan failed: {error}"); None }
              };
@@ -2612,17 +2840,29 @@ index ec40871..a47bd0c 100644
 -            let scan = match (alerted.as_ref(), scan) {
 -                (Some((_, process, true)), Some((_, candidate, false))) if process == &candidate => None,
 -                (_, other) => other,
--            };
++            let now = std::time::Instant::now();
++            // Prompts once per meeting rather than every tick (see
++            // DetectionTracker). A scan without a snapshot says nothing about
++            // any call: it neither starts nor ends one.
++            let (events, dwell_remaining) = {
++                let mut tracker = TRACKER.lock().unwrap();
++                let events = match scan {
++                    Some(scan) => tracker.get_or_insert_with(DetectionTracker::for_monitor).observe(&scan, now),
++                    None => {
++                        if let Some(tracker) = tracker.as_mut() {
++                            tracker.unknown_scan();
++                        }
++                        Vec::new()
++                    }
++                };
++                (events, tracker.as_ref().and_then(|tracker| tracker.dwell_remaining(now)))
+             };
 -            match scan {
 -                Some((friendly, process, active_media)) => {
 -                    missing_since = None;
 -                    if alerted.as_ref() != Some(&(friendly.clone(), process.clone(), active_media)) {
 -                        alerted = Some((friendly.clone(), process.clone(), active_media));
 -                        log::info!("🔔 Meeting app detected: {} ({})", friendly, process);
-+            let now = std::time::Instant::now();
-+            // A scan without a snapshot says nothing about any call: it must
-+            // not count toward a call's end (and so stop its recording).
-+            let events = scan.map(|scan| tracker.observe(&scan, now)).unwrap_or_default();
 +            for event in events {
 +                match event {
 +                    TrackerEvent::Detected(detection) => {
@@ -2661,13 +2901,27 @@ index ec40871..a47bd0c 100644
 +            // While a mic detection is dwelling, re-check when the dwell is due
 +            // instead of a full poll interval later.
 +            let interval = std::time::Duration::from_secs(current.interval_secs.clamp(3, 3600));
-+            let sleep = tracker
-+                .dwell_remaining(now)
++            let sleep = dwell_remaining
 +                .map_or(interval, |remaining| remaining.clamp(std::time::Duration::from_secs(1), interval));
 +            tokio::time::sleep(sleep).await;
          }
  
          log::info!("🔍 Meeting detection monitor stopped");
+@@ -524,6 +2062,14 @@ pub async fn start_meeting_detection<R: Runtime>(app: AppHandle<R>) -> Result<()
+     Ok(())
+ }
+ 
++/// Whether the detected call `app` in `process` is still going: prompted for
++/// and not ended. A recording started for a call asks this, so a call that
++/// ended before its recording was tied to it is not recorded.
++#[tauri::command]
++pub async fn meeting_call_live(app: String, process: String) -> Result<bool, String> {
++    Ok(call_live(TRACKER.lock().unwrap().as_ref(), &app, &process))
++}
++
+ /// Manually stop the monitor.
+ #[tauri::command]
+ pub async fn stop_meeting_detection() -> Result<(), String> {
 diff --git a/frontend/src-tauri/src/notifications/commands.rs b/frontend/src-tauri/src/notifications/commands.rs
 index 0b6eb3a..e98d3c3 100644
 --- a/frontend/src-tauri/src/notifications/commands.rs
@@ -3246,16 +3500,15 @@ index 0fb8f96..c5b5d8d 100644
 +    }
 +}
 diff --git a/frontend/src/app/layout.tsx b/frontend/src/app/layout.tsx
-index 2ea5712..7adeba1 100644
+index 2ea5712..52c7143 100644
 --- a/frontend/src/app/layout.tsx
 +++ b/frontend/src/app/layout.tsx
-@@ -30,7 +30,14 @@ import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcess
+@@ -30,7 +30,13 @@ import { RecordingPostProcessingProvider } from '@/contexts/RecordingPostProcess
  import { ImportDialogProvider } from '@/contexts/ImportDialogContext'
  import { isAudioExtension, getAudioFormatsDisplayList } from '@/constants/audioFormats'
  import { loadLabsPreferences } from '@/lib/labs'
 -import { automatedRecording, endAutomatedRecording, markAutomatedStart } from '@/lib/meeting-automation'
 +import {
-+  AUTOMATED_CALL_ENDED_EVENT,
 +  automatedCallEnded,
 +  endAutomatedRecording,
 +  markAutomatedStart,
@@ -3265,7 +3518,7 @@ index 2ea5712..7adeba1 100644
  import { getPendingCrashReport, type PendingCrashReport } from '@/services/crashReportService'
  import { WorkspaceProvider } from '@/contexts/WorkspaceContext'
  import { RouteWarmup } from '@/components/RouteWarmup'
-@@ -46,6 +53,10 @@ if (process.env.NODE_ENV === 'development' && typeof window !== 'undefined' && !
+@@ -46,6 +52,10 @@ if (process.env.NODE_ENV === 'development' && typeof window !== 'undefined' && !
    require('@/dev/preview').installPreviewMocks()
  }
  
@@ -3276,7 +3529,7 @@ index 2ea5712..7adeba1 100644
  // Dynamically import heavy dialogs and onboarding wizard so app/layout.js stays lightweight
  // and cold-compiles quickly without timing out on slow startup or high CPU load.
  const OnboardingFlow = dynamic(
-@@ -300,28 +311,33 @@ export default function RootLayout({
+@@ -300,28 +310,33 @@ export default function RootLayout({
    }, [startupResolved, startupError, pendingCrashReport]);
  
    // Meeting Detection: prompt to start recording when a meeting app is detected.
@@ -3323,7 +3576,7 @@ index 2ea5712..7adeba1 100644
            void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
              if (state.is_recording) return;
              markAutomatedStart({ app, process });
-@@ -330,41 +346,48 @@ export default function RootLayout({
+@@ -330,41 +345,48 @@ export default function RootLayout({
            return;
          }
  
@@ -3390,7 +3643,7 @@ index 2ea5712..7adeba1 100644
        void invoke<{ is_recording?: boolean }>('get_recording_state').then((state) => {
          if (!state.is_recording) {
            endAutomatedRecording();
-@@ -373,12 +396,21 @@ export default function RootLayout({
+@@ -373,6 +395,11 @@ export default function RootLayout({
          toast(`${call.app} call ended`, { description: 'Meeting automation is stopping and saving the recording.' });
          requestRecordingStop((href) => router.push(href));
        }).catch((error) => console.error('Could not check recording state for meeting automation:', error));
@@ -3400,18 +3653,8 @@ index 2ea5712..7adeba1 100644
 +      const call = automatedCallEnded(event.payload);
 +      if (call) stopForEndedCall(call);
      });
-+    // A call that ended while its recording was still starting (useRecordingStart).
-+    const onEndedWhileStarting = (event: Event) => stopForEndedCall((event as CustomEvent<AutomatedCall>).detail);
-+    window.addEventListener(AUTOMATED_CALL_ENDED_EVENT, onEndedWhileStarting);
  
      return () => {
-       unlisten.then((fn) => fn());
-       unlistenStart.then((fn) => fn());
-       unlistenEnd.then((fn) => fn());
-+      window.removeEventListener(AUTOMATED_CALL_ENDED_EVENT, onEndedWhileStarting);
-     };
-   }, [showOnboarding, startupResolved, startupError, pendingCrashReport, isMinibar, router, recordingNoticeAcknowledged]);
- 
 diff --git a/frontend/src/components/LabsSettings.tsx b/frontend/src/components/LabsSettings.tsx
 index 5f774cf..11e121c 100644
 --- a/frontend/src/components/LabsSettings.tsx
@@ -3825,19 +4068,21 @@ index 60c48a5..704adea 100644
                              autoSave={false}
                          />
 diff --git a/frontend/src/hooks/useRecordingStart.ts b/frontend/src/hooks/useRecordingStart.ts
-index 2cb9c22..d2f35fd 100644
+index 2cb9c22..c5e3c95 100644
 --- a/frontend/src/hooks/useRecordingStart.ts
 +++ b/frontend/src/hooks/useRecordingStart.ts
-@@ -9,11 +9,18 @@ import { recordingService } from '@/services/recordingService';
+@@ -8,12 +8,19 @@ import { useRecordingState, RecordingStatus } from '@/contexts/RecordingStateCon
+ import { recordingService } from '@/services/recordingService';
  import { readPendingGroup } from '@/lib/groups';
  import { automaticTitle, beginLiveSession } from '@/lib/live-session';
- import { AUTO_START_KEY, START_RECORDING_EVENT } from '@/lib/recording-launch';
+-import { AUTO_START_KEY, START_RECORDING_EVENT } from '@/lib/recording-launch';
 -import { beginAutomatedRecording, endAutomatedRecording, takeAutomatedStart } from '@/lib/meeting-automation';
++import { AUTO_START_KEY, START_RECORDING_EVENT, STOP_RECORDING_EVENT } from '@/lib/recording-launch';
 +import {
-+  AUTOMATED_CALL_ENDED_EVENT,
 +  beginAutomatedRecording,
 +  endAutomatedRecording,
 +  takeAutomatedStart,
++  type AutomatedCall,
 +} from '@/lib/meeting-automation';
 +import { loadLabsPreferences } from '@/lib/labs';
  import Analytics from '@/lib/analytics';
@@ -3848,7 +4093,22 @@ index 2cb9c22..d2f35fd 100644
  
  interface UseRecordingStartReturn {
    handleRecordingStart: () => Promise<void>;
-@@ -65,6 +72,8 @@ export function useRecordingStart(
+@@ -22,6 +29,14 @@ interface UseRecordingStartReturn {
+ 
+ type StartSource = 'home_page' | 'sidebar_auto' | 'sidebar_direct';
+ 
++/**
++ * Whether the detector still tracks this call (prompted for, not ended). An
++ * unanswered query counts as live, like the detector before its first scan.
++ */
++function meetingCallLive(call: AutomatedCall): Promise<boolean> {
++  return invoke<boolean>('meeting_call_live', { app: call.app, process: call.process }).catch(() => true);
++}
++
+ /**
+  * Starts recordings, from the record button, from the sidebar or a group
+  * (auto-start after navigating here), and from the tray or a detected
+@@ -65,6 +80,8 @@ export function useRecordingStart(
        return false;
      }
      const provider = (transcriptModelConfig?.provider || 'parakeet').toLowerCase();
@@ -3857,21 +4117,36 @@ index 2cb9c22..d2f35fd 100644
      const preferParakeet = provider === 'parakeet' || provider.includes('parakeet');
  
      try {
-@@ -183,12 +192,17 @@ export function useRecordingStart(
+@@ -153,6 +170,10 @@ export function useRecordingStart(
+     // from the record button is the user's own and is never stopped for them.
+     const automated = takeAutomatedStart();
+     const call = source === 'home_page' ? null : automated;
++    if (call && !(await meetingCallLive(call))) {
++      console.log(`[Recording] Not starting: the ${call.app} call it was for has ended`);
++      return false;
++    }
+     // Readying the model can take several seconds (it loads a large model
+     // into memory), so say so from the first step.
+     setStatus(RecordingStatus.STARTING, 'Preparing transcription model…');
+@@ -183,12 +204,22 @@ export function useRecordingStart(
        markRecordingStarted(startedAt);
        Analytics.trackButtonClick('start_recording', source);
        if (call) {
--        beginAutomatedRecording(call);
++        // Tied to the call first, then asked: a call ending after this point
++        // finds the recording through meeting-ended; one that ended during
++        // setup is no longer live.
+         beginAutomatedRecording(call);
 -        toast(`Recording your ${call.app} call`, {
 -          description: 'Meeting automation started it, and stops and saves it when the call ends.',
 -          duration: 10000,
 -          action: { label: "Don't stop it", onClick: () => endAutomatedRecording() },
 -        });
-+        if (beginAutomatedRecording(call)) {
-+          // The call ended during setup, before this recording was its own:
-+          // stop it now, as its meeting-ended would have.
-+          window.dispatchEvent(new CustomEvent(AUTOMATED_CALL_ENDED_EVENT, { detail: call }));
-+        } else if (loadLabsPreferences().meetingAutoStop) {
++        const live = await meetingCallLive(call);
++        if (!live && loadLabsPreferences().meetingAutoStop) {
++          // Stop it now, as its meeting-ended would have (this page is the recorder).
++          toast(`${call.app} call ended`, { description: 'Meeting automation is stopping and saving the recording.' });
++          window.dispatchEvent(new CustomEvent(STOP_RECORDING_EVENT));
++        } else if (live && loadLabsPreferences().meetingAutoStop) {
 +          toast(`Recording your ${call.app} call`, {
 +            description: 'It stops and saves when the call ends.',
 +            duration: 10000,
@@ -3935,10 +4210,10 @@ index 2ebe18e..2b67780 100644
        Object.entries(defaultLabsPreferences).map(([name, fallback]) =>
          [name, typeof saved[name] === 'boolean' ? saved[name] : fallback],
 diff --git a/frontend/src/lib/meeting-automation.ts b/frontend/src/lib/meeting-automation.ts
-index 738b3cb..c99f3b4 100644
+index 738b3cb..8f18540 100644
 --- a/frontend/src/lib/meeting-automation.ts
 +++ b/frontend/src/lib/meeting-automation.ts
-@@ -1,8 +1,8 @@
+@@ -1,12 +1,14 @@
  /**
 - * Labs meeting automation. When meeting detection sees a call using the
 - * microphone or camera, a recording starts; when that call ends, the
@@ -3951,19 +4226,14 @@ index 738b3cb..c99f3b4 100644
   *
   * The recorder owns the start and stop sequences, so the hand-off between the
   * detection events (in the root layout) and the recorder goes through
-@@ -11,7 +11,11 @@
+- * sessionStorage, which survives the page change to the recorder.
++ * sessionStorage, which survives the page change to the recorder. Whether the
++ * call is still going is the detector's to say (`meeting_call_live`), so a
++ * call that ends during the hand-off is not tracked here.
+  */
  
  const PENDING_KEY = 'labsAutoStartPending';
- const ACTIVE_KEY = 'labsAutoRecordingProcess';
-+/** The call whose recording is starting (taken, not yet begun), and whether it ended meanwhile. */
-+const STARTING_KEY = 'labsAutoStartStarting';
- export const AUTOMATION_CHANGED_EVENT = 'meetily-automation-changed';
-+/** Its call ended while its recording was starting; `detail` is the call. */
-+export const AUTOMATED_CALL_ENDED_EVENT = 'meetily-automated-call-ended';
- 
- /** A start request older than this was not picked up and is ignored. */
- const PENDING_TTL_MS = 60_000;
-@@ -23,6 +27,15 @@ export interface AutomatedCall {
+@@ -23,6 +25,15 @@ export interface AutomatedCall {
    process: string;
  }
  
@@ -3979,69 +4249,22 @@ index 738b3cb..c99f3b4 100644
  function read(key: string): string | null {
    try {
      return sessionStorage.getItem(key);
-@@ -64,6 +77,12 @@ export function markAutomatedStart(call: AutomatedCall) {
-  * whatever happens, so a later manual start is never mistaken for it.
-  */
- export function takeAutomatedStart(): AutomatedCall | null {
-+  const call = takePending();
-+  writeKey(STARTING_KEY, call ? JSON.stringify(call) : null);
-+  return call;
-+}
-+
-+function takePending(): AutomatedCall | null {
-   const value = read(PENDING_KEY);
-   writeKey(PENDING_KEY, null);
-   if (!value) return null;
-@@ -76,10 +95,39 @@ export function takeAutomatedStart(): AutomatedCall | null {
-   return parse(value);
+@@ -82,6 +93,15 @@ export function beginAutomatedRecording(call: AutomatedCall) {
+   window.dispatchEvent(new Event(AUTOMATION_CHANGED_EVENT));
  }
  
--/** The recording now running was started for this call. */
--export function beginAutomatedRecording(call: AutomatedCall) {
-+/**
-+ * The recording now running was started for this call. Returns true when
-+ * the call ended while the recording was starting: no `meeting-ended` will
-+ * come for it, so the caller stops the recording as that event would have.
-+ */
-+export function beginAutomatedRecording(call: AutomatedCall): boolean {
-+  const starting = read(STARTING_KEY);
-+  writeKey(STARTING_KEY, null);
-   writeKey(ACTIVE_KEY, JSON.stringify(call));
-   window.dispatchEvent(new Event(AUTOMATION_CHANGED_EVENT));
-+  const started = parse(starting);
-+  return started !== null && sameCall(started, call) && endedMark(starting);
-+}
-+
-+function endedMark(value: string | null): boolean {
-+  try {
-+    return (JSON.parse(value ?? '{}') as { ended?: unknown }).ended === true;
-+  } catch {
-+    return false;
-+  }
-+}
-+
 +/**
 + * Detection reports `ended` as over. Returns the call whose recording
-+ * automation should stop now, or null. A call whose recording is still
-+ * starting is noted, so beginAutomatedRecording reports it.
++ * automation should stop now, or null.
 + */
 +export function automatedCallEnded(ended: AutomatedCall): AutomatedCall | null {
 +  const active = automatedRecording();
-+  if (active && sameCall(active, ended)) return active;
-+  const starting = parse(read(STARTING_KEY));
-+  if (starting && sameCall(starting, ended)) writeKey(STARTING_KEY, JSON.stringify({ ...starting, ended: true }));
-+  return null;
- }
- 
++  return active && sameCall(active, ended) ? active : null;
++}
++
  /** The call the running recording stops with, if automation started it. */
-@@ -89,6 +137,7 @@ export function automatedRecording(): AutomatedCall | null {
- 
- /** Recording stopped, or the user chose to keep it going after the call. */
- export function endAutomatedRecording() {
-+  writeKey(STARTING_KEY, null);
-   if (read(ACTIVE_KEY) === null && read(PENDING_KEY) === null) return;
-   writeKey(ACTIVE_KEY, null);
-   writeKey(PENDING_KEY, null);
+ export function automatedRecording(): AutomatedCall | null {
+   return parse(read(ACTIVE_KEY));
 diff --git a/frontend/src/lib/meeting-prompts.ts b/frontend/src/lib/meeting-prompts.ts
 new file mode 100644
 index 0000000..ab97bf9
@@ -4251,7 +4474,7 @@ index 0000000..0e29e02
 +  });
 +});
 diff --git a/frontend/tests/lib/meeting-automation.test.ts b/frontend/tests/lib/meeting-automation.test.ts
-index cc9df2f..e0aa784 100644
+index cc9df2f..dbe3bd0 100644
 --- a/frontend/tests/lib/meeting-automation.test.ts
 +++ b/frontend/tests/lib/meeting-automation.test.ts
 @@ -15,6 +15,7 @@ Object.assign(globalThis, {
@@ -4272,7 +4495,7 @@ index cc9df2f..e0aa784 100644
  
  describe('meeting automation hand-off', () => {
    beforeEach(() => {
-@@ -55,6 +59,39 @@ describe('meeting automation hand-off', () => {
+@@ -55,6 +59,13 @@ describe('meeting automation hand-off', () => {
      assert.deepEqual(automatedRecording(), { app: 'Teams.exe', process: 'Teams.exe' });
    });
  
@@ -4281,32 +4504,6 @@ index cc9df2f..e0aa784 100644
 +    assert.equal(automatedCallEnded(slack), null);
 +    assert.deepEqual(automatedRecording(), teams);
 +    assert.deepEqual(automatedCallEnded(teams), teams);
-+  });
-+
-+  test('a call that ends while its recording is starting is reported when the recording begins', () => {
-+    markAutomatedStart(zoom);
-+    assert.deepEqual(takeAutomatedStart(), zoom);
-+    // The call ends during model preparation: no recording owns it yet.
-+    assert.equal(automatedCallEnded(zoom), null);
-+    assert.equal(beginAutomatedRecording(zoom), true);
-+    assert.deepEqual(automatedRecording(), zoom);
-+  });
-+
-+  test('a recording whose call is still going begins normally', () => {
-+    markAutomatedStart(teams);
-+    takeAutomatedStart();
-+    automatedCallEnded(slack);
-+    assert.equal(beginAutomatedRecording(teams), false);
-+  });
-+
-+  test('a call that ended before an earlier start does not mark the next one', () => {
-+    markAutomatedStart(zoom);
-+    takeAutomatedStart();
-+    automatedCallEnded(zoom);
-+    endAutomatedRecording(); // that start failed
-+    markAutomatedStart(zoom);
-+    takeAutomatedStart();
-+    assert.equal(beginAutomatedRecording(zoom), false);
 +  });
 +
    test('ending with nothing running announces nothing', () => {

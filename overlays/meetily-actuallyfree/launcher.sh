@@ -48,14 +48,17 @@ follow_default_mic() {
     aec_pid="" conf="" mic=""
   }
   trap 'stop; exit 0' TERM INT HUP
+  trap stop EXIT
   while :; do
     kill -0 "$launcher" 2>/dev/null || { stop; exit 0; }
     if [[ -n "$aec_pid" ]]; then
       if ! kill -0 "$aec_pid" 2>/dev/null; then
         stop
       else
-        nodes=$(pw-cli ls Node 2>/dev/null || true)
-        [[ "$nodes" == *"\"$source_name\""* && "$nodes" == *"\"$mic\""* ]] || stop
+        # A listing that fails proves nothing: only one lacking a node stops it.
+        if nodes=$(pw-cli ls Node 2>/dev/null); then
+          [[ "$nodes" == *"\"$source_name\""* && "$nodes" == *"\"$mic\""* ]] || stop
+        fi
       fi
     fi
     # A failed lookup keeps whatever runs now (checked just above).
@@ -73,7 +76,8 @@ follow_default_mic() {
       stop
       if [[ -n "$want" ]]; then
         conf=$(mktemp --tmpdir meetily-echo-cancel.XXXXXX.conf)
-        cat >"$conf" <<CONF
+        # A config that cannot be written is a failed start (below).
+        cat >"$conf" <<CONF || { rm -f "$conf"; conf=""; }
 context.properties = { log.level = 2 }
 context.spa-libs = {
   audio.convert.* = audioconvert/libspa-audioconvert
@@ -102,25 +106,26 @@ context.modules = [
   }
 ]
 CONF
-        pipewire -c "$conf" >/dev/null 2>&1 &
-        aec_pid=$! mic=$want
-        for _ in $(seq 30); do
-          nodes=$(pw-cli ls Node 2>/dev/null || true)
-          [[ "$nodes" == *"\"$source_name\""* ]] && break
-          kill -0 "$aec_pid" 2>/dev/null || break
-          sleep 0.1
-        done
+        nodes=""
+        if [[ -n "$conf" ]]; then
+          pipewire -c "$conf" >/dev/null 2>&1 &
+          aec_pid=$!
+          for _ in $(seq 30); do
+            nodes=$(pw-cli ls Node 2>/dev/null || true)
+            [[ "$nodes" == *"\"$source_name\""* ]] && break
+            kill -0 "$aec_pid" 2>/dev/null || break
+            sleep 0.1
+          done
+        fi
         if [[ "$nodes" != *"\"$source_name\""* ]]; then
           if [[ -z "$retrying" ]]; then
             echo "meetily: echo cancellation did not start for $want; the app records the plain mic, retrying every minute" >&2
           fi
-          # Keep $mic: retried in a minute, or at once when the default changes.
+          # Retried in a minute, or at once when the default changes.
           retry_at=$((SECONDS + 60))
-          kill "$aec_pid" 2>/dev/null || true
-          wait "$aec_pid" 2>/dev/null || true
-          rm -f "$conf"
-          aec_pid="" conf=""
+          stop
         fi
+        mic=$want
       fi
     fi
     sleep 2 &
