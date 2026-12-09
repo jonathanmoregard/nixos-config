@@ -10,9 +10,12 @@
 #       - Linux meeting detection from PipeWire mic holders (pw-dump), with
 #         browser meetings recognised by X11 window title, a 10 s start
 #         dwell and a 10 s end grace;
-#       - a Linux consent notification, "<App> meeting detected — Transcribe
-#         this meeting?" with Start recording / Skip; nothing records
-#         without Start (unless the explicit Labs automation is on);
+#       - a Linux consent notification, "<App> meeting detected — Record
+#         this meeting (audio and video) and transcribe it?" with Start
+#         recording / Skip; nothing records without Start (unless the
+#         explicit Labs automation is on);
+#       - video: while Meetily records, OBS records into the meeting folder
+#         (obs-websocket; Meetily launches OBS if it isn't running);
 #       - any extra ggml-<name>.bin in the models dir is selectable, so
 #         KBLab kb-whisper can be used under its own name.
 #
@@ -38,7 +41,7 @@ let
     # vendored dependencies must see it too.
     cargoPatches = [ ./meetily-actuallyfree/linux-detect-consent-models.patch ];
 
-    cargoHash = "sha256-1WzfoW+xu8wWc2rIFhAWc3qtbkX3QIzJXYP/L6mTtDs="; # pragma: allowlist secret
+    cargoHash = "sha256-UCRlvG53BZ3Iq4X4wyA21ccC5BYXPJ2MujjVk7FHamI="; # pragma: allowlist secret
 
     pnpmRoot = "frontend";
     pnpmDeps = prev.fetchPnpmDeps {
@@ -129,8 +132,9 @@ let
 
     preFixup = ''
       gappsWrapperArgs+=(
-        # pw-dump: meeting detection; xprop/wmctrl: browser meeting titles.
-        --prefix PATH : ${lib.makeBinPath [ prev.pipewire prev.xprop prev.wmctrl prev.ffmpeg ]}
+        # pw-dump: meeting detection; xprop/wmctrl: browser meeting titles;
+        # obs: video, recorded by OBS while Meetily records (launched if needed).
+        --prefix PATH : ${lib.makeBinPath [ prev.pipewire prev.xprop prev.wmctrl prev.ffmpeg prev.obs-studio ]}
         # The tray (libappindicator-sys) dlopens appindicator at startup and
         # panics without it.
         --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath [ prev.vulkan-loader prev.libayatana-appindicator ]}
@@ -179,8 +183,8 @@ let
   '';
 
   # `nix run .#meetily-actuallyfree-smoke` — end-to-end wiring check
-  # (detection → consent notification → recording start) in a throwaway
-  # profile; see meetily-actuallyfree/smoke.sh.
+  # (detection → consent notification → recording start → OBS video → tray
+  # stop) in a throwaway profile; see meetily-actuallyfree/smoke.sh.
   smokeNotifyd = prev.python3.withPackages (ps: [ ps.dbus-fast ]);
   meetily-actuallyfree-smoke = prev.writeShellApplication {
     name = "meetily-actuallyfree-smoke";

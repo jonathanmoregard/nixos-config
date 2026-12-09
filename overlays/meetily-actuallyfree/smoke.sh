@@ -15,6 +15,9 @@
 #             linked into the throwaway profile; start mode then also requires
 #             the recording to start ("Recording started successfully").
 #             A ggml-*.bin in it is selected as the Whisper transcription model.
+#             The recording must also make OBS (real, launched by Meetily on
+#             the Xvfb display) record video into the meeting folder; the tray
+#             menu's Stop Recording (clicked over D-Bus) must stop it.
 #   --keep    keep the throwaway profile and logs (default: kept only on FAIL).
 #
 # Isolation: HOME and XDG_{DATA,CONFIG,CACHE}_HOME are throwaway, D-Bus is a
@@ -23,7 +26,8 @@
 # real microphone is never recorded. System audio (the default output's
 # monitor) IS captured while start mode records.
 #
-# So it refuses to run while your own Meetily is open: its detector would see
+# So it refuses to run while your own Meetily or OBS is open (Meetily would
+# drive that OBS): its detector would see
 # the fake "zoom" (a real prompt, or a real recording with automation on),
 # and a recording of yours would hear the silent smoke mic. Quit Meetily (or
 # `systemctl --user stop meetily`) first.
@@ -34,6 +38,8 @@ if [[ "${1:-}" == __display ]]; then
   # .desktop whose StartupWMClass matches it; the window sets no _NET_WM_ICON.
   # Xvfb has no window manager, so the window is found by title with xwininfo.
   T=$2
+  # OBS, which Meetily launches here, renders with Mesa's software GL on Xvfb.
+  export LIBGL_ALWAYS_SOFTWARE=1
   meetily &
   m=$!
   trap 'kill "$m" 2>/dev/null' TERM INT EXIT
@@ -79,6 +85,33 @@ if [[ "${1:-}" == __inner ]]; then
   # Which source each recording stream reads, while the app still runs.
   pactl --format=json list sources >"$T/sources.json" 2>/dev/null || true
   pactl --format=json list source-outputs >"$T/source-outputs.json" 2>/dev/null || true
+  wait_log() { # wait_log TEXT SECONDS
+    local _
+    for _ in $(seq "$2"); do grep -qF "$1" "$T/meetily.log" && return 0; sleep 1; done
+    return 1
+  }
+  if grep -qF "Recording started successfully" "$T/meetily.log"; then
+    # Video: OBS records along; let it run, then stop the recording from the
+    # tray menu, as a user would. The app discards a take under 10 s (its
+    # whole meeting folder, video included), so run past that.
+    wait_log "OBS is recording video into" 60 && sleep 15
+    for _ in $(seq 10); do
+      "${NOTIFYD[@]}" click "Stop Recording" "$T/notify.jsonl" && break
+      sleep 1
+    done
+    if wait_log "OBS stopped recording; video saved to" 60; then
+      # OBS finishes writing the file just after it reports the stop.
+      video=$(sed -n 's/.*OBS stopped recording; video saved to //p' "$T/meetily.log" | tail -1)
+      for _ in $(seq 20); do [[ -s "$video" ]] && break; sleep 0.5; done
+    fi
+  fi
+  # The OBS this run's Meetily launched: the one on this run's OBS config.
+  for p in $(pgrep -x .obs-wrapped); do
+    if grep -qzxF "XDG_CONFIG_HOME=$T/config" "/proc/$p/environ" 2>/dev/null; then
+      echo "$p" >>"$T/obs.pids"
+      kill "$p" 2>/dev/null || true
+    fi
+  done
   kill "$zoom_pid" 2>/dev/null || true
   pkill -TERM -P "$app" 2>/dev/null || true
   kill "$app" 2>/dev/null || true
@@ -113,6 +146,12 @@ if [[ "$owner" != *"boolean false"* ]] || pgrep -u "$(id -u)" -x '.meetily-wrapp
   echo "meetily-actuallyfree-smoke: your Meetily is running (or the session bus cannot tell);" >&2
   echo "this test would show it a fake call and swap its microphone." >&2
   echo "Quit it (or: systemctl --user stop meetily), then run again." >&2
+  exit 2
+fi
+# The test's Meetily drives whichever OBS runs: it must be its own.
+if pgrep -u "$(id -u)" -x 'obs|\.obs-wrapped' >/dev/null; then
+  echo "meetily-actuallyfree-smoke: OBS is running; the test's Meetily would make it record." >&2
+  echo "Quit OBS, then run again." >&2
   exit 2
 fi
 
@@ -160,10 +199,19 @@ aec_source_gone() {
   done
   return 1
 }
+# OBS recorded between Meetily's start and its tray Stop, into the folder
+# Meetily recorded the meeting in.
+video_in_meeting_folder() {
+  local folder video
+  folder=$(sed -n 's/.*OBS is recording video into //p' "$1" | tail -1)
+  video=$(sed -n 's/.*OBS stopped recording; video saved to //p' "$1" | tail -1)
+  [[ -n "$folder" && -n "$video" && "$(dirname "$video")" == "$folder" && -s "$video" ]] || return 1
+  [[ "$folder" == "$2"/* ]]
+}
 consent_notified() {
   jq -e -s 'any(.[]; .event == "notify"
       and .summary == "Zoom meeting detected"
-      and .body == "Transcribe this meeting?"
+      and .body == "Record this meeting (audio and video) and transcribe it?"
       and .actions.start_recording == "Start recording"
       and .actions.skip == "Skip")' "$1" >/dev/null
 }
@@ -220,6 +268,11 @@ JSON
   # The first-run "Meetily records audio" notice, ticked "don't show again";
   # until it is acknowledged the app ignores detected meetings.
   echo '{"permanentlyAcknowledged": true}' >"$T/data/com.meetily.ai/recording-notice.json"
+  # OBS as after its first run: on that run its setup wizard holds recording
+  # back (Meetily then reports "not recording"). No obs-websocket config:
+  # Meetily writes one, server on, when it launches OBS.
+  mkdir -p "$T/config/obs-studio"
+  printf '[General]\nFirstRun=true\n' >"$T/config/obs-studio/user.ini"
   if [[ -n "$models" ]]; then
     ln -s "$models" "$T/data/Meetily/models"
     seed_whisper "$T/data/Meetily/meeting_minutes.sqlite"
@@ -245,6 +298,7 @@ JSON
       grep -qF "Meeting prompt closed without starting (skip)" "$log"
     check "skip: nothing started recording" \
       not grep -qF "Starting recording with default devices" "$log"
+    check "skip: OBS was not launched" not test -s "$T/obs.pids"
   else
     check "start: app received the Start recording press" \
       grep -qF "Meeting prompt: Start recording pressed" "$log"
@@ -255,6 +309,12 @@ JSON
         grep -qF "Recording started successfully" "$log"
       check "start: the mic stream is the launcher's echo-cancelled source" \
         records_echo_cancelled "$T"
+      check "start: the recording launched OBS and it recorded video" \
+        grep -qF "OBS is recording video into" "$log"
+      check "start: tray Stop Recording stopped OBS's recording" \
+        grep -qF "OBS stopped recording; video saved to" "$log"
+      check "start: the video file is in the meeting folder" \
+        video_in_meeting_folder "$log" "$T/home/Documents"
     else
       results+=("SKIP  start: recording began (needs --models)")
     fi
