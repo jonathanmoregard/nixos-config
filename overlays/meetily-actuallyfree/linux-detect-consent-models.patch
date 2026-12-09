@@ -126,7 +126,7 @@ index 47015f8..f88328e 100644
  
  ### October integration interfaces
 diff --git a/docs/LABS_MACWHISPER_FEATURES.md b/docs/LABS_MACWHISPER_FEATURES.md
-index d1e9e4f..2254eb1 100644
+index d1e9e4f..12f1e00 100644
 --- a/docs/LABS_MACWHISPER_FEATURES.md
 +++ b/docs/LABS_MACWHISPER_FEATURES.md
 @@ -39,8 +39,9 @@ used:
@@ -141,7 +141,7 @@ index d1e9e4f..2254eb1 100644
  process-only detection still prompts. The frontend stores ownership only after
  a successful start and runs the usual stop/save workflow only for an owned
  recording. Enabling Labs meeting automation also enables the existing Detection
-@@ -50,10 +51,81 @@ The plan's proposal to bind the detected PID directly to per-app capture is not
+@@ -50,10 +51,84 @@ The plan's proposal to bind the detected PID directly to per-app capture is not
  used. Browser PIDs can contain unrelated tabs, and process capture settings are
  independently selected by the user. The detector does not yet meter WASAPI
  sessions or distinguish a muted live call from an idle app with an open media
@@ -213,11 +213,14 @@ index d1e9e4f..2254eb1 100644
 +`GetRecordStatus` until OBS reports the output active (on its first run OBS's
 +setup wizard holds outputs back), and `StopRecord` at the end. It reads the
 +port and password from OBS's `obs-websocket/config.json`. When no OBS process
-+runs, it sets `server_enabled` there (OBS's `--websocket_port` /
-+`--websocket_password` flags only override the port and password of a server
-+that is already enabled), keeps or generates the password, and launches
-+`obs --minimize-to-tray`. An OBS that runs with its server off is not
-+changed; the user is told to enable it. Any failure is logged and shown as a
++runs and `obs` is on PATH, it sets `server_enabled` there (OBS's
++`--websocket_port` / `--websocket_password` flags only override the port and
++password of a server that is already enabled), turns auth on if the server was
++off, keeps or generates the password, and launches `obs --minimize-to-tray`.
++A config it cannot parse is left alone. A running OBS gets 30 s to answer; one
++that runs with its server off is not changed, and the user is told to enable
++it. Each OBS step has a time limit, and a stop that comes while OBS is still
++starting abandons the start. Any failure is logged and shown as a
 +"Video recording (OBS)" toast and notification; the audio recording goes on.
 +Pause/resume does not pause the video, and OBS keeps running after the call.
 +
@@ -225,7 +228,7 @@ index d1e9e4f..2254eb1 100644
  
  `get_meeting_playback_audio` resolves the saved mixed audio for a meeting.
 diff --git a/frontend/src-tauri/Cargo.toml b/frontend/src-tauri/Cargo.toml
-index 2772648..b7a5270 100644
+index 2772648..981dc46 100644
 --- a/frontend/src-tauri/Cargo.toml
 +++ b/frontend/src-tauri/Cargo.toml
 @@ -161,6 +161,7 @@ tauri-plugin-store = "2.4.4"
@@ -236,7 +239,7 @@ index 2772648..b7a5270 100644
  
  # Desktop-only single instance guard
  [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
-@@ -231,6 +232,10 @@ futures-channel = "0.3.31"
+@@ -231,7 +232,12 @@ futures-channel = "0.3.31"
  libpulse-binding = "2.30.1"
  libpulse-simple-binding = "2.29.0"
  
@@ -245,8 +248,10 @@ index 2772648..b7a5270 100644
 +notify-rust = "4.17"
 +
  [dev-dependencies]
++tokio = { version = "1.32.0", features = ["test-util"] }
  tempfile = "3.3.0"
  infer = "0.15"
+ criterion = { version = "0.5.1", features = ["async_tokio"] }
 diff --git a/frontend/src-tauri/src/api/api.rs b/frontend/src-tauri/src/api/api.rs
 index 801c9e9..9ea2f18 100644
 --- a/frontend/src-tauri/src/api/api.rs
@@ -2980,10 +2985,10 @@ index aa8f888..86fbc1a 100644
                      log::info!("Using user's configured Parakeet model: {}", config.model);
 diff --git a/frontend/src-tauri/src/video_recording.rs b/frontend/src-tauri/src/video_recording.rs
 new file mode 100644
-index 0000000..33d529f
+index 0000000..5289e97
 --- /dev/null
 +++ b/frontend/src-tauri/src/video_recording.rs
-@@ -0,0 +1,471 @@
+@@ -0,0 +1,712 @@
 +// video_recording.rs
 +//
 +// Video next to the audio: while Meetily records, OBS records too, into the
@@ -3019,51 +3024,111 @@ index 0000000..33d529f
 +    async fn stop(&mut self) -> Result<String, String>;
 +}
 +
++/// Longest a start may take: launching OBS, then confirming its recording.
++const START_LIMIT: Duration = Duration::from_secs(LAUNCH_WAIT.as_secs() + START_CONFIRM_WAIT.as_secs() + 20);
++/// Longest a stop may take (obws connects within 30 s).
++const STOP_LIMIT: Duration = Duration::from_secs(40);
++
 +/// Runs the commands in order. A failure is reported through `warn` and never
 +/// reaches the audio recording. Only a video this worker started is stopped.
++/// OBS gets a time limit on every step, and a command that arrives while OBS
++/// is still starting (the audio stopped) abandons that start.
 +pub async fn run<O: Obs + Send>(
 +    mut obs: O,
 +    mut commands: mpsc::UnboundedReceiver<Command>,
 +    warn: impl Fn(String) + Send,
 +) {
 +    let mut recording = false;
-+    while let Some(command) = commands.recv().await {
++    let mut next = commands.recv().await;
++    while let Some(command) = next.take() {
 +        match command {
-+            Command::Start(folder) => match obs.start(&folder).await {
-+                Ok(()) => {
-+                    info!("OBS is recording video into {}", folder.display());
-+                    recording = true;
++            Command::Start(folder) => {
++                let start = Box::pin(tokio::time::timeout(START_LIMIT, obs.start(&folder)));
++                let interrupted = tokio::select! {
++                    // A start that is already done wins over a waiting command.
++                    biased;
++                    result = start => {
++                        match result {
++                            Ok(Ok(())) => {
++                                info!("OBS is recording video into {}", folder.display());
++                                recording = true;
++                            }
++                            Ok(Err(error)) => {
++                                warn!("Video is not being recorded: {error}");
++                                warn(error);
++                            }
++                            Err(_) => {
++                                // OBS may still have started; the stop will tell it to stop.
++                                recording = true;
++                                let error = format!(
++                                    "OBS did not answer within {} s, so the video may not be recording.",
++                                    START_LIMIT.as_secs()
++                                );
++                                warn!("{error}");
++                                warn(error);
++                            }
++                        }
++                        None
++                    }
++                    command = commands.recv() => Some(command),
++                };
++                if let Some(command) = interrupted {
++                    // The start is dropped here. It may have got as far as
++                    // StartRecord, so OBS is told to stop; nothing records
++                    // past the audio.
++                    info!("The recording ended before OBS was recording; abandoning the video start");
++                    match tokio::time::timeout(STOP_LIMIT, obs.stop()).await {
++                        Ok(Ok(file)) => info!("OBS stopped recording; video saved to {file}"),
++                        Ok(Err(error)) => info!("No OBS recording to stop: {error}"),
++                        Err(_) => warn!("OBS did not answer the stop of an abandoned start"),
++                    }
++                    next = command;
++                    if next.is_none() {
++                        return;
++                    }
++                    continue;
 +                }
-+                Err(error) => {
-+                    warn!("Video is not being recorded: {error}");
-+                    warn(error);
-+                }
-+            },
++            }
 +            Command::Stop if recording => {
 +                recording = false;
-+                match obs.stop().await {
-+                    Ok(file) => info!("OBS stopped recording; video saved to {file}"),
-+                    Err(error) => {
++                match tokio::time::timeout(STOP_LIMIT, obs.stop()).await {
++                    Ok(Ok(file)) => info!("OBS stopped recording; video saved to {file}"),
++                    Ok(Err(error)) => {
 +                        warn!("Could not stop the OBS recording: {error}");
++                        warn(error);
++                    }
++                    Err(_) => {
++                        let error = format!(
++                            "OBS did not answer the stop within {} s; stop its recording in OBS.",
++                            STOP_LIMIT.as_secs()
++                        );
++                        warn!("{error}");
 +                        warn(error);
 +                    }
 +                }
 +            }
 +            Command::Stop => {}
 +        }
++        next = commands.recv().await;
 +    }
 +}
 +
 +const DEFAULT_PORT: u16 = 4455;
 +
 +/// The obs-websocket config with its server enabled. Keeps an existing
-+/// password and port; a missing config gets `new_password` and auth on.
++/// password and port; a missing password becomes `new_password`. A server
++/// that was off comes on with auth on.
 +pub fn enable_websocket(existing: Option<Value>, new_password: impl FnOnce() -> String) -> Value {
 +    let mut config = match existing {
 +        Some(Value::Object(map)) => map,
 +        _ => serde_json::Map::new(),
 +    };
++    let was_enabled = config.get("server_enabled").and_then(Value::as_bool) == Some(true);
 +    config.insert("server_enabled".into(), Value::Bool(true));
++    if !was_enabled {
++        // Meetily is the one turning the server on: never without a password.
++        config.insert("auth_required".into(), Value::Bool(true));
++    }
 +    // On a first load OBS generates its own password, which we would not know.
 +    config.insert("first_load".into(), Value::Bool(false));
 +    config.entry("alerts_enabled").or_insert(Value::Bool(false));
@@ -3124,54 +3189,69 @@ index 0000000..33d529f
 +        }
 +    }
 +
-+    fn read_config(&self) -> Option<Value> {
-+        let text = std::fs::read_to_string(&self.config_path).ok()?;
-+        serde_json::from_str(&text).ok()
++    /// OBS's obs-websocket config; `None` when there is none yet. A config
++    /// that cannot be read or parsed is an error, never treated as absent.
++    fn read_config(&self) -> Result<Option<Value>, String> {
++        let text = match std::fs::read_to_string(&self.config_path) {
++            Ok(text) => text,
++            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
++            Err(error) => {
++                return Err(format!(
++                    "Cannot read OBS's WebSocket settings in {}: {error}",
++                    self.config_path.display()
++                ))
++            }
++        };
++        serde_json::from_str(&text).map(Some).map_err(|error| {
++            format!(
++                "OBS's WebSocket settings in {} are not valid JSON ({error}); Meetily leaves them alone.",
++                self.config_path.display()
++            )
++        })
 +    }
 +
 +    async fn connect(&self) -> Result<obws::Client, String> {
-+        let (port, password) = connection_settings(&self.read_config().unwrap_or(Value::Null));
++        let (port, password) = connection_settings(&self.read_config()?.unwrap_or(Value::Null));
 +        obws::Client::connect("127.0.0.1", port, password)
 +            .await
 +            .map_err(describe)
 +    }
 +
-+    /// Connects to a running OBS. Otherwise turns its WebSocket server on in
-+    /// its config, launches it minimised to the tray and waits for it.
++    /// Connects to OBS, waiting for one that is still starting. With no OBS
++    /// running it first turns OBS's WebSocket server on in its config and
++    /// launches it minimised to the tray.
 +    async fn connect_or_launch(&self) -> Result<obws::Client, String> {
-+        if obs_is_running() {
-+            return self.connect().await.map_err(|error| {
-+                format!(
-+                    "OBS is running, but Meetily cannot reach its WebSocket server ({error}). \
-+                     In OBS, open Tools > WebSocket Server Settings and tick Enable WebSocket server."
-+                )
-+            });
-+        }
-+        self.enable_server()?;
-+        match tokio::process::Command::new("obs")
-+            .arg("--minimize-to-tray")
-+            .stdin(Stdio::null())
-+            .stdout(Stdio::null())
-+            .stderr(Stdio::null())
-+            .spawn()
-+        {
-+            Ok(_) => info!("Launched OBS for video recording"),
-+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-+                return Err(
-+                    "OBS is not installed (no obs on PATH), so only audio is recorded.".into(),
-+                )
-+            }
-+            Err(error) => return Err(format!("Could not launch OBS: {error}")),
++        let launched = !obs_is_running();
++        if launched {
++            let obs = find_on_path("obs").ok_or_else(|| {
++                "OBS is not installed (no obs on PATH), so only audio is recorded.".to_string()
++            })?;
++            self.enable_server()?;
++            tokio::process::Command::new(obs)
++                .arg("--minimize-to-tray")
++                .stdin(Stdio::null())
++                .stdout(Stdio::null())
++                .stderr(Stdio::null())
++                .spawn()
++                .map_err(|error| format!("Could not launch OBS: {error}"))?;
++            info!("Launched OBS for video recording");
 +        }
 +        let deadline = tokio::time::Instant::now() + LAUNCH_WAIT;
 +        loop {
 +            match self.connect().await {
 +                Ok(client) => return Ok(client),
 +                Err(error) if tokio::time::Instant::now() >= deadline => {
-+                    return Err(format!(
-+                        "OBS was launched but its WebSocket server did not answer within {} s ({error}).",
-+                        LAUNCH_WAIT.as_secs()
-+                    ))
++                    return Err(if launched {
++                        format!(
++                            "OBS was launched but its WebSocket server did not answer within {} s ({error}).",
++                            LAUNCH_WAIT.as_secs()
++                        )
++                    } else {
++                        format!(
++                            "OBS is running, but Meetily cannot reach its WebSocket server ({error}). \
++                             In OBS, open Tools > WebSocket Server Settings and tick Enable WebSocket server."
++                        )
++                    })
 +                }
 +                Err(_) => tokio::time::sleep(Duration::from_secs(1)).await,
 +            }
@@ -3179,7 +3259,7 @@ index 0000000..33d529f
 +    }
 +
 +    fn enable_server(&self) -> Result<(), String> {
-+        let config = enable_websocket(self.read_config(), || {
++        let config = enable_websocket(self.read_config()?, || {
 +            use rand::Rng;
 +            rand::thread_rng()
 +                .sample_iter(&rand::distributions::Alphanumeric)
@@ -3271,6 +3351,13 @@ index 0000000..33d529f
 +    }
 +}
 +
++/// The first `name` file in a PATH directory.
++fn find_on_path(name: &str) -> Option<PathBuf> {
++    std::env::split_paths(&std::env::var_os("PATH")?)
++        .map(|dir| dir.join(name))
++        .find(|path| path.is_file())
++}
++
 +fn obs_is_running() -> bool {
 +    let mut system = sysinfo::System::new();
 +    system.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
@@ -3328,6 +3415,10 @@ index 0000000..33d529f
 +    struct FakeObs {
 +        calls: Arc<Mutex<Vec<String>>>,
 +        fail_start: bool,
++        /// OBS takes this long to start recording (None: at once).
++        start_delay: Option<Duration>,
++        /// OBS never answers the stop.
++        stop_hangs: bool,
 +    }
 +
 +    #[async_trait]
@@ -3338,13 +3429,22 @@ index 0000000..33d529f
 +                .unwrap()
 +                .push(format!("start {}", folder.display()));
 +            if self.fail_start {
-+                Err("OBS is not installed".into())
-+            } else {
-+                Ok(())
++                return Err("OBS is not installed".into());
 +            }
++            if let Some(delay) = self.start_delay {
++                tokio::time::sleep(delay).await;
++                self.calls
++                    .lock()
++                    .unwrap()
++                    .push(format!("recording {}", folder.display()));
++            }
++            Ok(())
 +        }
 +        async fn stop(&mut self) -> Result<String, String> {
 +            self.calls.lock().unwrap().push("stop".into());
++            if self.stop_hangs {
++                std::future::pending::<()>().await;
++            }
 +            Ok("/meeting/video.mkv".into())
 +        }
 +    }
@@ -3361,6 +3461,79 @@ index 0000000..33d529f
 +        let calls = obs.calls.lock().unwrap().clone();
 +        let warnings = warnings.lock().unwrap().clone();
 +        (calls, warnings)
++    }
++
++    /// Runs the worker on commands sent at the given offsets (paused clock).
++    async fn drive_timed(obs: FakeObs, commands: Vec<(u64, Command)>) -> (Vec<String>, Vec<String>) {
++        let (tx, rx) = mpsc::unbounded_channel();
++        let warnings = Arc::new(Mutex::new(Vec::new()));
++        let sink = warnings.clone();
++        let worker = tokio::spawn(run(obs.clone(), rx, move |w| sink.lock().unwrap().push(w)));
++        let begin = tokio::time::Instant::now();
++        for (at, command) in commands {
++            tokio::time::sleep_until(begin + Duration::from_secs(at)).await;
++            tx.send(command).unwrap();
++        }
++        drop(tx);
++        tokio::time::timeout(Duration::from_secs(3600), worker)
++            .await
++            .expect("the video worker was still stuck an hour later")
++            .unwrap();
++        let calls = obs.calls.lock().unwrap().clone();
++        let warnings = warnings.lock().unwrap().clone();
++        (calls, warnings)
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn an_obs_that_never_answers_the_start_is_reported_and_later_recordings_still_run() {
++        let obs = FakeObs {
++            start_delay: Some(Duration::from_secs(24 * 3600)),
++            ..Default::default()
++        };
++        let (calls, warnings) = drive_timed(
++            obs,
++            vec![
++                (0, Command::Start("/a".into())),
++                (7200, Command::Stop),
++                (7201, Command::Start("/b".into())),
++            ],
++        )
++        .await;
++        assert_eq!(calls[..3], ["start /a", "stop", "start /b"]);
++        assert!(warnings[0].contains("did not answer"), "{warnings:?}");
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn an_obs_that_never_answers_the_stop_is_reported_and_later_recordings_still_run() {
++        let obs = FakeObs {
++            stop_hangs: true,
++            ..Default::default()
++        };
++        let (calls, warnings) = drive_timed(
++            obs,
++            vec![
++                (0, Command::Start("/a".into())),
++                (10, Command::Stop),
++                (7200, Command::Start("/b".into())),
++            ],
++        )
++        .await;
++        assert_eq!(calls, ["start /a", "stop", "start /b"]);
++        assert!(warnings[0].contains("did not answer"), "{warnings:?}");
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_stop_while_obs_is_still_starting_abandons_the_start() {
++        let obs = FakeObs {
++            start_delay: Some(Duration::from_secs(5)),
++            ..Default::default()
++        };
++        let (calls, warnings) =
++            drive_timed(obs, vec![(0, Command::Start("/a".into())), (1, Command::Stop)]).await;
++        // OBS is told to stop (in case it got as far as recording), but the
++        // start never goes on to record after the audio stopped.
++        assert_eq!(calls, ["start /a", "stop"]);
++        assert!(warnings.is_empty(), "{warnings:?}");
 +    }
 +
 +    #[tokio::test]
@@ -3446,6 +3619,79 @@ index 0000000..33d529f
 +            tokio::time::sleep(Duration::from_millis(500)).await;
 +        }
 +        panic!("{file} stayed empty");
++    }
++
++    // The #[ignore]d tests below run the real ObsWebsocket; run them one at a
++    // time with XDG_CONFIG_HOME, PATH and an X display set as each one says.
++
++    #[test]
++    fn a_server_that_was_off_comes_on_with_auth_on() {
++        let existing = json!({
++            "auth_required": false, "server_enabled": false,
++            "server_password": "", "server_port": 4455
++        });
++        let config = enable_websocket(Some(existing), || "generated".into());
++        assert_eq!(config["server_enabled"], json!(true));
++        assert_eq!(config["auth_required"], json!(true), "server turned on without auth");
++        assert_eq!(config["server_password"], json!("generated"));
++    }
++
++    #[tokio::test]
++    #[ignore = "needs no obs on PATH and a throwaway XDG_CONFIG_HOME"]
++    async fn no_obs_installed_leaves_no_obs_config_behind() {
++        let folder = tempfile::tempdir().unwrap();
++        let mut obs = ObsWebsocket::new();
++        let error = obs.start(folder.path()).await.unwrap_err();
++        assert!(error.contains("not installed"), "{error}");
++        assert!(!obs.config_path.exists(), "{} was written", obs.config_path.display());
++    }
++
++    #[test]
++    #[ignore = "needs a throwaway XDG_CONFIG_HOME"]
++    fn an_unreadable_obs_config_is_left_alone() {
++        let obs = ObsWebsocket::new();
++        std::fs::create_dir_all(obs.config_path.parent().unwrap()).unwrap();
++        std::fs::write(&obs.config_path, "{ \"server_port\": 4460, broken").unwrap();
++        let result = obs.enable_server();
++        let after = std::fs::read_to_string(&obs.config_path).unwrap();
++        assert!(
++            result.is_err() && after.contains("broken"),
++            "result {result:?}; config now {after}"
++        );
++    }
++
++    #[tokio::test]
++    #[ignore = "needs an OBS launched just before, its server on, an X display and a throwaway XDG_CONFIG_HOME"]
++    async fn real_obs_that_is_still_starting_is_waited_for() {
++        let folder = tempfile::tempdir().unwrap();
++        let mut obs = ObsWebsocket::new();
++        let started = obs.start(folder.path()).await;
++        assert!(started.is_ok(), "{started:?}");
++        obs.stop().await.unwrap();
++    }
++
++    #[tokio::test]
++    #[ignore = "needs obs on PATH (not running), an X display and a throwaway XDG_CONFIG_HOME"]
++    async fn real_obs_records_nothing_after_a_stop_during_its_launch() {
++        let folder = tempfile::tempdir().unwrap();
++        let (tx, rx) = mpsc::unbounded_channel();
++        tx.send(Command::Start(folder.path().into())).unwrap();
++        let worker = tokio::spawn(run(ObsWebsocket::new(), rx, |w| eprintln!("warn: {w}")));
++        tokio::time::sleep(Duration::from_secs(1)).await;
++        let stopped_at = std::time::SystemTime::now();
++        tx.send(Command::Stop).unwrap();
++        drop(tx);
++        worker.await.unwrap();
++        tokio::time::sleep(Duration::from_secs(3)).await;
++        let videos: Vec<_> = std::fs::read_dir(folder.path())
++            .unwrap()
++            .map(|e| e.unwrap())
++            .map(|e| (e.path(), e.metadata().unwrap().created().unwrap()))
++            .collect();
++        assert!(
++            videos.is_empty(),
++            "audio stopped at {stopped_at:?}, yet OBS recorded after it: {videos:?}"
++        );
 +    }
 +
 +    #[test]
