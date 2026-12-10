@@ -39,6 +39,10 @@
     # The GitHub App private key, readable only by the github-app user;
     # agents get tokens and the GitHub MCP through its sockets.
     ../../modules/nixos/github-app-broker
+    # The CodeRabbit API key, root-only and handed to the broker as a systemd
+    # credential; agents ask for a review of a PR head through its socket
+    # (request_review).
+    ../../modules/nixos/coderabbit-broker
 
     # research-agent microvm. The MCP server spawned by Claude Code
     # (via home/research-agent-mcp.nix) ssh's into the long-running
@@ -364,13 +368,6 @@
 
   age.secrets.model-armor-sa-key = {
     rekeyFile = ../../secrets/model-armor-sa-key.age;
-    owner = "jonathan";
-    group = "users";
-    mode = "0400";
-  };
-
-  age.secrets.coderabbit-api-key = {
-    rekeyFile = ../../secrets/coderabbit-api-key.age;
     owner = "jonathan";
     group = "users";
     mode = "0400";

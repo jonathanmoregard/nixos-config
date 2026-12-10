@@ -62,56 +62,10 @@ let
   };
   keyPath = config.age.secrets.github-app-key.path;
 
-  # Per-connection instances, as github-app, confined to what signing and
-  # talking to GitHub need. stdin/stdout are the accepted connection.
-  sessionService = { description, execStart, extra ? { } }: {
-    inherit description;
-    serviceConfig = {
-      ExecStart = execStart;
-      User = "github-app";
-      Group = "github-app";
-      StandardInput = "socket";
-      StandardOutput = "socket";
-      StandardError = "journal";
-      UMask = "0077";
-      NoNewPrivileges = true;
-      PrivateTmp = true;
-      PrivateDevices = true;
-      ProtectSystem = "strict";
-      ProtectHome = true;
-      ProtectProc = "invisible";
-      ProtectKernelTunables = true;
-      ProtectKernelModules = true;
-      ProtectKernelLogs = true;
-      ProtectControlGroups = true;
-      ProtectClock = true;
-      ProtectHostname = true;
-      RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
-      RestrictNamespaces = true;
-      RestrictRealtime = true;
-      RestrictSUIDSGID = true;
-      LockPersonality = true;
-      CapabilityBoundingSet = "";
-      SystemCallArchitectures = "native";
-      SystemCallFilter = [ "@system-service" ];
-      SystemCallErrorNumber = "EPERM";
-    } // extra;
-  };
-
-  # Only github-app-clients (`clients`) and root may connect. root owns the
-  # inode: an owner may chmod a socket, so a jonathan-owned one could be
-  # opened to every local uid.
-  brokerSocket = { description, path }: {
-    inherit description;
-    wantedBy = [ "sockets.target" ];
-    socketConfig = {
-      ListenStream = path;
-      Accept = true;
-      SocketUser = "root";
-      SocketGroup = "github-app-clients";
-      SocketMode = "0660";
-    };
-  };
+  # The shared broker pattern (lib/socket-broker.nix), as github-app.
+  brokers = import ../../../lib/socket-broker.nix;
+  sessionService = args: brokers.sessionService ({ user = "github-app"; } // args);
+  brokerSocket = args: brokers.brokerSocket ({ clientsGroup = "github-app-clients"; } // args);
 in
 {
   options.services.githubAppBroker = {

@@ -175,10 +175,6 @@
       url = "github:jonathanmoregard/research-agent/27e41543775be5b8019bf3e928ab616b7a4da9bd";
       flake = false;
     };
-    gdocs-review-mcp-src = {
-      url = "github:jonathanmoregard/google_workspace_mcp/2d6136bef5c4fe693f8469cf9839b6892f1d8d38";
-      flake = false;
-    };
     # github-mux's server.py and its PEP 723 lock. The served checkout keeps
     # deploying the rest of claude-config; this rev only decides github-mux.
     claude-config-src = {
@@ -236,7 +232,7 @@
               tts-tool, substack-url-tool, prose-decorate, claude-desktop, voquill,
               codex-cli-nix,
               aggregator-src, pyproject-nix, uv2nix, pyproject-build-systems,
-              research-agent-src, gdocs-review-mcp-src, claude-config-src,
+              research-agent-src, claude-config-src,
               ... }:
   let
     linuxSystem = "x86_64-linux";
@@ -311,7 +307,7 @@
           inherit pyproject-nix uv2nix pyproject-build-systems;
         })
         (import ./overlays/source-mcp-servers.nix {
-          inherit pyproject-nix uv2nix pyproject-build-systems research-agent-src gdocs-review-mcp-src
+          inherit pyproject-nix uv2nix pyproject-build-systems research-agent-src
             claude-config-src;
         })
         claude-desktop.overlays.default
@@ -398,8 +394,7 @@
         researchAgentNew = flakeInputs.research-agent-new;
         # The production overlay's inputs: the lane builds each code
         # pin's research-agent-mcp with overlays/source-mcp-servers.nix.
-        inherit (flakeInputs) pyproject-nix uv2nix pyproject-build-systems gdocs-review-mcp-src
-          claude-config-src;
+        inherit (flakeInputs) pyproject-nix uv2nix pyproject-build-systems claude-config-src;
       };
     };
 
@@ -439,6 +434,7 @@
         vm-listen-tools = mkLane ./tests/listen-tools.nix;
         vm-android-dev  = mkLane ./tests/android-dev.nix;
         vm-claude-egress = mkLane ./tests/claude-egress.nix;
+        vm-coderabbit-broker = mkLane ./tests/coderabbit-broker-vm.nix;
         vm-nix-gc       = mkLane ./tests/nix-gc.nix;
         vm-claude-settings-sync = mkLane ./tests/claude-settings-sync.nix;
         vm-claude-mcp-import = mkLane ./tests/claude-mcp-import.nix;
@@ -484,6 +480,18 @@
           inherit nixpkgs;
           pkgs = pkgsLinux;
         };
+        # Not a VM lane: the CodeRabbit nudge broker's tool (owner, open PR,
+        # CodeRabbit's live review status, key scrubbing), called through an
+        # MCP client against a mocked CodeRabbit REST API
+        # (modules/nixos/coderabbit-broker). Seconds. The socket service and
+        # key isolation are vm-coderabbit-broker's.
+        coderabbit-broker = pkgsLinux.runCommand "coderabbit-broker-unit" {
+          nativeBuildInputs = [ (pkgsLinux.python3.withPackages (ps: [ ps.mcp ps.httpx ps.respx ])) ];
+        } ''
+          CODERABBIT_BROKER_SRC=${./modules/nixos/coderabbit-broker/server.py} \
+            python3 ${./tests/coderabbit-broker/test_broker.py} -v
+          touch $out
+        '';
         # Not a VM lane: runtime-invocation harness for the feature-vm
         # launcher (locked-by-default sandbox invariants). Seconds.
         feature-vm-ctl = import ./tests/feature-vm-ctl.nix { pkgs = pkgsLinux; };

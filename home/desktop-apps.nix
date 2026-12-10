@@ -7,6 +7,7 @@
     google-chrome
     signal-desktop
     beeper
+    zapzap # WhatsApp Web desktop client (PyQt6); no official Linux app, wasistlos left nixpkgs
     lumo # Proton Lumo desktop (overlays/lumo.nix, repackaged official .deb)
     discord        # nixpkgs, NOT flatpak
     gimp
@@ -21,6 +22,7 @@
     obsidian # markdown vault editor for ~/Dropbox/1. Exocortex
     mpv # CLI + GUI media player; default for MP3 output from tts-tool
     vlc # GUI video player; mpv playback unreliable on long MP4 recordings
+    yt-dlp # video/audio downloader CLI; nixpkgs wraps it with ffmpeg for merging
     cheese # GNOME webcam viewer/capture (see Dellan IPU6 camera notes)
     gnome-text-editor # GTK4 — used for scroll-behavior comparison vs Mint (drift-debug 2026-04-28)
     android-studio # nixpkgs, NOT flatpak — RAM-hungry, avoid in 4GB VM

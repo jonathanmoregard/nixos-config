@@ -502,14 +502,14 @@ in
         # MCP: reddit
         "www.reddit.com"
         "oauth.reddit.com"
-        # MCP: gdocs-review
+        # Google OAuth token exchange (Model Armor, above)
         "oauth2.googleapis.com"
         "www.googleapis.com"
-        "docs.googleapis.com"
-        "drive.googleapis.com"
         # MCP: ticktick / calendly (aggregator + chief-of-staff surfaces)
         "api.ticktick.com"
         "ticktick.com"
+        # the direct ticktick http MCP server (claude-mcp-servers.nix)
+        "mcp.ticktick.com"
         "api.calendly.com"
         # nix substituters — a rebuild started from inside a session
         "cache.nixos.org"

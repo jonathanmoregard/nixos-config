@@ -60,7 +60,7 @@ let
   # the production overlay itself.
   withPin = pin: pkgs.extend (final: prev: {
     inherit ((import ../overlays/source-mcp-servers.nix {
-      inherit (inputs) pyproject-nix uv2nix pyproject-build-systems gdocs-review-mcp-src claude-config-src;
+      inherit (inputs) pyproject-nix uv2nix pyproject-build-systems claude-config-src;
       research-agent-src = pin;
     }) final prev) research-agent-mcp;
   });

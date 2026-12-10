@@ -89,11 +89,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1786244485,
-        "narHash": "sha256-dz4gVdnx5X6B2UCIphmHIczyxBqLgCHMQE106HxJfrc=",
+        "lastModified": 1796432899,
+        "narHash": "sha256-8H1v3Tl8BsyrU9yt/Uf+mDAg0/rHJPpwBGWdlXySurQ=",
         "owner": "aaddrick",
         "repo": "claude-desktop-debian",
-        "rev": "13a7e14c3a8f4a71ec2262abd7d59f8b45999087",
+        "rev": "41d9fa43c0964ce572396c2855efea4584a036e0",
         "type": "github"
       },
       "original": {
@@ -206,11 +206,11 @@
         "nixpkgs-lib": "nixpkgs-lib"
       },
       "locked": {
-        "lastModified": 1785627969,
-        "narHash": "sha256-4dtXQk/NMePegK/nWp5NSeuZKLATItOq61lpEvmXqGw=",
+        "lastModified": 1793576659,
+        "narHash": "sha256-V1h85lUaJBQoHFrB2vpXZOE0Ju1MYSnIpsehoVZYlDo=",
         "owner": "hercules-ci",
         "repo": "flake-parts",
-        "rev": "427bf4bd9435fdf21321c8cc628c24efc14c0f7a",
+        "rev": "ea2630b7470978622c7689a1ff75d2b389175399",
         "type": "github"
       },
       "original": {
@@ -234,23 +234,6 @@
       "original": {
         "owner": "numtide",
         "repo": "flake-utils",
-        "type": "github"
-      }
-    },
-    "gdocs-review-mcp-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1788019594,
-        "narHash": "sha256-gW5yPbkO8TYgZoba4Bh+F8Cbi9DxsGavSBayPjkaQiE=",
-        "owner": "jonathanmoregard",
-        "repo": "google_workspace_mcp",
-        "rev": "2d6136bef5c4fe693f8469cf9839b6892f1d8d38",
-        "type": "github"
-      },
-      "original": {
-        "owner": "jonathanmoregard",
-        "repo": "google_workspace_mcp",
-        "rev": "2d6136bef5c4fe693f8469cf9839b6892f1d8d38",
         "type": "github"
       }
     },
@@ -356,11 +339,11 @@
     },
     "nixpkgs-lib": {
       "locked": {
-        "lastModified": 1785031560,
-        "narHash": "sha256-OmshNvn2vupOFpYinLUu+1Dnpu4n7Q5N3ggGVNHpkUI=",
+        "lastModified": 1793504054,
+        "narHash": "sha256-ThkfL3D/FhCiZFc9+3BtxwuMmpuK+/bGtXCSo1+yVew=",
         "owner": "nix-community",
         "repo": "nixpkgs.lib",
-        "rev": "0e79af5e3d4dcfcd676ab5ba3f95d2e3352e078c",
+        "rev": "7851ba61fd862b277cb6a9cef37394bc18bb94e4",
         "type": "github"
       },
       "original": {
@@ -686,7 +669,6 @@
         "claude-config-src": "claude-config-src",
         "claude-desktop": "claude-desktop",
         "codex-cli-nix": "codex-cli-nix",
-        "gdocs-review-mcp-src": "gdocs-review-mcp-src",
         "home-manager": "home-manager_2",
         "microvm": "microvm",
         "nixpkgs": "nixpkgs_2",
