@@ -1,0 +1,143 @@
+# meetily-obs-hook: OBS records video while Meetily records audio. A Meetily
+# lifecycle hook (the fork's docs/HOOKS.md), declared in home/meetily.nix:
+#
+#   recording_started -> meetily-obs-hook start
+#   recording_stopped -> meetily-obs-hook stop
+#
+# The video goes to "$MEETILY_MEETING_DIR/video/", a folder of its own, so
+# OBS's file names can never meet Meetily's (audio.mp4, mic.mp4, ...).
+#
+# start: with no OBS running, turns OBS's WebSocket server on in OBS's config
+#   if it is off (auth on, a generated password; a config with the server
+#   already on is used as it is, one that is not a JSON object is left alone
+#   and fails the hook), then launches OBS minimised to the tray in its own
+#   systemd user scope, so Meetily quitting never takes OBS down
+#   mid-recording. Waits up to 30 s for the WebSocket, points OBS's recording
+#   at the meeting's video folder and starts it. An OBS already recording
+#   (the user's own recording) is left alone.
+# stop: stops OBS's recording if it is recording into this meeting's folder.
+#
+# Errors exit non-zero with one line on stderr; Meetily logs it and notifies.
+
+die() {
+  echo "meetily-obs-hook: $*" >&2
+  exit 1
+}
+
+config=${XDG_CONFIG_HOME:-$HOME/.config}/obs-studio/plugin_config/obs-websocket/config.json
+
+obs_running() { pgrep -u "$(id -u)" -x 'obs|\.obs-wrapped' >/dev/null; }
+
+check_config() {
+  jq -e 'type == "object"' "$config" >/dev/null 2>&1 ||
+    die "OBS's WebSocket settings in $config are not a JSON object; left alone. Fix or remove that file."
+}
+
+# Turns the server on (auth on) in a config that has it off or is missing.
+enable_server() {
+  local current='{}' password tmp
+  if [[ -e "$config" ]]; then
+    check_config
+    [[ "$(jq '.server_enabled' "$config")" == true ]] && return 0
+    current=$(<"$config")
+  fi
+  password=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+  mkdir -p "$(dirname "$config")"
+  tmp=$(mktemp "$config.XXXXXX") # 0600: it holds the password
+  # first_load false: on a first load OBS replaces the password with its own.
+  jq --arg password "$password" '
+      .server_enabled = true | .auth_required = true | .first_load = false
+      | .server_port //= 4455 | .alerts_enabled //= false
+      | if (.server_password // "") == "" then .server_password = $password else . end' \
+    <<<"$current" >"$tmp"
+  mv "$tmp" "$config"
+}
+
+# obs-cmd reads the address and password from OBS_WEBSOCKET_URL (kept off argv).
+connect_url() {
+  [[ -e "$config" ]] ||
+    die "OBS is running with its WebSocket server off ($config is missing). Turn it on in OBS (Tools > WebSocket Server Settings) or quit OBS."
+  check_config
+  # The path is the password, empty without auth (obs-cmd needs the slash).
+  OBS_WEBSOCKET_URL=$(jq -r '"obsws://localhost:\(.server_port // 4455)/"
+      + (if .auth_required == false then "" else .server_password // "" end)' "$config")
+  export OBS_WEBSOCKET_URL
+}
+
+# wait_for_websocket SECONDS [PID of the OBS just launched]
+wait_for_websocket() {
+  local deadline=$((SECONDS + $1)) pid=${2:-} status
+  until obs-cmd info >/dev/null 2>&1; do
+    if [[ -n "$pid" ]] && ! kill -0 "$pid" 2>/dev/null; then
+      status=0
+      wait "$pid" || status=$?
+      die "OBS exited (status $status) before its WebSocket server answered."
+    fi
+    ((SECONDS < deadline)) ||
+      die "OBS's WebSocket server did not answer within $1 s. In OBS, check Tools > WebSocket Server Settings."
+    sleep 1
+  done
+}
+
+recording() { obs-cmd recording status-active >/dev/null 2>&1; }
+
+# wait_recording true|false: OBS takes a moment to report a start or a stop.
+wait_recording() {
+  local _ now
+  for _ in $(seq 20); do
+    if recording; then now=true; else now=false; fi
+    [[ "$now" == "$1" ]] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+[[ -n "${MEETILY_MEETING_DIR:-}" ]] || die "no meeting folder (MEETILY_MEETING_DIR is unset)."
+video_dir=$MEETILY_MEETING_DIR/video
+
+case "${1:-}" in
+  start)
+    pid=""
+    if ! obs_running; then
+      enable_server
+      # --multi also skips OBS's unclean-shutdown check, whose Safe Mode
+      # dialog would hold the WebSocket server back (no other OBS runs here).
+      systemd-run --user --scope --collect --quiet -u "meetily-obs-$$" \
+        obs --minimize-to-tray --multi >/dev/null 2>&1 </dev/null &
+      pid=$!
+    fi
+    connect_url
+    wait_for_websocket 30 "$pid"
+    if recording; then
+      die "OBS is already recording; that recording is left alone and this meeting gets no video."
+    fi
+    mkdir -p "$video_dir"
+    obs-cmd record-directory set "$video_dir" >/dev/null || die "OBS refused $video_dir as its recording folder."
+    obs-cmd recording start >/dev/null || die "OBS did not start recording."
+    wait_recording true ||
+      die "OBS accepted the start but is not recording. Check the OBS window (on its first run a setup wizard holds recording back)."
+    echo "OBS is recording into $video_dir"
+    ;;
+  stop)
+    if ! obs_running; then
+      echo "OBS is not running; nothing to stop."
+      exit 0
+    fi
+    connect_url
+    wait_for_websocket 10
+    if ! recording; then
+      echo "OBS is not recording; nothing to stop."
+      exit 0
+    fi
+    folder=$(obs-cmd record-directory get) || die "Cannot read OBS's recording folder; stop it in OBS."
+    folder=$(sed -n 's/^Current record directory: //p' <<<"$folder")
+    if [[ "$folder" != "$video_dir" ]]; then
+      echo "OBS is recording into ${folder:-another folder}, not this meeting's; left alone."
+      exit 0
+    fi
+    obs-cmd recording stop >/dev/null || die "OBS did not stop recording; stop it in OBS."
+    wait_recording false || die "OBS still reports recording after the stop; stop it in OBS."
+    echo "OBS stopped recording; the video is in $video_dir"
+    ;;
+  *) die "usage: meetily-obs-hook start|stop" ;;
+esac
