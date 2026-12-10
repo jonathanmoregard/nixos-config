@@ -23,13 +23,17 @@
   # while Meetily records (launched minimised if it isn't running). Meetily's
   # lifecycle hooks read hooks.json from its data folder, next to
   # meeting_detection.json, on every event. Start may wait up to 30 s for a
-  # launched OBS; see overlays/meetily-actuallyfree/obs-hook.sh.
-  config.xdg.dataFile."Meetily/hooks.json".text = builtins.toJSON {
-    hooks = {
-      recording_started = [ { command = [ (lib.getExe pkgs.meetily-obs-hook) "start" ]; timeout_secs = 60; } ];
-      recording_stopped = [ { command = [ (lib.getExe pkgs.meetily-obs-hook) "stop" ]; timeout_secs = 30; } ];
-    };
-  };
+  # launched OBS; see overlays/meetily-actuallyfree/obs-hook.sh. The file is
+  # pkgs.meetily-obs-hooks-json, the one the smoke test runs the app on.
+  #
+  # One-time setup: open OBS once, finish or skip its setup wizard and add a
+  # Screen Capture source. Until then the start hook fails loudly (the wizard
+  # holds recording back) or records a blank scene.
+  #
+  # The hook leaves OBS's recording folder set to the meeting's video/: OBS's
+  # own recordings go to the last meeting's video/ folder until you pick
+  # another in OBS (Settings > Output).
+  config.xdg.dataFile."Meetily/hooks.json".source = pkgs.meetily-obs-hooks-json;
 
   config.systemd.user.services.meetily = {
     Unit = {
