@@ -79,10 +79,10 @@ index 47015f8..4e2a195 100644
  Development labels 0.2.18–0.2.20 in historical notes were consolidated into the
 diff --git a/docs/HOOKS.md b/docs/HOOKS.md
 new file mode 100644
-index 0000000..ab73c23
+index 0000000..c2fc787
 --- /dev/null
 +++ b/docs/HOOKS.md
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,144 @@
 +# Lifecycle hooks
 +
 +Meetily can run your own commands when a meeting app is detected or ends and
@@ -171,8 +171,10 @@ index 0000000..ab73c23
 +| `MEETILY_HOOK_SCHEMA_VERSION` | `1` |
 +| `MEETILY_MEETING_DIR` | The meeting folder; only set when there is one |
 +
-+**Working directory** is the meeting folder when there is one, otherwise
-+Meetily's own working directory.
++**Working directory** is the meeting folder when it exists, otherwise
++Meetily's own working directory. A recording shorter than ten seconds is
++discarded with its folder, possibly before its `recording_stopped` hook runs;
++`MEETILY_MEETING_DIR` and `meeting.folder` still name it.
 +
 +## Ordering, timeouts and failures
 +
@@ -183,6 +185,10 @@ index 0000000..ab73c23
 +  `recording_stopped` hook therefore never starts before the
 +  `recording_started` hooks of the same recording have finished. A slow hook
 +  delays later hooks, up to its timeout.
++- Quitting Meetily while it records counts as a stop: the recording's
++  `recording_stopped` hooks are queued, and Meetily exits only once every
++  queued hook has run (each still bounded by its timeout). A crash or a kill
++  runs no hooks.
 +- A hook that runs past `timeout_secs` is killed. Processes it started itself
 +  are not killed; a hook that starts a long-running program should detach it
 +  and redirect its output (`… >/dev/null 2>&1 &`).
@@ -368,7 +374,7 @@ index fd7ffde..a83cf29 100644
  
      if let Some(source) = default_source {
 diff --git a/frontend/src-tauri/src/audio/recording_commands.rs b/frontend/src-tauri/src/audio/recording_commands.rs
-index be3726f..b642fd4 100644
+index be3726f..8ef2901 100644
 --- a/frontend/src-tauri/src/audio/recording_commands.rs
 +++ b/frontend/src-tauri/src/audio/recording_commands.rs
 @@ -14,6 +14,8 @@ use std::sync::{
@@ -380,7 +386,7 @@ index be3726f..b642fd4 100644
  use super::{
      get_device_and_config,
      parse_audio_device,
-@@ -225,6 +227,11 @@ pub struct TranscriptionStatus {
+@@ -225,6 +227,23 @@ pub struct TranscriptionStatus {
      pub last_activity_ms: u64,
  }
  
@@ -389,10 +395,22 @@ index be3726f..b642fd4 100644
 +    MeetingInfo { title: manager.get_meeting_name(), folder: manager.get_meeting_folder() }
 +}
 +
++/// App exit with a recording still running: queue its `recording_stopped`
++/// hooks as a stop would, so the exit can wait for them. The stop guard is
++/// claimed and kept; the process is ending.
++pub fn queue_stop_hooks_at_exit<R: Runtime>(app: &AppHandle<R>) {
++    if IS_RECORDING.load(Ordering::SeqCst)
++        && IS_STOPPING.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok()
++    {
++        let hook_meeting = RECORDING_MANAGER.lock().unwrap().as_ref().map(hook_meeting_info);
++        crate::lifecycle_hooks::fire(app, HookEvent::RecordingStopped, hook_meeting, None);
++    }
++}
++
  // ============================================================================
  // RECORDING COMMANDS
  // ============================================================================
-@@ -487,6 +494,8 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
+@@ -487,6 +506,8 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
          start_windows_audio_route_monitor(&app, &manager, resolved_system_device_name);
      }
  
@@ -401,7 +419,7 @@ index be3726f..b642fd4 100644
      // Store the manager globally to keep it alive
      {
          let mut global_manager = RECORDING_MANAGER.lock().unwrap();
-@@ -572,6 +581,8 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
+@@ -572,6 +593,8 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
          warn!("Recording started, but the recording-started event failed: {}", error);
      }
  
@@ -410,7 +428,7 @@ index be3726f..b642fd4 100644
      // Update tray menu to reflect recording state
      crate::tray::update_tray_menu(&app);
  
-@@ -763,6 +774,8 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
+@@ -763,6 +786,8 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
          start_windows_audio_route_monitor(&app, &manager, resolved_system_device_name);
      }
  
@@ -419,7 +437,7 @@ index be3726f..b642fd4 100644
      // Store the manager globally to keep it alive
      {
          let mut global_manager = RECORDING_MANAGER.lock().unwrap();
-@@ -849,6 +862,8 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
+@@ -849,6 +874,8 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
          warn!("Recording started, but the recording-started event failed: {}", error);
      }
  
@@ -428,7 +446,7 @@ index be3726f..b642fd4 100644
      // Update tray menu to reflect recording state
      crate::tray::update_tray_menu(&app);
  
-@@ -908,6 +923,9 @@ async fn stop_recording_impl<R: Runtime>(
+@@ -908,6 +935,9 @@ async fn stop_recording_impl<R: Runtime>(
          return Ok(StopOutcome::AlreadyStopping);
      }
      let _stop_guard = StopGuard;
@@ -1368,7 +1386,7 @@ index 2c3fce4..9095d40 100644
                  .commit_from_file(path)?)
          };
 diff --git a/frontend/src-tauri/src/lib.rs b/frontend/src-tauri/src/lib.rs
-index a3203a2..5b202d5 100644
+index a3203a2..45afa1d 100644
 --- a/frontend/src-tauri/src/lib.rs
 +++ b/frontend/src-tauri/src/lib.rs
 @@ -57,6 +57,7 @@ pub mod openai;
@@ -1395,12 +1413,25 @@ index a3203a2..5b202d5 100644
              notifications::commands::show_test_notification,
              notifications::commands::is_dnd_active,
              notifications::commands::get_system_dnd_status,
+@@ -972,6 +975,12 @@ pub fn run() {
+                 tauri::RunEvent::Exit => {
+                     log::info!("Application exiting, cleaning up resources...");
+                     tauri::async_runtime::block_on(async {
++                        // A recording still running gets its recording_stopped
++                        // hooks; every queued hook runs before the exit (each is
++                        // bounded by its timeout).
++                        audio::recording_commands::queue_stop_hooks_at_exit(_app_handle);
++                        lifecycle_hooks::finish_queued().await;
++
+                         // Clean up database connection and checkpoint WAL
+                         if let Some(app_state) = _app_handle.try_state::<state::AppState>() {
+                             log::info!("Starting database cleanup...");
 diff --git a/frontend/src-tauri/src/lifecycle_hooks.rs b/frontend/src-tauri/src/lifecycle_hooks.rs
 new file mode 100644
-index 0000000..4f9d9dd
+index 0000000..696bd4a
 --- /dev/null
 +++ b/frontend/src-tauri/src/lifecycle_hooks.rs
-@@ -0,0 +1,628 @@
+@@ -0,0 +1,729 @@
 +//! User-configured lifecycle hooks.
 +//!
 +//! The user lists commands in `hooks.json` in the data root (`paths.rs`), and
@@ -1421,11 +1452,11 @@ index 0000000..4f9d9dd
 +use serde::{Deserialize, Serialize, Serializer};
 +use std::path::{Path, PathBuf};
 +use std::process::Stdio;
-+use std::sync::OnceLock;
++use std::sync::{Arc, Mutex, OnceLock};
 +use std::time::{Duration, Instant};
 +use tauri::{AppHandle, Manager, Runtime};
 +use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-+use tokio::sync::mpsc;
++use tokio::sync::{mpsc, oneshot};
 +use tokio::task::JoinHandle;
 +
 +pub const SCHEMA_VERSION: u32 = 1;
@@ -1617,7 +1648,11 @@ index 0000000..4f9d9dd
 +        .stderr(Stdio::piped())
 +        .kill_on_drop(true);
 +    if let Some(folder) = payload.meeting.as_ref().and_then(|meeting| meeting.folder.as_ref()) {
-+        command.current_dir(folder).env("MEETILY_MEETING_DIR", folder);
++        command.env("MEETILY_MEETING_DIR", folder);
++        // A discarded short take has no folder any more; the hook still runs.
++        if folder.is_dir() {
++            command.current_dir(folder);
++        }
 +    }
 +    #[cfg(windows)]
 +    {
@@ -1636,8 +1671,8 @@ index 0000000..4f9d9dd
 +            }
 +        }
 +    };
-+    let stdout = tokio::spawn(read_capped(child.stdout.take()));
-+    let stderr = tokio::spawn(read_capped(child.stderr.take()));
++    let stdout = capture(child.stdout.take());
++    let stderr = capture(child.stderr.take());
 +    let stdin = child.stdin.take();
 +
 +    let finished = tokio::time::timeout(Duration::from_secs(hook.timeout_secs), async {
@@ -1661,28 +1696,40 @@ index 0000000..4f9d9dd
 +    HookRun { outcome, duration, stdout: collect_output(stdout).await, stderr: collect_output(stderr).await }
 +}
 +
-+async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
-+    let mut kept = Vec::new();
-+    let Some(mut pipe) = pipe else { return kept };
++/// One output stream of a hook, read in the background into `kept`.
++struct Capture {
++    kept: Arc<Mutex<Vec<u8>>>,
++    reader: JoinHandle<()>,
++}
++
++fn capture<R: AsyncRead + Unpin + Send + 'static>(pipe: Option<R>) -> Capture {
++    let kept = Arc::new(Mutex::new(Vec::new()));
++    let reader = tokio::spawn(read_capped(pipe, kept.clone()));
++    Capture { kept, reader }
++}
++
++async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>, kept: Arc<Mutex<Vec<u8>>>) {
++    let Some(mut pipe) = pipe else { return };
 +    let mut buffer = [0u8; 4096];
 +    while let Ok(read) = pipe.read(&mut buffer).await {
 +        if read == 0 {
 +            break;
 +        }
++        let mut kept = kept.lock().unwrap();
 +        let room = OUTPUT_LIMIT.saturating_sub(kept.len());
 +        kept.extend_from_slice(&buffer[..read.min(room)]);
 +    }
-+    kept
 +}
 +
-+async fn collect_output(mut reader: JoinHandle<Vec<u8>>) -> String {
-+    match tokio::time::timeout(OUTPUT_GRACE, &mut reader).await {
-+        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
-+        _ => {
-+            reader.abort();
-+            String::new()
-+        }
++/// What the hook wrote. The reader gets `OUTPUT_GRACE` to reach end of file;
++/// if a process the hook started still holds the pipe, the reader is stopped
++/// and what it read so far is kept.
++async fn collect_output(mut capture: Capture) -> String {
++    if tokio::time::timeout(OUTPUT_GRACE, &mut capture.reader).await.is_err() {
++        capture.reader.abort();
 +    }
++    let kept = capture.kept.lock().unwrap();
++    String::from_utf8_lossy(&kept).into_owned()
 +}
 +
 +/// Run `payload.event`'s hooks in config order, logging each run and passing a
@@ -1725,23 +1772,44 @@ index 0000000..4f9d9dd
 +    }
 +}
 +
++/// What the queue holds: an event's hooks to run, or a caller waiting for
++/// everything queued before it to have run.
++enum Job {
++    Event(HookPayload),
++    Finished(oneshot::Sender<()>),
++}
++
 +struct Dispatcher {
-+    sender: mpsc::UnboundedSender<HookPayload>,
++    sender: mpsc::UnboundedSender<Job>,
 +}
 +
 +impl Dispatcher {
 +    fn spawn(config: PathBuf, on_failure: Box<dyn Fn(String) + Send + Sync>) -> Self {
-+        let (sender, mut receiver) = mpsc::unbounded_channel::<HookPayload>();
++        let (sender, mut receiver) = mpsc::unbounded_channel::<Job>();
 +        tauri::async_runtime::spawn(async move {
-+            while let Some(payload) = receiver.recv().await {
-+                run_event(&config, &payload, on_failure.as_ref()).await;
++            while let Some(job) = receiver.recv().await {
++                match job {
++                    Job::Event(payload) => run_event(&config, &payload, on_failure.as_ref()).await,
++                    Job::Finished(done) => {
++                        let _ = done.send(());
++                    }
++                }
 +            }
 +        });
 +        Self { sender }
 +    }
 +
 +    fn send(&self, payload: HookPayload) {
-+        let _ = self.sender.send(payload);
++        let _ = self.sender.send(Job::Event(payload));
++    }
++
++    /// Returns once every hook queued so far has run (each is bounded by its
++    /// timeout).
++    async fn finish(&self) {
++        let (done, finished) = oneshot::channel();
++        if self.sender.send(Job::Finished(done)).is_ok() {
++            let _ = finished.await;
++        }
 +    }
 +}
 +
@@ -1758,6 +1826,15 @@ index 0000000..4f9d9dd
 +    DISPATCHER
 +        .get_or_init(|| Dispatcher::spawn(hooks_file_path(), Box::new(notify_failure(app.clone()))))
 +        .send(payload);
++}
++
++/// For app exit: wait until the hooks already queued have run, so quitting
++/// never drops one (a `recording_stopped` hook that stops an external
++/// recorder, for one).
++pub async fn finish_queued() {
++    if let Some(dispatcher) = DISPATCHER.get() {
++        dispatcher.finish().await;
++    }
 +}
 +
 +/// A failed hook raises the app's system-error notification, which honours the
@@ -1901,6 +1978,22 @@ index 0000000..4f9d9dd
 +        assert_eq!(run.stdout.trim(), folder.canonicalize().unwrap().to_str().unwrap());
 +    }
 +
++    /// A take under ten seconds is discarded, folder included, possibly
++    /// before its queued `recording_stopped` hook starts. That hook still runs.
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn a_hook_runs_when_the_meeting_folder_is_already_gone() {
++        let dir = tempfile::tempdir().unwrap();
++        let gone = dir.path().join("Short take_2026");
++        let run = run_hook(
++            &hook(&["sh", "-c", "printf %s \"$MEETILY_MEETING_DIR\""], 10),
++            &recording_payload(&gone, "t"),
++        )
++        .await;
++        assert_eq!(run.outcome, HookOutcome::Exited { code: Some(0), success: true });
++        assert_eq!(run.stdout, gone.to_str().unwrap());
++    }
++
 +    #[cfg(unix)]
 +    #[tokio::test]
 +    async fn arguments_and_titles_are_never_shell_interpreted() {
@@ -1951,6 +2044,18 @@ index 0000000..4f9d9dd
 +        let run = run_hook(&hook(&["sh", "-c", "sleep 20 & echo launched"], 10), &recording_payload(dir.path(), "t")).await;
 +        assert_eq!(run.outcome, HookOutcome::Exited { code: Some(0), success: true });
 +        assert!(started.elapsed() < Duration::from_secs(5));
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn output_written_before_a_background_child_holds_the_pipe_is_kept() {
++        let dir = tempfile::tempdir().unwrap();
++        let run = run_hook(
++            &hook(&["sh", "-c", "echo launched; echo warned >&2; sleep 20 &"], 10),
++            &recording_payload(dir.path(), "t"),
++        )
++        .await;
++        assert_eq!((run.stdout.as_str(), run.stderr.as_str()), ("launched\n", "warned\n"));
 +    }
 +
 +    #[cfg(unix)]
@@ -2027,6 +2132,33 @@ index 0000000..4f9d9dd
 +        }
 +        // A stop hook never overtakes the start hook of the same recording.
 +        assert_eq!(std::fs::read_to_string(&log).unwrap(), "started\nstopped\n");
++    }
++
++    /// Quitting waits for the queue: a recording_stopped hook queued behind a
++    /// slow hook still runs before the app exits.
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn finish_returns_once_every_queued_hook_has_run() {
++        let dir = tempfile::tempdir().unwrap();
++        let log = dir.path().join("order");
++        let log_arg = log.to_str().unwrap();
++        let config = write_config(
++            dir.path(),
++            &serde_json::json!({"hooks": {
++                "recording_started": [{"command": ["sh", "-c", "sleep 1; echo started >> \"$1\"", "sh", log_arg]}],
++                "recording_stopped": [{"command": ["sh", "-c", "echo stopped >> \"$1\"", "sh", log_arg]}],
++            }})
++            .to_string(),
++        );
++        let dispatcher = Dispatcher::spawn(config, Box::new(|_| {}));
++        dispatcher.send(recording_payload(dir.path(), "t"));
++        dispatcher.send(HookPayload::new(
++            HookEvent::RecordingStopped,
++            Some(MeetingInfo { title: None, folder: Some(dir.path().to_path_buf()) }),
++            None,
++        ));
++        dispatcher.finish().await;
++        assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), "started\nstopped\n");
 +    }
 +}
 diff --git a/frontend/src-tauri/src/meeting_detection.rs b/frontend/src-tauri/src/meeting_detection.rs
