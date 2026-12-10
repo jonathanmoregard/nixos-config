@@ -75,9 +75,8 @@ follow_default_mic() {
       retry_at=""
       stop
       if [[ -n "$want" ]]; then
-        conf=$(mktemp --tmpdir meetily-echo-cancel.XXXXXX.conf)
-        # A config that cannot be written is a failed start (below).
-        cat >"$conf" <<CONF || { rm -f "$conf"; conf=""; }
+        # A config that cannot be made or written is a failed start (below).
+        if ! conf=$(mktemp --tmpdir meetily-echo-cancel.XXXXXX.conf) || ! cat >"$conf" <<CONF; then
 context.properties = { log.level = 2 }
 context.spa-libs = {
   audio.convert.* = audioconvert/libspa-audioconvert
@@ -106,6 +105,9 @@ context.modules = [
   }
 ]
 CONF
+          rm -f "$conf"
+          conf=""
+        fi
         nodes=""
         if [[ -n "$conf" ]]; then
           pipewire -c "$conf" >/dev/null 2>&1 &
