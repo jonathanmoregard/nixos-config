@@ -3,14 +3,16 @@
 # overlays/meetily-actuallyfree.nix, which prepends NOTIFYD (the fake
 # notification server command) and OBS_HOOK (meetily-obs-hook) to this file.
 #
-# usage: meetily-actuallyfree-smoke [start|skip|both] [--models DIR] [--keep]
+# usage: meetily-actuallyfree-smoke [start|skip|quit|both] [--models DIR] [--keep]
 #
 #   start     a fake "zoom" opens the mic; the fake notification server
 #             presses "Start recording"; the app must receive the press.
 #             Without --models the app then stops at "no transcription
 #             model", so the recording itself is only checked with --models.
 #   skip      as start, but presses "Skip"; nothing may record.
-#   both      (default) runs skip, then start.
+#   quit      as start, but the recording ends with the tray's Quit; quitting
+#             must still run the stop hook, which stops OBS (needs --models).
+#   both      runs skip, then start. With no mode: skip, start, then quit.
 #   --models  a directory of models (e.g. ~/.local/share/Meetily/models)
 #             linked into the throwaway profile; start mode then also requires
 #             the recording to start ("Recording started successfully").
@@ -60,7 +62,8 @@ fi
 if [[ "${1:-}" == __inner ]]; then
   # Runs inside dbus-run-session; see run_mode.
   mode=$2 T=$3
-  "${NOTIFYD[@]}" "$mode" "$T/notify.jsonl" "$T/notifyd.ready" &
+  # quit records as start does; only how the recording ends differs.
+  "${NOTIFYD[@]}" "${mode/quit/start}" "$T/notify.jsonl" "$T/notifyd.ready" &
   for _ in $(seq 50); do [[ -e "$T/notifyd.ready" ]] && break; sleep 0.1; done
   [[ -e "$T/notifyd.ready" ]] || { echo "fake notification server did not start" >&2; exit 1; }
 
@@ -77,7 +80,7 @@ if [[ "${1:-}" == __inner ]]; then
     if [[ -z "$done_after" ]]; then
       if [[ "$mode" == skip ]] && grep -qF "closed without starting (skip)" "$T/meetily.log"; then
         done_after=$((SECONDS + 10)) # watch 10 s for a recording that must not start
-      elif [[ "$mode" == start ]] && grep -qF "Start recording pressed" "$T/meetily.log"; then
+      elif [[ "$mode" != skip ]] && grep -qF "Start recording pressed" "$T/meetily.log"; then
         done_after=$((SECONDS + ${MODELS_WAIT:-5}))
       fi
     elif ((SECONDS >= done_after)) || grep -qF "Recording started successfully" "$T/meetily.log"; then
@@ -95,11 +98,14 @@ if [[ "${1:-}" == __inner ]]; then
   }
   if grep -qF "Recording started successfully" "$T/meetily.log"; then
     # Video: the recording_started hook gets OBS recording; let it run, then
-    # stop the recording from the tray menu, as a user would. The app
-    # discards a take under 10 s (its whole meeting folder), so run past that.
+    # stop the recording from the tray menu, as a user would (quit: quit
+    # Meetily from it instead). The app discards a take under 10 s (its
+    # whole meeting folder), so run past that.
     wait_log "Lifecycle hook recording_started" 70 && sleep 15
+    label="Stop Recording"
+    [[ "$mode" == quit ]] && label=Quit
     for _ in $(seq 10); do
-      "${NOTIFYD[@]}" click "Stop Recording" "$T/notify.jsonl" && break
+      "${NOTIFYD[@]}" click "$label" "$T/notify.jsonl" && break
       sleep 1
     done
     wait_log "Lifecycle hook recording_stopped" 40 || true
@@ -128,10 +134,10 @@ fi
 
 usage() { sed -n '/^# usage:/,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
 
-modes=(skip start) models="" keep=0
+modes=(skip start quit) models="" keep=0
 while (($#)); do
   case $1 in
-    start | skip) modes=("$1") ;;
+    start | skip | quit) modes=("$1") ;;
     both) modes=(skip start) ;;
     --models) models=$(realpath "$2"); shift ;;
     --keep) keep=1 ;;
@@ -310,27 +316,33 @@ JSON
       not grep -qF "Starting recording with default devices" "$log"
     check "skip: OBS was not launched" not test -s "$T/obs.pids"
   else
-    check "start: app received the Start recording press" \
+    check "$mode: app received the Start recording press" \
       grep -qF "Meeting prompt: Start recording pressed" "$log"
     if [[ -n "$models" ]]; then
-      check "start: recording began" \
+      check "$mode: recording began" \
         grep -qF "Starting recording with default devices" "$log"
-      check "start: recording running with the supplied models" \
+      check "$mode: recording running with the supplied models" \
         grep -qF "Recording started successfully" "$log"
-      check "start: the mic stream is the launcher's echo-cancelled source" \
+      check "$mode: the mic stream is the launcher's echo-cancelled source" \
         records_echo_cancelled "$T"
-      check "start: the recording_started hook got OBS recording" \
+      check "$mode: the recording_started hook got OBS recording" \
         grep -qF "Lifecycle hook recording_started \`$OBS_HOOK\` succeeded" "$log"
-      check "start: OBS ran in its own meetily-obs-*.scope, outside Meetily's" \
-        grep -qE '/meetily-obs-[^/]*\.scope$' "$T/obs.cgroup"
-      check "start: tray Stop Recording ran the stop hook, which stopped OBS" \
-        grep -qF "Lifecycle hook recording_stopped \`$OBS_HOOK\` stdout: OBS stopped recording" "$log"
-      check "start: OBS was not recording after the stop" \
-        grep -qF "Active: false" "$T/obs-status.txt"
-      check "start: the video file is in the meeting folder" \
+      if [[ "$mode" == start ]]; then
+        check "start: OBS ran in its own meetily-obs-*.scope, outside Meetily's" \
+          grep -qE '/meetily-obs-[^/]*\.scope$' "$T/obs.cgroup"
+        check "start: tray Stop Recording ran the stop hook, which stopped OBS" \
+          grep -qF "Lifecycle hook recording_stopped \`$OBS_HOOK\` stdout: OBS stopped recording" "$log"
+        check "start: OBS was not recording after the stop" \
+          grep -qF "Active: false" "$T/obs-status.txt"
+      else
+        # OBS goes with the app's Xvfb here; on a desktop it would record on.
+        check "quit: tray Quit ran the stop hook, which stopped OBS" \
+          grep -qF "Lifecycle hook recording_stopped \`$OBS_HOOK\` stdout: OBS stopped recording" "$log"
+      fi
+      check "$mode: the video file is in the meeting folder" \
         video_in_meeting_folder "$T/home/Documents"
     else
-      results+=("SKIP  start: recording began (needs --models)")
+      results+=("SKIP  $mode: recording began (needs --models)")
     fi
   fi
   check "$mode: echo canceller gone after the app exits" aec_source_gone

@@ -14,8 +14,12 @@
 #   systemd user scope, so Meetily quitting never takes OBS down
 #   mid-recording. Waits up to 30 s for the WebSocket, points OBS's recording
 #   at the meeting's video folder and starts it. An OBS already recording
-#   (the user's own recording) is left alone.
-# stop: stops OBS's recording if it is recording into this meeting's folder.
+#   (the user's own recording) is left alone. An OBS whose recording ignores
+#   that folder (Recording Type: Custom Output (FFmpeg)) fails the hook.
+# stop: stops OBS's recording if it is recording into this meeting's folder,
+#   then points OBS's recording back at the folder start found (kept meanwhile
+#   in $XDG_STATE_HOME/meetily-obs-hook/): OBS saves that setting in the
+#   user's profile.
 #
 # Errors exit non-zero with one line on stderr; Meetily logs it and notifies.
 
@@ -25,6 +29,8 @@ die() {
 }
 
 config=${XDG_CONFIG_HOME:-$HOME/.config}/obs-studio/plugin_config/obs-websocket/config.json
+# The recording folder OBS had before start pointed it at a meeting.
+state=${XDG_STATE_HOME:-$HOME/.local/state}/meetily-obs-hook/record-directory
 
 obs_running() { pgrep -u "$(id -u)" -x 'obs|\.obs-wrapped' >/dev/null; }
 
@@ -81,6 +87,20 @@ wait_for_websocket() {
 
 recording() { obs-cmd recording status-active >/dev/null 2>&1; }
 
+record_directory() {
+  local out
+  out=$(obs-cmd record-directory get) || die "Cannot read OBS's recording folder."
+  sed -n 's/^Current record directory: //p' <<<"$out"
+}
+
+# Points OBS's recording back at the folder start saved.
+restore_record_directory() {
+  [[ -e "$state" ]] || return 0
+  obs-cmd record-directory set "$(<"$state")" >/dev/null ||
+    die "Could not point OBS's recording back at $(<"$state"); set it in OBS (Settings > Output)."
+  rm -f "$state"
+}
+
 # wait_recording true|false: OBS takes a moment to report a start or a stop.
 wait_recording() {
   local _ now
@@ -112,8 +132,22 @@ case "${1:-}" in
       die "OBS is already recording; that recording is left alone and this meeting gets no video."
     fi
     mkdir -p "$video_dir"
+    # A folder still kept from a meeting whose stop did not put it back wins.
+    if [[ ! -e "$state" ]]; then
+      previous=$(record_directory)
+      mkdir -p "$(dirname "$state")"
+      printf '%s\n' "$previous" >"$state"
+    fi
     obs-cmd record-directory set "$video_dir" >/dev/null || die "OBS refused $video_dir as its recording folder."
-    obs-cmd recording start >/dev/null || die "OBS did not start recording."
+    folder=$(record_directory)
+    if [[ "$folder" != "$video_dir" ]]; then
+      restore_record_directory
+      die "OBS records into a folder of its own (Settings > Output > Recording, Type: Custom Output (FFmpeg)); this meeting gets no video. Use the Standard type."
+    fi
+    if ! obs-cmd recording start >/dev/null; then
+      restore_record_directory
+      die "OBS did not start recording."
+    fi
     wait_recording true ||
       die "OBS accepted the start but is not recording. Check the OBS window (on its first run a setup wizard holds recording back)."
     echo "OBS is recording into $video_dir"
@@ -125,19 +159,19 @@ case "${1:-}" in
     fi
     connect_url
     wait_for_websocket 10
-    if ! recording; then
-      echo "OBS is not recording; nothing to stop."
-      exit 0
-    fi
-    folder=$(obs-cmd record-directory get) || die "Cannot read OBS's recording folder; stop it in OBS."
-    folder=$(sed -n 's/^Current record directory: //p' <<<"$folder")
+    folder=$(record_directory)
     if [[ "$folder" != "$video_dir" ]]; then
-      echo "OBS is recording into ${folder:-another folder}, not this meeting's; left alone."
+      echo "OBS's recording folder is ${folder:-another folder}, not this meeting's; left alone."
       exit 0
     fi
-    obs-cmd recording stop >/dev/null || die "OBS did not stop recording; stop it in OBS."
-    wait_recording false || die "OBS still reports recording after the stop; stop it in OBS."
-    echo "OBS stopped recording; the video is in $video_dir"
+    if recording; then
+      obs-cmd recording stop >/dev/null || die "OBS did not stop recording; stop it in OBS."
+      wait_recording false || die "OBS still reports recording after the stop; stop it in OBS."
+      echo "OBS stopped recording; the video is in $video_dir"
+    else
+      echo "OBS is not recording; nothing to stop."
+    fi
+    restore_record_directory
     ;;
   *) die "usage: meetily-obs-hook start|stop" ;;
 esac
