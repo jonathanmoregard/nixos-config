@@ -175,9 +175,26 @@ let
     ln -s ${meetilyLauncher}/bin/meetily $out/bin/meetily
   '';
 
+  # Video next to the audio: OBS records while Meetily records. A Meetily
+  # lifecycle hook (start|stop), declared in home/meetily.nix; see
+  # meetily-actuallyfree/obs-hook.sh. OBS comes from here, not from PATH.
+  meetily-obs-hook = prev.writeShellApplication {
+    name = "meetily-obs-hook";
+    runtimeInputs = [
+      prev.obs-studio
+      prev.obs-cmd
+      prev.jq
+      prev.systemd
+      prev.procps
+      prev.coreutils
+      prev.gnused
+    ];
+    text = builtins.readFile ./meetily-actuallyfree/obs-hook.sh;
+  };
+
   # `nix run .#meetily-actuallyfree-smoke` — end-to-end wiring check
-  # (detection → consent notification → recording start) in a throwaway
-  # profile; see meetily-actuallyfree/smoke.sh.
+  # (detection → consent notification → recording start → OBS video via the
+  # hook → tray stop) in a throwaway profile; see meetily-actuallyfree/smoke.sh.
   smokeNotifyd = prev.python3.withPackages (ps: [ ps.dbus-fast ]);
   meetily-actuallyfree-smoke = prev.writeShellApplication {
     name = "meetily-actuallyfree-smoke";
@@ -189,6 +206,7 @@ let
       prev.pulseaudio
       prev.dbus
       prev.xvfb-run
+      prev.obs-cmd
       prev.jq
       prev.sqlite
       prev.findutils
@@ -201,10 +219,11 @@ let
     ];
     text = ''
       NOTIFYD=(${lib.getExe smokeNotifyd} ${./meetily-actuallyfree/fake-notifyd.py})
+      OBS_HOOK=${lib.getExe meetily-obs-hook}
     ''
     + builtins.readFile ./meetily-actuallyfree/smoke.sh;
   };
 in
 {
-  inherit meetily-actuallyfree meetily-actuallyfree-unwrapped meetily-actuallyfree-smoke;
+  inherit meetily-actuallyfree meetily-actuallyfree-unwrapped meetily-actuallyfree-smoke meetily-obs-hook;
 }

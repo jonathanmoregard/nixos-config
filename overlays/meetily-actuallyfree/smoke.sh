@@ -1,7 +1,7 @@
 # meetily-actuallyfree-smoke: end-to-end check that detection, the consent
 # prompt and recording start are wired together. Packaged by
 # overlays/meetily-actuallyfree.nix, which prepends NOTIFYD (the fake
-# notification server command) to this file.
+# notification server command) and OBS_HOOK (meetily-obs-hook) to this file.
 #
 # usage: meetily-actuallyfree-smoke [start|skip|both] [--models DIR] [--keep]
 #
@@ -15,6 +15,11 @@
 #             linked into the throwaway profile; start mode then also requires
 #             the recording to start ("Recording started successfully").
 #             A ggml-*.bin in it is selected as the Whisper transcription model.
+#             The recording also runs the OBS hook from hooks.json, as
+#             home/meetily.nix declares it: real OBS, launched on the Xvfb
+#             display in its own systemd user scope, must record video into
+#             the meeting folder; the tray menu's Stop Recording (clicked over
+#             D-Bus) must run the stop hook, which stops that recording.
 #   --keep    keep the throwaway profile and logs (default: kept only on FAIL).
 #
 # Isolation: HOME and XDG_{DATA,CONFIG,CACHE}_HOME are throwaway, D-Bus is a
@@ -26,7 +31,8 @@
 # So it refuses to run while your own Meetily is open: its detector would see
 # the fake "zoom" (a real prompt, or a real recording with automation on),
 # and a recording of yours would hear the silent smoke mic. Quit Meetily (or
-# `systemctl --user stop meetily`) first.
+# `systemctl --user stop meetily`) first. Nor while OBS runs: the test's hook
+# would drive that OBS instead of launching its own.
 
 if [[ "${1:-}" == __display ]]; then
   # Runs under xvfb-run: the app, plus a probe that records the main window's
@@ -34,6 +40,9 @@ if [[ "${1:-}" == __display ]]; then
   # .desktop whose StartupWMClass matches it; the window sets no _NET_WM_ICON.
   # Xvfb has no window manager, so the window is found by title with xwininfo.
   T=$2
+  # OBS, which the recording hook launches here, renders with Mesa's
+  # software GL on Xvfb.
+  export LIBGL_ALWAYS_SOFTWARE=1
   meetily &
   m=$!
   trap 'kill "$m" 2>/dev/null' TERM INT EXIT
@@ -79,6 +88,36 @@ if [[ "${1:-}" == __inner ]]; then
   # Which source each recording stream reads, while the app still runs.
   pactl --format=json list sources >"$T/sources.json" 2>/dev/null || true
   pactl --format=json list source-outputs >"$T/source-outputs.json" 2>/dev/null || true
+  wait_log() { # wait_log TEXT SECONDS
+    local _
+    for _ in $(seq "$2"); do grep -qF "$1" "$T/meetily.log" && return 0; sleep 1; done
+    return 1
+  }
+  if grep -qF "Recording started successfully" "$T/meetily.log"; then
+    # Video: the recording_started hook gets OBS recording; let it run, then
+    # stop the recording from the tray menu, as a user would. The app
+    # discards a take under 10 s (its whole meeting folder), so run past that.
+    wait_log "Lifecycle hook recording_started" 70 && sleep 15
+    for _ in $(seq 10); do
+      "${NOTIFYD[@]}" click "Stop Recording" "$T/notify.jsonl" && break
+      sleep 1
+    done
+    wait_log "Lifecycle hook recording_stopped" 40 || true
+  fi
+  # The OBS the hook launched: the one on this run's OBS config. Where it
+  # ran and whether it still records; then it goes (it outlives Meetily).
+  for p in $(pgrep -x .obs-wrapped); do
+    if grep -qzxF "XDG_CONFIG_HOME=$T/config" "/proc/$p/environ" 2>/dev/null; then
+      echo "$p" >>"$T/obs.pids"
+      cat "/proc/$p/cgroup" >>"$T/obs.cgroup"
+      OBS_WEBSOCKET_URL="obsws://localhost:4455/$(jq -r .server_password \
+        "$T/config/obs-studio/plugin_config/obs-websocket/config.json")" \
+        obs-cmd recording status >>"$T/obs-status.txt" 2>&1 || true
+      kill "$p" 2>/dev/null || true
+      for _ in $(seq 20); do kill -0 "$p" 2>/dev/null || break; sleep 0.5; done
+      kill -9 "$p" 2>/dev/null || true
+    fi
+  done
   kill "$zoom_pid" 2>/dev/null || true
   pkill -TERM -P "$app" 2>/dev/null || true
   kill "$app" 2>/dev/null || true
@@ -113,6 +152,12 @@ if [[ "$owner" != *"boolean false"* ]] || pgrep -u "$(id -u)" -x '.meetily-wrapp
   echo "meetily-actuallyfree-smoke: your Meetily is running (or the session bus cannot tell);" >&2
   echo "this test would show it a fake call and swap its microphone." >&2
   echo "Quit it (or: systemctl --user stop meetily), then run again." >&2
+  exit 2
+fi
+# The test's hook drives whichever OBS runs: it must launch its own.
+if pgrep -u "$(id -u)" -x 'obs|\.obs-wrapped' >/dev/null; then
+  echo "meetily-actuallyfree-smoke: OBS is running; the test's Meetily would make it record." >&2
+  echo "Quit OBS, then run again." >&2
   exit 2
 fi
 
@@ -158,6 +203,15 @@ aec_source_gone() {
     pactl list short sources | grep -qF "$aec_source" || return 0
     sleep 0.5
   done
+  return 1
+}
+# OBS's video landed in a video/ folder of a meeting folder Meetily made
+# (the one holding Meetily's metadata.json).
+video_in_meeting_folder() {
+  local video
+  while IFS= read -r video; do
+    [[ -e "$(dirname "$(dirname "$video")")/metadata.json" ]] && return 0
+  done < <(find "$1" -path '*/video/*' -type f -size +0)
   return 1
 }
 consent_notified() {
@@ -220,6 +274,15 @@ JSON
   # The first-run "Meetily records audio" notice, ticked "don't show again";
   # until it is acknowledged the app ignores detected meetings.
   echo '{"permanentlyAcknowledged": true}' >"$T/data/com.meetily.ai/recording-notice.json"
+  # The OBS hook as home/meetily.nix declares it.
+  jq -n --arg hook "$OBS_HOOK" '{hooks: {
+      recording_started: [{command: [$hook, "start"], timeout_secs: 60}],
+      recording_stopped: [{command: [$hook, "stop"], timeout_secs: 30}]}}' \
+    >"$T/data/Meetily/hooks.json"
+  # OBS as after its first run: on that run its setup wizard holds recording
+  # back. No obs-websocket config: the hook writes one when it launches OBS.
+  mkdir -p "$T/config/obs-studio"
+  printf '[General]\nFirstRun=true\n' >"$T/config/obs-studio/user.ini"
   if [[ -n "$models" ]]; then
     ln -s "$models" "$T/data/Meetily/models"
     seed_whisper "$T/data/Meetily/meeting_minutes.sqlite"
@@ -234,7 +297,7 @@ JSON
 
   local log="$T/meetily.log" n="$T/notify.jsonl"
   touch "$n"
-  touch "$T/window-class.txt"
+  touch "$T/window-class.txt" "$T/obs.cgroup" "$T/obs-status.txt"
   check "$mode: window class matches the packaged .desktop, whose icon exists" \
     desktop_matches_window "$T/window-class.txt"
   check "$mode: detector saw the fake zoom on the mic" \
@@ -245,6 +308,7 @@ JSON
       grep -qF "Meeting prompt closed without starting (skip)" "$log"
     check "skip: nothing started recording" \
       not grep -qF "Starting recording with default devices" "$log"
+    check "skip: OBS was not launched" not test -s "$T/obs.pids"
   else
     check "start: app received the Start recording press" \
       grep -qF "Meeting prompt: Start recording pressed" "$log"
@@ -255,6 +319,16 @@ JSON
         grep -qF "Recording started successfully" "$log"
       check "start: the mic stream is the launcher's echo-cancelled source" \
         records_echo_cancelled "$T"
+      check "start: the recording_started hook got OBS recording" \
+        grep -qF "Lifecycle hook recording_started \`$OBS_HOOK\` succeeded" "$log"
+      check "start: OBS ran in its own meetily-obs-*.scope, outside Meetily's" \
+        grep -qE '/meetily-obs-[^/]*\.scope$' "$T/obs.cgroup"
+      check "start: tray Stop Recording ran the stop hook, which stopped OBS" \
+        grep -qF "Lifecycle hook recording_stopped \`$OBS_HOOK\` stdout: OBS stopped recording" "$log"
+      check "start: OBS was not recording after the stop" \
+        grep -qF "Active: false" "$T/obs-status.txt"
+      check "start: the video file is in the meeting folder" \
+        video_in_meeting_folder "$T/home/Documents"
     else
       results+=("SKIP  start: recording began (needs --models)")
     fi
