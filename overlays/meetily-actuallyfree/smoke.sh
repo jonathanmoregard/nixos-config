@@ -1,7 +1,9 @@
 # meetily-actuallyfree-smoke: end-to-end check that detection, the consent
 # prompt and recording start are wired together. Packaged by
 # overlays/meetily-actuallyfree.nix, which prepends NOTIFYD (the fake
-# notification server command) and OBS_HOOK (meetily-obs-hook) to this file.
+# notification server command), OBS_HOOK (meetily-obs-hook) and HOOKS_JSON
+# (meetily-obs-hooks-json, the hooks.json home/meetily.nix installs) to this
+# file.
 #
 # usage: meetily-actuallyfree-smoke [start|skip|quit|both] [--models DIR] [--keep]
 #
@@ -17,8 +19,8 @@
 #             linked into the throwaway profile; start mode then also requires
 #             the recording to start ("Recording started successfully").
 #             A ggml-*.bin in it is selected as the Whisper transcription model.
-#             The recording also runs the OBS hook from hooks.json, as
-#             home/meetily.nix declares it: real OBS, launched on the Xvfb
+#             The recording also runs the OBS hook from the hooks.json
+#             home/meetily.nix installs: real OBS, launched on the Xvfb
 #             display in its own systemd user scope, must record video into
 #             the meeting folder; the tray menu's Stop Recording (clicked over
 #             D-Bus) must run the stop hook, which stops that recording.
@@ -280,11 +282,8 @@ JSON
   # The first-run "Meetily records audio" notice, ticked "don't show again";
   # until it is acknowledged the app ignores detected meetings.
   echo '{"permanentlyAcknowledged": true}' >"$T/data/com.meetily.ai/recording-notice.json"
-  # The OBS hook as home/meetily.nix declares it.
-  jq -n --arg hook "$OBS_HOOK" '{hooks: {
-      recording_started: [{command: [$hook, "start"], timeout_secs: 60}],
-      recording_stopped: [{command: [$hook, "stop"], timeout_secs: 30}]}}' \
-    >"$T/data/Meetily/hooks.json"
+  # The OBS hook: the hooks.json home/meetily.nix installs.
+  install -m 644 "$HOOKS_JSON" "$T/data/Meetily/hooks.json"
   # OBS as after its first run: on that run its setup wizard holds recording
   # back. No obs-websocket config: the hook writes one when it launches OBS.
   mkdir -p "$T/config/obs-studio"

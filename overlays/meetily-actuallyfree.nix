@@ -191,6 +191,14 @@ let
     ];
     text = builtins.readFile ./meetily-actuallyfree/obs-hook.sh;
   };
+  # Meetily's hooks.json running that hook. home/meetily.nix installs this
+  # file and the smoke test runs the app on it.
+  meetily-obs-hooks-json = prev.writeText "meetily-hooks.json" (builtins.toJSON {
+    hooks = {
+      recording_started = [ { command = [ (lib.getExe meetily-obs-hook) "start" ]; timeout_secs = 60; } ];
+      recording_stopped = [ { command = [ (lib.getExe meetily-obs-hook) "stop" ]; timeout_secs = 30; } ];
+    };
+  });
 
   # `nix run .#meetily-actuallyfree-smoke` — end-to-end wiring check
   # (detection → consent notification → recording start → OBS video via the
@@ -220,10 +228,12 @@ let
     text = ''
       NOTIFYD=(${lib.getExe smokeNotifyd} ${./meetily-actuallyfree/fake-notifyd.py})
       OBS_HOOK=${lib.getExe meetily-obs-hook}
+      HOOKS_JSON=${meetily-obs-hooks-json}
     ''
     + builtins.readFile ./meetily-actuallyfree/smoke.sh;
   };
 in
 {
-  inherit meetily-actuallyfree meetily-actuallyfree-unwrapped meetily-actuallyfree-smoke meetily-obs-hook;
+  inherit meetily-actuallyfree meetily-actuallyfree-unwrapped meetily-actuallyfree-smoke meetily-obs-hook
+    meetily-obs-hooks-json;
 }
