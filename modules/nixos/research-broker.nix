@@ -58,14 +58,12 @@ let
   src = pkgs.research-agent-mcp.src;
   codeLink = "/etc/research-broker/code";
 
-  # A terminal stop (SIGTERM) serves registered runs out (DRAIN_RUNS_BUDGET_S),
-  # and keeps accepting requests meanwhile: one taken just before the budget
-  # ends is then joined by server_close(), bounded by its route timeout (the
-  # longest, a scraper act, after a capability read), behind the read grace
-  # for connections still sending. Then two state writes. systemd's SIGKILL
-  # must come after all of it, or the run registry handover is lost.
-  timeoutStopS = 335;
-  stopMarginS = 15;
+  # A stop (SIGTERM, or a SIGHUP handover) fixes one deadline, STOP_BUDGET_S
+  # after the signal, and the broker enforces it itself: the serve-out of
+  # registered runs and every wait a request starts during the drain end by
+  # it. The final state write follows, within STOP_RESERVE_S. systemd's
+  # SIGKILL must come after both, or the run registry handover is lost.
+  timeoutStopS = 375;
   stop = pkgs.research-agent-mcp.brokerStop or null;
   secs = x: toString (if builtins.isFloat x && x == builtins.floor x then builtins.floor x else x);
 
@@ -89,10 +87,9 @@ let
 in
 lib.mkIf pkgs.research-agent-mcp.hasBroker {
   assertions = lib.optional (stop != null) {
-    assertion = timeoutStopS >= stop.runsBudget + stop.readGrace + stop.healthRead + stop.longestRoute + stopMarginS;
-    message = "research-broker: TimeoutStopSec = ${toString timeoutStopS} s is under the broker's terminal stop "
-      + "(runs ${secs stop.runsBudget} + read grace ${secs stop.readGrace} + capability read "
-      + "${secs stop.healthRead} + longest route ${secs stop.longestRoute} + ${toString stopMarginS} s margin; "
+    assertion = timeoutStopS >= stop.budget + stop.reserve;
+    message = "research-broker: TimeoutStopSec = ${toString timeoutStopS} s is under the broker's stop deadline "
+      + "(STOP_BUDGET_S ${secs stop.budget} + STOP_RESERVE_S ${secs stop.reserve}; "
       + "research-agent broker/config.py)";
   };
   # What RESEARCH_BROKER_CODE_LINK names; re-pointed by every switch's
