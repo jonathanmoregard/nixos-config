@@ -35,6 +35,19 @@ let
   # Captured here: inside the guest module below, `config` is the guest's.
   hostJonathanUid = config.users.users.jonathan.uid;
   researchAgentSrc = pkgs.research-agent-mcp.src;
+  # The ONLY shared source the chromium VM may see: the scraper/ subdir of
+  # the pinned research-agent source. Context dropped as for the share
+  # itself (an attribute name cannot carry it; the restart trigger keeps
+  # the path in the host closure).
+  scraperSrc = builtins.unsafeDiscardStringContext "${researchAgentSrc}/scraper";
+  # Exact-match allowlist of host share sources. A lexical "not a parent
+  # of reports/" check was bypassable with `scraper/..`, symlinks or
+  # doubled separators (refuter, 2026-10-03).
+  scraperApprovedShares = [
+    scraperSrc
+    "/var/lib/scraper-bearer"
+    "/var/lib/scraper/vm-ssh"
+  ];
 in
 {
   # Per-boot bearer token. Random, never persisted across reboots. The
@@ -93,8 +106,12 @@ in
             # explicitly. (Verified via:
             # `nix eval .#nixosConfigurations.dellan.config.microvm.vms.scraper.config.config.microvm.shares`.)
             # Context dropped and restart wired as in research-agent-microvm.nix.
-            source = builtins.unsafeDiscardStringContext "${researchAgentSrc}";
-            mountPoint = "/workspace";
+            # ONLY the scraper/ subdir: this VM runs attacker JS with open
+            # egress and needs nothing else of the repo (mcp_server, agent
+            # prompts, scripts). Mounted at the same /workspace/scraper
+            # path, so ExecStart is unchanged. See the share assertion below.
+            source = scraperSrc;
+            mountPoint = "/workspace/scraper";
             tag = "workspace";
             proto = "virtiofs";
             readOnly = true;
@@ -252,6 +269,13 @@ in
       # admitted by the guest firewall, or the forward dies the same
       # silent death. Fails the build, not the runtime.
       assertions = [{
+        # The scraper is the least-trusted VM: chromium runs attacker JS
+        # with open egress, so every share must be an exactly-approved
+        # path. Security review 2026-10-03, finding B1.
+        assertion = lib.all (s: builtins.elem s.source scraperApprovedShares) config.microvm.shares;
+        message = "scraper microvm: share source not in scraperApprovedShares (approved: ${lib.concatStringsSep ", " scraperApprovedShares})";
+      }
+      {
         assertion = lib.all (p:
           p.from or "host" != "host"
           || p.proto or "tcp" != "tcp"

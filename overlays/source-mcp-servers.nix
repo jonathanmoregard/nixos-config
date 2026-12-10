@@ -21,6 +21,27 @@ let
     in
     pythonSet.mkVirtualEnv name workspace.deps.default;
 
+  # The broker's stop deadline, in seconds, from its operator inputs
+  # (research-agent broker/config.py); null when src ships no broker. Read
+  # from the input like hasBroker (no import-from-derivation); a constant
+  # renamed upstream fails evaluation here instead of drifting. The broker
+  # enforces one deadline itself, STOP_BUDGET_S after the signal (every wait
+  # a drain starts is clamped to it), then writes its state within
+  # STOP_RESERVE_S, so no route timeout enters the sum.
+  # research-broker.nix asserts its TimeoutStopSec covers budget + reserve.
+  brokerStop =
+    let
+      file = "${research-agent-src}/broker/config.py";
+      text = builtins.readFile file;
+      num = name:
+        let m = builtins.match ".*\n${name} = ([0-9.]+)\n.*" text;
+        in if m == null then throw "${file}: no `${name} = <seconds>` line" else builtins.fromJSON (builtins.head m);
+    in
+    if !builtins.pathExists file then null else {
+      budget = num "STOP_BUDGET_S";
+      reserve = num "STOP_RESERVE_S";
+    };
+
   researchAgentVenv = mkVenv {
     name = "research-agent-env";
     src = research-agent-src;
@@ -56,6 +77,10 @@ in
     # (Determinate Nix) a flake input's path without context is an unrealised
     # placeholder; a derivation's output path is real under any evaluator.
     src = prev.runCommand "research-agent-src" { } "cp -r ${research-agent-src} $out";
+    # Read from the input, not from `src`: a path inside a derivation output
+    # would make evaluation build it first (import-from-derivation).
+    hasBroker = builtins.pathExists "${research-agent-src}/broker/server.py";
+    inherit brokerStop;
   };
 
   # config.json comes from the same rev: it names the child binary and the

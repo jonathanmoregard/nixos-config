@@ -32,10 +32,27 @@ read_int() {
   printf '%s' "$v"
 }
 
+# A drained roll of this VM in progress: exit, no strike (see the call
+# before the state switch below). Checked there AND again where a restart
+# is queued: a tick that passed the first check just before the roll set
+# its marker probes the VM the roll is restarting, and the strike that
+# probe adds must not turn into a competing restart.
+stand_down_for_roll() {
+  local roll_state
+  [ -e /run/research-vm-roll/scraper/marked ] || return 0
+  roll_state=$(systemctl show -P ActiveState research-vm-roll@scraper.service 2>/dev/null || true)
+  if [ "$roll_state" = active ] || [ "$roll_state" = activating ]; then
+    echo "healthcheck: drained roll in progress (research-vm-roll@scraper); $1"
+    echo 0 > "$COUNT_FILE"
+    exit 0
+  fi
+}
+
 # Restart the VM unless the burst budget is exhausted — mirrors
 # the research-agent twin; see that file for full rationale.
 restart_or_give_up() {
   local why="$1" now burst
+  stand_down_for_roll "not restarting"
   now=$(date +%s)
   burst=$(read_int "$BURST_FILE")
   if [ "$burst" -ge "$GIVEUP_AFTER" ]; then
@@ -65,6 +82,18 @@ restart_or_give_up() {
 # 'active' / 'failed' warrant attention; 'inactive' is operator
 # action (silently exit), 'activating' / 'deactivating' are
 # transient and systemd's own timeouts handle them.
+# Drained roll in progress (research-vm-roll.nix): the scraper is being
+# restarted on purpose, every research slot is held, nothing is
+# dialling it. Like a fresh heartbeat: skip the probe, no strike.
+# Only while that roll unit is actually running: the marker lives in
+# a jonathan-owned dir, so a stale or planted one must not silence
+# the watchdog. BEFORE the state switch: while the roll runs, a unit
+# its restart left `failed` is the roll's to report (it releases every
+# slot and exits at once, and this watchdog recovers the VM from its
+# next tick), and the `failed` arm below would otherwise restart it
+# while the roll still holds every slot.
+stand_down_for_roll "not probing"
+
 state=$(systemctl is-active microvm@scraper.service 2>/dev/null || true)
 case "$state" in
   active) ;;
@@ -93,7 +122,12 @@ count=$(read_int "$COUNT_FILE")
 # killing a warm guest every ~15min once 3 misses lined up. The
 # scraper renders JS with chromium on 2 vcpus — banner latency
 # spikes past 5s under load are routine, not a liveness signal.
-if ssh-keyscan -t @keyscanTypes@ -p 2225 -T 10 127.0.0.1 2>/dev/null | grep -q '^[^#]'; then
+# And its API: /health (no bearer) answering status ok, the drained
+# roll's readiness for this VM (research-vm-roll.sh, ready()). A roll that
+# gives up on it hands the VM to this watchdog, so a guest whose sshd
+# answers while its API does not must count here too.
+if ssh-keyscan -t @keyscanTypes@ -p 2225 -T 10 127.0.0.1 2>/dev/null | grep -q '^[^#]' \
+  && curl -fsS -m 10 http://127.0.0.1:8123/health 2>/dev/null | jq -e '.status == "ok"' >/dev/null 2>&1; then
   if [ "$count" -gt 0 ]; then
     echo "healthcheck: recovered after $count consecutive failures"
   fi
