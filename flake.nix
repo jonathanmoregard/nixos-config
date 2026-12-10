@@ -211,7 +211,7 @@
     # old: research-agent main HEAD, i.e. what the hosts run and what
     # code^-1 (a revert of the bump) rolls back to. It decays whenever main moves: re-pin to main
     # HEAD and re-run the lane before the merge it gates (§12.6 step 0).
-    # new: the egress-broker branch head (research-agent#41), the exact
+    # new: the egress-broker branch head (research-agent#54), the exact
     # merge candidate at that same run; bump to the merge commit in
     # nixos-B. Revs in the URL, like aggregator-src above: `nix flake
     # update` on a fully pinned ref changes nothing.
@@ -219,11 +219,11 @@
     #   nix build "path:$PWD#legacyPackages.x86_64-linux.vmLanes.egress-switchover" -L \
     #     --override-input research-agent-new path:<research-agent checkout>
     research-agent-old = {
-      url = "github:jonathanmoregard/research-agent/2cdb1889a19a3c652e1cf10d7e1894b91d6ee118";
+      url = "github:jonathanmoregard/research-agent/27e41543775be5b8019bf3e928ab616b7a4da9bd";
       flake = false;
     };
     research-agent-new = {
-      url = "github:jonathanmoregard/research-agent/b2b2b26d9b742a6e967c35120b19dc5d8b2ba4f7";
+      url = "github:jonathanmoregard/research-agent/0cf8d70b9942848b3131457635aa8e72477a15bd";
       flake = false;
     };
   };
