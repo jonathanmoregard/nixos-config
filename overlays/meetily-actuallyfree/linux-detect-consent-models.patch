@@ -1,3 +1,17 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 974872c..46afbc8 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,6 +2,9 @@
+ 
+ ## Unreleased
+ 
++- Add user lifecycle hooks: commands in `hooks.json` run on meeting detected/ended
++  and recording started/stopped, without a shell and without blocking recording
++  ([docs/HOOKS.md](docs/HOOKS.md)).
+ - macOS stability candidate (0.2.22, not yet published): fix idle tap startup,
+   keep microphone recording during a system-tap stall, refresh Audio Capture
+   permission state, and show unknown backend start errors (#46/#47/#53).
 diff --git a/Cargo.lock b/Cargo.lock
 index 5f59cb9..4f0f4c9 100644
 --- a/Cargo.lock
@@ -11,7 +25,7 @@ index 5f59cb9..4f0f4c9 100644
   "once_cell",
   "ort",
 diff --git a/docs/DEVELOPMENT_MAP.md b/docs/DEVELOPMENT_MAP.md
-index 47015f8..2435e64 100644
+index 47015f8..4e2a195 100644
 --- a/docs/DEVELOPMENT_MAP.md
 +++ b/docs/DEVELOPMENT_MAP.md
 @@ -199,6 +199,18 @@ state for dialogs, including native activation events and stale-response guards.
@@ -33,6 +47,180 @@ index 47015f8..2435e64 100644
  ## 4. Optional download ownership and UI synchronization
  
  ### October integration interfaces
+@@ -395,6 +407,21 @@ WeSpeaker embeddings in Pyannote live sessions and as a separate identity
+ matcher for Nemotron live and both post-call paths. Nemotron remains the selected
+ diarizer; its channel numbers never establish persistent identity.
+ 
++User lifecycle hooks ([HOOKS.md](HOOKS.md), `lifecycle_hooks.rs`) run commands
++listed in the data root's `hooks.json`. `meeting_detection.rs` fires
++`meeting_detected`/`meeting_ended` where it emits `meeting-detected`/`meeting-ended`;
++both start paths in `audio/recording_commands.rs` fire `recording_started` after
++`recording-started`, and `stop_recording_impl` fires `recording_stopped` once it
++holds the stop guard, before finalising. `fire` only enqueues: one worker owns
++the queue and runs hooks serially (event order, then config order), so a hook
++cannot block or veto recording and a stop hook never overtakes its start hook.
++The file is re-read per event and never written. `cargo test --lib lifecycle_hooks`
++covers config parsing on every platform and, on Unix, real child processes:
++stdin payload, environment, working directory, literal arguments and titles,
++ordering, timeout kill, background children holding output, and failure
++reporting. Windows/macOS spawning and the call sites themselves are covered only
++by compilation; there is no settings UI.
++
+ From `frontend/`, run all frontend test files in separate Bun processes. The
+ portable runner discovers `tests/**/*.test.{js,mjs,ts,tsx}` and fails if any file
+ fails. CI uses the same command, including optional-download, diarization, Labs,
+@@ -432,6 +459,7 @@ or with standalone TypeScript checking. When using pnpm in this environment,
+ | [V0218_DOWNLOAD_FIX.md](V0218_DOWNLOAD_FIX.md) | Async stack-overflow diagnosis; keep large checksum buffers off the future's inline stack. |
+ | [NEMOTRON_NATIVE_ACTIVATION.md](NEMOTRON_NATIVE_ACTIVATION.md) | Native download/activation lifetime regression and verification. |
+ | [UPSTREAM_0_4_1_PORTS.md](UPSTREAM_0_4_1_PORTS.md) | Selective upstream integration decisions. |
++| [HOOKS.md](HOOKS.md) | User lifecycle hooks: file location, events, payload, ordering, timeouts, security. |
+ 
+ The public release documented in README is distinct from a local candidate.
+ Development labels 0.2.18–0.2.20 in historical notes were consolidated into the
+diff --git a/docs/HOOKS.md b/docs/HOOKS.md
+new file mode 100644
+index 0000000..ab73c23
+--- /dev/null
++++ b/docs/HOOKS.md
+@@ -0,0 +1,138 @@
++# Lifecycle hooks
++
++Meetily can run your own commands when a meeting app is detected or ends and
++when a recording starts or stops. Use them to start a screen recorder, mute
++notifications, set a chat status, or copy files into the meeting folder. Hooks
++are off until you create the file below. There is no settings UI.
++
++## The hooks file
++
++Hooks live in `hooks.json` in Meetily's data root (`src-tauri/src/paths.rs`):
++
++| Platform | Path |
++| --- | --- |
++| Windows | `<app folder>\data\hooks.json`; if the app folder is not writable, `%APPDATA%\Meetily\hooks.json` |
++| Linux standalone build | `<executable directory>/data/hooks.json`; if not writable, `$XDG_DATA_HOME/Meetily/hooks.json` (normally `~/.local/share/Meetily/hooks.json`) |
++| Linux AppImage and packaged builds whose install directory is read-only | `$XDG_DATA_HOME/Meetily/hooks.json` |
++| macOS | `~/Library/Application Support/Meetily/hooks.json` |
++
++The app log names the data root at startup (`📁 … data root`).
++
++```json
++{
++  "hooks": {
++    "recording_started": [
++      { "command": ["/usr/local/bin/my-hook", "start"], "timeout_secs": 30 }
++    ],
++    "recording_stopped": [
++      { "command": ["/usr/local/bin/my-hook", "stop"] }
++    ]
++  }
++}
++```
++
++- `hooks` maps an event name to a list of hooks. Every key is optional.
++- `command` is the program and its arguments as a list. It is started
++  directly, **never through a shell**, so no quoting, globbing, `$VAR`
++  expansion or `;` applies. Use an absolute path, or a program on Meetily's
++  `PATH`. To use shell features, ask for a shell yourself:
++  `["sh", "-c", "…"]` or `["powershell", "-NoProfile", "-File", "hook.ps1"]`.
++- `timeout_secs` (optional, default `30`, at least `1`) bounds the hook.
++
++Meetily reads the file again for every event, so edits apply without a
++restart. Meetily never writes it. A missing file means no hooks. A file that is
++not valid JSON, has an unknown key (for example a misspelt event name), an
++empty `command` or a zero timeout is logged as an error and no hooks run until
++it is fixed.
++
++## Events
++
++| Event | When | `meeting` | `detection` |
++| --- | --- | --- | --- |
++| `meeting_detected` | Meeting detection sees a meeting app. A call first seen as a running app alone fires once more when it starts using the microphone. | — | yes |
++| `meeting_ended` | The detected meeting app has been gone for the detection grace period. | — | yes |
++| `recording_started` | The recording has started and its meeting folder exists. | yes | — |
++| `recording_stopped` | Stop was requested, before audio is finalised and saved. | yes | — |
++
++Meeting-detection events need Meeting detection to be enabled in Settings.
++
++## What a hook receives
++
++**Standard input** is one JSON object, then end of file:
++
++```json
++{
++  "schema_version": 1,
++  "event": "recording_started",
++  "timestamp": "2026-12-10T09:30:00.123Z",
++  "meeting": {
++    "title": "Weekly sync",
++    "folder": "/home/me/Documents/meetily-recordings/Weekly sync_2026-12-10_09-30-00-120"
++  }
++}
++```
++
++Detection events carry `"detection": {"app": "Zoom", "process": "zoom"}`
++instead of `meeting`. `timestamp` is when the event happened (UTC, RFC 3339),
++not when the hook ran. `meeting.title` and `meeting.folder` are `null` when
++unknown. Fields may be added within a schema version; removing or changing one
++increases `schema_version`.
++
++**Environment variables**, for scripts that do not want to parse JSON:
++
++| Variable | Value |
++| --- | --- |
++| `MEETILY_EVENT` | The event name |
++| `MEETILY_HOOK_SCHEMA_VERSION` | `1` |
++| `MEETILY_MEETING_DIR` | The meeting folder; only set when there is one |
++
++**Working directory** is the meeting folder when there is one, otherwise
++Meetily's own working directory.
++
++## Ordering, timeouts and failures
++
++- Hooks never block, delay or veto recording. Meetily queues the event and
++  carries on.
++- All hooks run one at a time from one queue, in the order the events
++  happened, and an event's hooks run in the order they are listed. A
++  `recording_stopped` hook therefore never starts before the
++  `recording_started` hooks of the same recording have finished. A slow hook
++  delays later hooks, up to its timeout.
++- A hook that runs past `timeout_secs` is killed. Processes it started itself
++  are not killed; a hook that starts a long-running program should detach it
++  and redirect its output (`… >/dev/null 2>&1 &`).
++- The app log records each hook's program name, exit status, duration, and
++  its standard output and error (up to 16 KiB each). Arguments are not logged,
++  so a password passed as an argument does not end up in the log.
++- A hook that exits non-zero, is killed at its timeout, or cannot be started
++  also raises a desktop notification (subject to the "system errors"
++  notification preference). Later hooks still run.
++
++## Security
++
++Hooks run with your user account's permissions. Only `hooks.json` defines
++them; nothing in a meeting, a transcript or the network can add or change a
++hook. Meeting titles reach a hook only as data (JSON and environment), never as
++part of a command line. Protect the file like any other script you run: anyone
++who can write it can run commands as you the next time an event fires.
++
++## Example: record the screen with OBS
++
++[obs-cmd](https://github.com/grigio/obs-cmd) controls OBS Studio over its
++WebSocket server (enable it in OBS under Tools → WebSocket Server Settings):
++
++```json
++{
++  "hooks": {
++    "recording_started": [
++      { "command": ["obs-cmd", "--websocket", "obsws://localhost:4455/secret", "recording", "start"] }
++    ],
++    "recording_stopped": [
++      { "command": ["obs-cmd", "--websocket", "obsws://localhost:4455/secret", "recording", "stop"] }
++    ]
++  }
++}
++```
++
++A wrapper script can use `MEETILY_MEETING_DIR` to point OBS's recording
++directory at the meeting folder before it starts recording.
 diff --git a/docs/LABS_MACWHISPER_FEATURES.md b/docs/LABS_MACWHISPER_FEATURES.md
 index d1e9e4f..d75932f 100644
 --- a/docs/LABS_MACWHISPER_FEATURES.md
@@ -179,6 +367,77 @@ index fd7ffde..a83cf29 100644
      let default_source = sources.iter().find(|s| s.source_name == default_name);
  
      if let Some(source) = default_source {
+diff --git a/frontend/src-tauri/src/audio/recording_commands.rs b/frontend/src-tauri/src/audio/recording_commands.rs
+index be3726f..b642fd4 100644
+--- a/frontend/src-tauri/src/audio/recording_commands.rs
++++ b/frontend/src-tauri/src/audio/recording_commands.rs
+@@ -14,6 +14,8 @@ use std::sync::{
+ use tauri::{AppHandle, Emitter, Manager, Runtime};
+ use tokio::task::JoinHandle;
+ 
++use crate::lifecycle_hooks::{HookEvent, MeetingInfo};
++
+ use super::{
+     get_device_and_config,
+     parse_audio_device,
+@@ -225,6 +227,11 @@ pub struct TranscriptionStatus {
+     pub last_activity_ms: u64,
+ }
+ 
++/// Lifecycle-hook view of the recording; the folder exists once capture started.
++fn hook_meeting_info(manager: &RecordingManager) -> MeetingInfo {
++    MeetingInfo { title: manager.get_meeting_name(), folder: manager.get_meeting_folder() }
++}
++
+ // ============================================================================
+ // RECORDING COMMANDS
+ // ============================================================================
+@@ -487,6 +494,8 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
+         start_windows_audio_route_monitor(&app, &manager, resolved_system_device_name);
+     }
+ 
++    let hook_meeting = hook_meeting_info(&manager);
++
+     // Store the manager globally to keep it alive
+     {
+         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
+@@ -572,6 +581,8 @@ async fn start_recording_with_meeting_name_inner<R: Runtime>(
+         warn!("Recording started, but the recording-started event failed: {}", error);
+     }
+ 
++    crate::lifecycle_hooks::fire(&app, HookEvent::RecordingStarted, Some(hook_meeting), None);
++
+     // Update tray menu to reflect recording state
+     crate::tray::update_tray_menu(&app);
+ 
+@@ -763,6 +774,8 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
+         start_windows_audio_route_monitor(&app, &manager, resolved_system_device_name);
+     }
+ 
++    let hook_meeting = hook_meeting_info(&manager);
++
+     // Store the manager globally to keep it alive
+     {
+         let mut global_manager = RECORDING_MANAGER.lock().unwrap();
+@@ -849,6 +862,8 @@ async fn start_recording_with_devices_and_meeting_inner<R: Runtime>(
+         warn!("Recording started, but the recording-started event failed: {}", error);
+     }
+ 
++    crate::lifecycle_hooks::fire(&app, HookEvent::RecordingStarted, Some(hook_meeting), None);
++
+     // Update tray menu to reflect recording state
+     crate::tray::update_tray_menu(&app);
+ 
+@@ -908,6 +923,9 @@ async fn stop_recording_impl<R: Runtime>(
+         return Ok(StopOutcome::AlreadyStopping);
+     }
+     let _stop_guard = StopGuard;
++    // Stop hooks are queued before finalising; they never delay the stop.
++    let hook_meeting = RECORDING_MANAGER.lock().unwrap().as_ref().map(hook_meeting_info);
++    crate::lifecycle_hooks::fire(&app, HookEvent::RecordingStopped, hook_meeting, None);
+ 
+     #[cfg(target_os = "windows")]
+     super::windows_audio_sessions::stop_monitoring();
 diff --git a/frontend/src-tauri/src/audio/retranscription.rs b/frontend/src-tauri/src/audio/retranscription.rs
 index 19b8a00..1cbf145 100644
 --- a/frontend/src-tauri/src/audio/retranscription.rs
@@ -1109,10 +1368,18 @@ index 2c3fce4..9095d40 100644
                  .commit_from_file(path)?)
          };
 diff --git a/frontend/src-tauri/src/lib.rs b/frontend/src-tauri/src/lib.rs
-index a3203a2..ebd8e13 100644
+index a3203a2..5b202d5 100644
 --- a/frontend/src-tauri/src/lib.rs
 +++ b/frontend/src-tauri/src/lib.rs
-@@ -809,6 +809,7 @@ pub fn run() {
+@@ -57,6 +57,7 @@ pub mod openai;
+ pub mod anthropic;
+ pub mod groq;
+ pub mod openrouter;
++pub mod lifecycle_hooks;
+ pub mod live_assistant;
+ pub mod meeting_detection;
+ pub mod minibar;
+@@ -809,6 +810,7 @@ pub fn run() {
              meeting_detection::set_meeting_detection_settings,
              meeting_detection::start_meeting_detection,
              meeting_detection::stop_meeting_detection,
@@ -1120,7 +1387,7 @@ index a3203a2..ebd8e13 100644
              diarization::diarization_models_available,
              diarization::diarization_model_directory,
              diarization::diarization_download_size,
-@@ -908,6 +909,7 @@ pub fn run() {
+@@ -908,6 +910,7 @@ pub fn run() {
              notifications::commands::request_notification_permission,
              notifications::commands::show_notification,
              notifications::commands::show_simple_notification,
@@ -1128,8 +1395,642 @@ index a3203a2..ebd8e13 100644
              notifications::commands::show_test_notification,
              notifications::commands::is_dnd_active,
              notifications::commands::get_system_dnd_status,
+diff --git a/frontend/src-tauri/src/lifecycle_hooks.rs b/frontend/src-tauri/src/lifecycle_hooks.rs
+new file mode 100644
+index 0000000..4f9d9dd
+--- /dev/null
++++ b/frontend/src-tauri/src/lifecycle_hooks.rs
+@@ -0,0 +1,628 @@
++//! User-configured lifecycle hooks.
++//!
++//! The user lists commands in `hooks.json` in the data root (`paths.rs`), and
++//! Meetily runs them when a meeting app is detected or ends and when a
++//! recording starts or stops. docs/HOOKS.md is the user-facing contract.
++//!
++//! Ownership and ordering: callers only enqueue an event. One worker task owns
++//! the queue and runs hooks one at a time, in event order and then config
++//! order, so a `recording_stopped` hook never overtakes the `recording_started`
++//! hook of the same recording. A slow, failing or hanging hook therefore never
++//! delays, blocks or vetoes recording; each one is bounded by its timeout.
++//!
++//! A hook is an argv list started without a shell, so configured arguments and
++//! meeting titles are never shell-interpreted. The file is re-read for each
++//! event and never written by the app.
++
++use crate::notifications::commands::NotificationManagerState;
++use serde::{Deserialize, Serialize, Serializer};
++use std::path::{Path, PathBuf};
++use std::process::Stdio;
++use std::sync::OnceLock;
++use std::time::{Duration, Instant};
++use tauri::{AppHandle, Manager, Runtime};
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
++use tokio::sync::mpsc;
++use tokio::task::JoinHandle;
++
++pub const SCHEMA_VERSION: u32 = 1;
++const HOOKS_FILE: &str = "hooks.json";
++const DEFAULT_TIMEOUT_SECS: u64 = 30;
++/// Output kept per stream for the log. Reading continues past it so a chatty
++/// hook never blocks on a full pipe.
++const OUTPUT_LIMIT: usize = 16 * 1024;
++/// How long to keep reading output after the hook exits. A process the hook
++/// started in the background can inherit the pipes and hold them open.
++const OUTPUT_GRACE: Duration = Duration::from_secs(1);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
++#[serde(rename_all = "snake_case")]
++pub enum HookEvent {
++    MeetingDetected,
++    MeetingEnded,
++    RecordingStarted,
++    RecordingStopped,
++}
++
++impl HookEvent {
++    fn as_str(self) -> &'static str {
++        match self {
++            Self::MeetingDetected => "meeting_detected",
++            Self::MeetingEnded => "meeting_ended",
++            Self::RecordingStarted => "recording_started",
++            Self::RecordingStopped => "recording_stopped",
++        }
++    }
++}
++
++#[derive(Clone, Debug, Serialize)]
++pub struct MeetingInfo {
++    pub title: Option<String>,
++    #[serde(serialize_with = "lossy_path")]
++    pub folder: Option<PathBuf>,
++}
++
++fn lossy_path<S: Serializer>(path: &Option<PathBuf>, serializer: S) -> Result<S::Ok, S::Error> {
++    path.as_ref().map(|path| path.to_string_lossy()).serialize(serializer)
++}
++
++#[derive(Clone, Debug, Serialize)]
++pub struct DetectionInfo {
++    pub app: String,
++    pub process: String,
++}
++
++/// The JSON object a hook reads on stdin. Fields may be added within a schema
++/// version; removing or changing one requires a new `SCHEMA_VERSION`.
++#[derive(Clone, Debug, Serialize)]
++pub struct HookPayload {
++    schema_version: u32,
++    event: HookEvent,
++    /// When the event happened, not when its hooks ran.
++    timestamp: String,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    meeting: Option<MeetingInfo>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    detection: Option<DetectionInfo>,
++}
++
++impl HookPayload {
++    pub fn new(event: HookEvent, meeting: Option<MeetingInfo>, detection: Option<DetectionInfo>) -> Self {
++        Self {
++            schema_version: SCHEMA_VERSION,
++            event,
++            timestamp: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
++            meeting,
++            detection,
++        }
++    }
++}
++
++#[derive(Debug, Default, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct HooksFile {
++    #[serde(default)]
++    hooks: HookTable,
++}
++
++/// One list per event. Unknown keys are rejected so a misspelt event name is
++/// reported instead of silently never running.
++#[derive(Debug, Default, Deserialize)]
++#[serde(deny_unknown_fields)]
++struct HookTable {
++    #[serde(default)]
++    meeting_detected: Vec<HookCommand>,
++    #[serde(default)]
++    meeting_ended: Vec<HookCommand>,
++    #[serde(default)]
++    recording_started: Vec<HookCommand>,
++    #[serde(default)]
++    recording_stopped: Vec<HookCommand>,
++}
++
++impl HookTable {
++    fn into_event(self, event: HookEvent) -> Vec<HookCommand> {
++        match event {
++            HookEvent::MeetingDetected => self.meeting_detected,
++            HookEvent::MeetingEnded => self.meeting_ended,
++            HookEvent::RecordingStarted => self.recording_started,
++            HookEvent::RecordingStopped => self.recording_stopped,
++        }
++    }
++
++    fn validate(&self) -> Result<(), String> {
++        let lists = [
++            (HookEvent::MeetingDetected, &self.meeting_detected),
++            (HookEvent::MeetingEnded, &self.meeting_ended),
++            (HookEvent::RecordingStarted, &self.recording_started),
++            (HookEvent::RecordingStopped, &self.recording_stopped),
++        ];
++        for (event, hooks) in lists {
++            for (index, hook) in hooks.iter().enumerate() {
++                if hook.command.first().map_or(true, |program| program.is_empty()) {
++                    return Err(format!("hooks.{}[{index}].command must name a program", event.as_str()));
++                }
++                if hook.timeout_secs == 0 {
++                    return Err(format!("hooks.{}[{index}].timeout_secs must be at least 1", event.as_str()));
++                }
++            }
++        }
++        Ok(())
++    }
++}
++
++#[derive(Clone, Debug, PartialEq, Deserialize)]
++#[serde(deny_unknown_fields)]
++pub struct HookCommand {
++    /// Program and arguments, started without a shell.
++    pub command: Vec<String>,
++    #[serde(default = "default_timeout_secs")]
++    pub timeout_secs: u64,
++}
++
++fn default_timeout_secs() -> u64 {
++    DEFAULT_TIMEOUT_SECS
++}
++
++pub fn hooks_file_path() -> PathBuf {
++    crate::paths::install_data_root().join(HOOKS_FILE)
++}
++
++/// The hooks configured for `event`. A missing file means no hooks; an
++/// unreadable or invalid file is an error, so that no hook runs from it.
++pub fn load_hooks(path: &Path, event: HookEvent) -> Result<Vec<HookCommand>, String> {
++    let bytes = match std::fs::read(path) {
++        Ok(bytes) => bytes,
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
++        Err(error) => return Err(format!("cannot read {}: {error}", path.display())),
++    };
++    let file: HooksFile =
++        serde_json::from_slice(&bytes).map_err(|error| format!("{} is invalid: {error}", path.display()))?;
++    file.hooks.validate().map_err(|error| format!("{} is invalid: {error}", path.display()))?;
++    Ok(file.hooks.into_event(event))
++}
++
++#[derive(Debug, PartialEq)]
++pub enum HookOutcome {
++    /// `code` is `None` when a signal ended the process.
++    Exited { code: Option<i32>, success: bool },
++    TimedOut,
++    /// The hook could not be started or waited for.
++    Error(String),
++}
++
++#[derive(Debug)]
++pub struct HookRun {
++    pub outcome: HookOutcome,
++    pub duration: Duration,
++    pub stdout: String,
++    pub stderr: String,
++}
++
++/// Run one hook to completion or its timeout, killing it at the timeout.
++pub async fn run_hook(hook: &HookCommand, payload: &HookPayload) -> HookRun {
++    let started = Instant::now();
++    let input = serde_json::to_vec(payload).expect("hook payload has only string and number fields");
++
++    let mut command = tokio::process::Command::new(&hook.command[0]);
++    command
++        .args(&hook.command[1..])
++        .env("MEETILY_EVENT", payload.event.as_str())
++        .env("MEETILY_HOOK_SCHEMA_VERSION", SCHEMA_VERSION.to_string())
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .stderr(Stdio::piped())
++        .kill_on_drop(true);
++    if let Some(folder) = payload.meeting.as_ref().and_then(|meeting| meeting.folder.as_ref()) {
++        command.current_dir(folder).env("MEETILY_MEETING_DIR", folder);
++    }
++    #[cfg(windows)]
++    {
++        const CREATE_NO_WINDOW: u32 = 0x08000000;
++        command.creation_flags(CREATE_NO_WINDOW);
++    }
++
++    let mut child = match command.spawn() {
++        Ok(child) => child,
++        Err(error) => {
++            return HookRun {
++                outcome: HookOutcome::Error(error.to_string()),
++                duration: started.elapsed(),
++                stdout: String::new(),
++                stderr: String::new(),
++            }
++        }
++    };
++    let stdout = tokio::spawn(read_capped(child.stdout.take()));
++    let stderr = tokio::spawn(read_capped(child.stderr.take()));
++    let stdin = child.stdin.take();
++
++    let finished = tokio::time::timeout(Duration::from_secs(hook.timeout_secs), async {
++        if let Some(mut stdin) = stdin {
++            // A hook may exit without reading its input; that is not a failure.
++            let _ = stdin.write_all(&input).await;
++        }
++        child.wait().await
++    })
++    .await;
++    let outcome = match finished {
++        Ok(Ok(status)) => HookOutcome::Exited { code: status.code(), success: status.success() },
++        Ok(Err(error)) => HookOutcome::Error(error.to_string()),
++        Err(_) => {
++            let _ = child.start_kill();
++            let _ = child.wait().await;
++            HookOutcome::TimedOut
++        }
++    };
++    let duration = started.elapsed();
++    HookRun { outcome, duration, stdout: collect_output(stdout).await, stderr: collect_output(stderr).await }
++}
++
++async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
++    let mut kept = Vec::new();
++    let Some(mut pipe) = pipe else { return kept };
++    let mut buffer = [0u8; 4096];
++    while let Ok(read) = pipe.read(&mut buffer).await {
++        if read == 0 {
++            break;
++        }
++        let room = OUTPUT_LIMIT.saturating_sub(kept.len());
++        kept.extend_from_slice(&buffer[..read.min(room)]);
++    }
++    kept
++}
++
++async fn collect_output(mut reader: JoinHandle<Vec<u8>>) -> String {
++    match tokio::time::timeout(OUTPUT_GRACE, &mut reader).await {
++        Ok(Ok(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
++        _ => {
++            reader.abort();
++            String::new()
++        }
++    }
++}
++
++/// Run `payload.event`'s hooks in config order, logging each run and passing a
++/// message to `on_failure` for each one that fails.
++pub async fn run_event(config: &Path, payload: &HookPayload, on_failure: &(dyn Fn(String) + Send + Sync)) {
++    let event = payload.event.as_str();
++    let hooks = match load_hooks(config, payload.event) {
++        Ok(hooks) => hooks,
++        Err(error) => {
++            log::error!("Lifecycle hooks not run for {event}: {error}");
++            return;
++        }
++    };
++    for hook in &hooks {
++        // Only the program is logged: arguments may carry credentials.
++        let program = &hook.command[0];
++        let run = run_hook(hook, payload).await;
++        let failure = match &run.outcome {
++            HookOutcome::Exited { success: true, .. } => None,
++            HookOutcome::Exited { code: Some(code), .. } => Some(format!("exited with status {code}")),
++            HookOutcome::Exited { code: None, .. } => Some("was ended by a signal".to_string()),
++            HookOutcome::TimedOut => Some(format!("timed out after {} s and was stopped", hook.timeout_secs)),
++            HookOutcome::Error(error) => Some(format!("could not run: {error}")),
++        };
++        log::info!(
++            "Lifecycle hook {event} `{program}` {} in {} ms",
++            failure.as_deref().unwrap_or("succeeded"),
++            run.duration.as_millis()
++        );
++        for (stream, output) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
++            if !output.trim().is_empty() {
++                log::info!("Lifecycle hook {event} `{program}` {stream}: {}", output.trim_end());
++            }
++        }
++        if let Some(failure) = failure {
++            let message = format!("The {event} hook `{program}` {failure}.");
++            log::warn!("{message}");
++            on_failure(message);
++        }
++    }
++}
++
++struct Dispatcher {
++    sender: mpsc::UnboundedSender<HookPayload>,
++}
++
++impl Dispatcher {
++    fn spawn(config: PathBuf, on_failure: Box<dyn Fn(String) + Send + Sync>) -> Self {
++        let (sender, mut receiver) = mpsc::unbounded_channel::<HookPayload>();
++        tauri::async_runtime::spawn(async move {
++            while let Some(payload) = receiver.recv().await {
++                run_event(&config, &payload, on_failure.as_ref()).await;
++            }
++        });
++        Self { sender }
++    }
++
++    fn send(&self, payload: HookPayload) {
++        let _ = self.sender.send(payload);
++    }
++}
++
++static DISPATCHER: OnceLock<Dispatcher> = OnceLock::new();
++
++/// Queue `event`'s hooks and return at once. Never fails and never blocks.
++pub fn fire<R: Runtime>(
++    app: &AppHandle<R>,
++    event: HookEvent,
++    meeting: Option<MeetingInfo>,
++    detection: Option<DetectionInfo>,
++) {
++    let payload = HookPayload::new(event, meeting, detection);
++    DISPATCHER
++        .get_or_init(|| Dispatcher::spawn(hooks_file_path(), Box::new(notify_failure(app.clone()))))
++        .send(payload);
++}
++
++/// A failed hook raises the app's system-error notification, which honours the
++/// user's "system errors" notification preference.
++fn notify_failure<R: Runtime>(app: AppHandle<R>) -> impl Fn(String) + Send + Sync + 'static {
++    move |message| {
++        let Some(state) = app.try_state::<NotificationManagerState<R>>() else { return };
++        let state = state.inner().clone();
++        tauri::async_runtime::spawn(async move {
++            if let Some(manager) = state.read().await.as_ref() {
++                if let Err(error) = manager.show_system_error(message).await {
++                    log::warn!("Could not show the lifecycle hook failure notification: {error}");
++                }
++            }
++        });
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::time::Instant;
++
++    fn write_config(dir: &Path, json: &str) -> PathBuf {
++        let path = dir.join("hooks.json");
++        std::fs::write(&path, json).unwrap();
++        path
++    }
++
++    fn hook(command: &[&str], timeout_secs: u64) -> HookCommand {
++        HookCommand { command: command.iter().map(|s| s.to_string()).collect(), timeout_secs }
++    }
++
++    fn recording_payload(folder: &Path, title: &str) -> HookPayload {
++        HookPayload::new(
++            HookEvent::RecordingStarted,
++            Some(MeetingInfo { title: Some(title.into()), folder: Some(folder.to_path_buf()) }),
++            None,
++        )
++    }
++
++    #[test]
++    fn a_missing_file_means_no_hooks() {
++        let dir = tempfile::tempdir().unwrap();
++        assert_eq!(load_hooks(&dir.path().join("hooks.json"), HookEvent::RecordingStarted), Ok(vec![]));
++    }
++
++    #[test]
++    fn an_invalid_file_is_an_error() {
++        let dir = tempfile::tempdir().unwrap();
++        for json in [
++            "{not json",
++            r#"{"hooks": {"recording_start": [{"command": ["true"]}]}}"#,
++            r#"{"hooks": {"recording_started": [{"command": []}]}}"#,
++            r#"{"hooks": {"recording_started": [{"command": [""]}]}}"#,
++            r#"{"hooks": {"recording_started": [{"command": ["true"], "timeout_secs": 0}]}}"#,
++            r#"{"hooks": {"recording_started": [{"command": ["true"], "shell": true}]}}"#,
++        ] {
++            let path = write_config(dir.path(), json);
++            assert!(load_hooks(&path, HookEvent::RecordingStarted).is_err(), "accepted {json}");
++        }
++    }
++
++    #[test]
++    fn a_valid_file_lists_the_event_hooks_in_order() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = write_config(
++            dir.path(),
++            r#"{"hooks": {
++                "recording_started": [{"command": ["a", "1"]}, {"command": ["b"], "timeout_secs": 5}],
++                "meeting_ended": [{"command": ["c"]}]
++            }}"#,
++        );
++        assert_eq!(
++            load_hooks(&path, HookEvent::RecordingStarted),
++            Ok(vec![hook(&["a", "1"], 30), hook(&["b"], 5)])
++        );
++        assert_eq!(load_hooks(&path, HookEvent::MeetingEnded), Ok(vec![hook(&["c"], 30)]));
++        assert_eq!(load_hooks(&path, HookEvent::RecordingStopped), Ok(vec![]));
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn the_payload_arrives_on_stdin() {
++        let dir = tempfile::tempdir().unwrap();
++        let out = dir.path().join("stdin.json");
++        let payload = recording_payload(dir.path(), "Weekly sync");
++        let run = run_hook(&hook(&["sh", "-c", "cat > \"$1\"", "sh", out.to_str().unwrap()], 10), &payload).await;
++        assert_eq!(run.outcome, HookOutcome::Exited { code: Some(0), success: true });
++
++        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
++        assert_eq!(json["schema_version"], 1);
++        assert_eq!(json["event"], "recording_started");
++        assert_eq!(json["meeting"]["title"], "Weekly sync");
++        assert_eq!(json["meeting"]["folder"], dir.path().to_str().unwrap());
++        assert!(json.get("detection").is_none());
++        assert!(chrono::DateTime::parse_from_rfc3339(json["timestamp"].as_str().unwrap()).is_ok());
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn detection_payload_and_env_carry_no_meeting() {
++        let dir = tempfile::tempdir().unwrap();
++        let out = dir.path().join("out");
++        let script = r#"cat > "$1.json"; printf '%s|%s|%s' "$MEETILY_EVENT" "$MEETILY_HOOK_SCHEMA_VERSION" "${MEETILY_MEETING_DIR-unset}" > "$1""#;
++        let payload = HookPayload::new(
++            HookEvent::MeetingDetected,
++            None,
++            Some(DetectionInfo { app: "Zoom".into(), process: "zoom".into() }),
++        );
++        run_hook(&hook(&["sh", "-c", script, "sh", out.to_str().unwrap()], 10), &payload).await;
++
++        assert_eq!(std::fs::read_to_string(&out).unwrap(), "meeting_detected|1|unset");
++        let json: serde_json::Value =
++            serde_json::from_slice(&std::fs::read(dir.path().join("out.json")).unwrap()).unwrap();
++        assert_eq!(json["detection"]["app"], "Zoom");
++        assert_eq!(json["detection"]["process"], "zoom");
++        assert!(json.get("meeting").is_none());
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn env_names_the_event_and_meeting_folder() {
++        let dir = tempfile::tempdir().unwrap();
++        let out = dir.path().join("env");
++        let script = r#"printf '%s|%s|%s' "$MEETILY_EVENT" "$MEETILY_HOOK_SCHEMA_VERSION" "$MEETILY_MEETING_DIR" > "$1""#;
++        run_hook(&hook(&["sh", "-c", script, "sh", out.to_str().unwrap()], 10), &recording_payload(dir.path(), "t")).await;
++        assert_eq!(
++            std::fs::read_to_string(&out).unwrap(),
++            format!("recording_started|1|{}", dir.path().display())
++        );
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn the_working_directory_is_the_meeting_folder() {
++        let dir = tempfile::tempdir().unwrap();
++        let folder = dir.path().join("Weekly sync_2026");
++        std::fs::create_dir(&folder).unwrap();
++        let run = run_hook(&hook(&["pwd", "-P"], 10), &recording_payload(&folder, "t")).await;
++        assert_eq!(run.stdout.trim(), folder.canonicalize().unwrap().to_str().unwrap());
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn arguments_and_titles_are_never_shell_interpreted() {
++        let dir = tempfile::tempdir().unwrap();
++        let marker = dir.path().join("marker");
++        let hostile = format!("$(touch {m}); touch {m}; `touch {m}`", m = marker.display());
++
++        // Configured arguments reach the program verbatim.
++        let run = run_hook(&hook(&["printf", "%s", &hostile], 10), &recording_payload(dir.path(), "t")).await;
++        assert_eq!(run.stdout, hostile);
++
++        // A hostile meeting title reaches the hook as data.
++        let out = dir.path().join("stdin.json");
++        run_hook(
++            &hook(&["sh", "-c", "cat > \"$1\"", "sh", out.to_str().unwrap()], 10),
++            &recording_payload(dir.path(), &hostile),
++        )
++        .await;
++        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
++        assert_eq!(json["meeting"]["title"], hostile.as_str());
++        assert!(!marker.exists());
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn a_hook_is_killed_at_its_timeout() {
++        let dir = tempfile::tempdir().unwrap();
++        let pid_file = dir.path().join("pid");
++        let started = Instant::now();
++        let run = run_hook(
++            &hook(&["sh", "-c", "echo $$ > \"$1\"; exec sleep 30", "sh", pid_file.to_str().unwrap()], 1),
++            &recording_payload(dir.path(), "t"),
++        )
++        .await;
++        assert_eq!(run.outcome, HookOutcome::TimedOut);
++        assert!(started.elapsed() < Duration::from_secs(5));
++
++        let pid = std::fs::read_to_string(&pid_file).unwrap();
++        let alive = std::process::Command::new("kill").args(["-0", pid.trim()]).status().unwrap();
++        assert!(!alive.success(), "hook process {pid} survived its timeout");
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn a_background_child_holding_output_does_not_delay_the_result() {
++        let dir = tempfile::tempdir().unwrap();
++        let started = Instant::now();
++        let run = run_hook(&hook(&["sh", "-c", "sleep 20 & echo launched"], 10), &recording_payload(dir.path(), "t")).await;
++        assert_eq!(run.outcome, HookOutcome::Exited { code: Some(0), success: true });
++        assert!(started.elapsed() < Duration::from_secs(5));
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn hooks_for_one_event_run_one_after_another_in_config_order() {
++        let dir = tempfile::tempdir().unwrap();
++        let log = dir.path().join("order");
++        let log_arg = log.to_str().unwrap();
++        let config = write_config(
++            dir.path(),
++            &serde_json::json!({"hooks": {"recording_started": [
++                {"command": ["sh", "-c", "sleep 0.5; echo first >> \"$1\"", "sh", log_arg]},
++                {"command": ["sh", "-c", "echo second >> \"$1\"", "sh", log_arg]},
++            ]}})
++            .to_string(),
++        );
++        run_event(&config, &recording_payload(dir.path(), "t"), &|_| {}).await;
++        assert_eq!(std::fs::read_to_string(&log).unwrap(), "first\nsecond\n");
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn failures_notify_and_do_not_stop_later_hooks() {
++        let dir = tempfile::tempdir().unwrap();
++        let done = dir.path().join("done");
++        let config = write_config(
++            dir.path(),
++            &serde_json::json!({"hooks": {"recording_started": [
++                {"command": ["sh", "-c", "exit 3"]},
++                {"command": ["sleep", "30"], "timeout_secs": 1},
++                {"command": ["/nonexistent/meetily-hook"]},
++                {"command": ["touch", done.to_str().unwrap()]},
++            ]}})
++            .to_string(),
++        );
++        let failures = std::sync::Mutex::new(Vec::new());
++        run_event(&config, &recording_payload(dir.path(), "t"), &|message| failures.lock().unwrap().push(message))
++            .await;
++        let failures = failures.into_inner().unwrap();
++        assert_eq!(failures.len(), 3, "{failures:?}");
++        assert!(failures[0].contains("exit"), "{failures:?}");
++        assert!(failures[1].contains("timed out"), "{failures:?}");
++        assert!(failures[2].contains("/nonexistent/meetily-hook"), "{failures:?}");
++        assert!(done.exists());
++    }
++
++    #[cfg(unix)]
++    #[tokio::test]
++    async fn dispatch_returns_at_once_and_runs_events_in_order() {
++        let dir = tempfile::tempdir().unwrap();
++        let log = dir.path().join("order");
++        let log_arg = log.to_str().unwrap();
++        let config = write_config(
++            dir.path(),
++            &serde_json::json!({"hooks": {
++                "recording_started": [{"command": ["sh", "-c", "sleep 1; echo started >> \"$1\"", "sh", log_arg]}],
++                "recording_stopped": [{"command": ["sh", "-c", "echo stopped >> \"$1\"", "sh", log_arg]}],
++            }})
++            .to_string(),
++        );
++        let dispatcher = Dispatcher::spawn(config, Box::new(|_| {}));
++        let started = Instant::now();
++        dispatcher.send(recording_payload(dir.path(), "t"));
++        dispatcher.send(HookPayload::new(
++            HookEvent::RecordingStopped,
++            Some(MeetingInfo { title: None, folder: Some(dir.path().to_path_buf()) }),
++            None,
++        ));
++        assert!(started.elapsed() < Duration::from_millis(200), "dispatch blocked the caller");
++
++        let deadline = Instant::now() + Duration::from_secs(10);
++        while std::fs::read_to_string(&log).unwrap_or_default().lines().count() < 2 && Instant::now() < deadline {
++            tokio::time::sleep(Duration::from_millis(50)).await;
++        }
++        // A stop hook never overtakes the start hook of the same recording.
++        assert_eq!(std::fs::read_to_string(&log).unwrap(), "started\nstopped\n");
++    }
++}
 diff --git a/frontend/src-tauri/src/meeting_detection.rs b/frontend/src-tauri/src/meeting_detection.rs
-index ec40871..ddc4e2f 100644
+index ec40871..1bf2959 100644
 --- a/frontend/src-tauri/src/meeting_detection.rs
 +++ b/frontend/src-tauri/src/meeting_detection.rs
 @@ -4,7 +4,14 @@
@@ -2886,7 +3787,7 @@ index ec40871..ddc4e2f 100644
  
          // Give the loop a moment before the first heavy scan.
          tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-@@ -422,48 +2011,57 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
+@@ -422,48 +2011,69 @@ fn start_monitor<R: Runtime>(app: &AppHandle<R>) {
              }
  
              let scan_settings = current.clone();
@@ -2929,6 +3830,12 @@ index ec40871..ddc4e2f 100644
 +                match event {
 +                    TrackerEvent::Detected(detection) => {
 +                        log::info!("🔔 Meeting app detected: {} ({})", detection.app, detection.process);
++                        crate::lifecycle_hooks::fire(
++                            &app,
++                            crate::lifecycle_hooks::HookEvent::MeetingDetected,
++                            None,
++                            Some(crate::lifecycle_hooks::DetectionInfo { app: detection.app.clone(), process: detection.process.clone() }),
++                        );
 +                        let active_media = detection.active_media();
                          let _ = app.emit(
                              "meeting-detected",
@@ -2953,7 +3860,13 @@ index ec40871..ddc4e2f 100644
 -                        }
 +                    TrackerEvent::Ended { app: app_name, process } => {
 +                        log::info!("Meeting app ended: {} ({})", app_name, process);
-+                        let _ = app.emit("meeting-ended", MeetingEndedPayload { app: app_name, process });
++                        let _ = app.emit("meeting-ended", MeetingEndedPayload { app: app_name.clone(), process: process.clone() });
++                        crate::lifecycle_hooks::fire(
++                            &app,
++                            crate::lifecycle_hooks::HookEvent::MeetingEnded,
++                            None,
++                            Some(crate::lifecycle_hooks::DetectionInfo { app: app_name, process }),
++                        );
                      }
                  }
              }
@@ -2969,7 +3882,7 @@ index ec40871..ddc4e2f 100644
          }
  
          log::info!("🔍 Meeting detection monitor stopped");
-@@ -524,6 +2122,14 @@ pub async fn start_meeting_detection<R: Runtime>(app: AppHandle<R>) -> Result<()
+@@ -524,6 +2134,14 @@ pub async fn start_meeting_detection<R: Runtime>(app: AppHandle<R>) -> Result<()
      Ok(())
  }
  

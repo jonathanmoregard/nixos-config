@@ -19,6 +19,18 @@
 
   config.home.packages = [ config.meetily.package ];
 
+  # Video next to the audio: OBS records into the meeting folder's video/
+  # while Meetily records (launched minimised if it isn't running). Meetily's
+  # lifecycle hooks read hooks.json from its data folder, next to
+  # meeting_detection.json, on every event. Start may wait up to 30 s for a
+  # launched OBS; see overlays/meetily-actuallyfree/obs-hook.sh.
+  config.xdg.dataFile."Meetily/hooks.json".text = builtins.toJSON {
+    hooks = {
+      recording_started = [ { command = [ (lib.getExe pkgs.meetily-obs-hook) "start" ]; timeout_secs = 60; } ];
+      recording_stopped = [ { command = [ (lib.getExe pkgs.meetily-obs-hook) "stop" ]; timeout_secs = 30; } ];
+    };
+  };
+
   config.systemd.user.services.meetily = {
     Unit = {
       Description = "Meetily meeting transcription";

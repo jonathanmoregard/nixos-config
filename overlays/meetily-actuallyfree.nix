@@ -14,7 +14,10 @@
 #         this meeting?" with Start recording / Skip; nothing records
 #         without Start (unless the explicit Labs automation is on);
 #       - any extra ggml-<name>.bin in the models dir is selectable, so
-#         KBLab kb-whisper can be used under its own name.
+#         KBLab kb-whisper can be used under its own name;
+#       - lifecycle hooks: hooks.json in the data folder runs commands on
+#         meeting detected/ended and recording started/stopped (the fork's
+#         docs/HOOKS.md). home/meetily.nix uses them for OBS video.
 #
 # Vulkan runs whisper.cpp on the tuxedo's AMD iGPU (no CUDA here).
 final: prev:
@@ -178,9 +181,26 @@ let
     ln -s ${meetilyLauncher}/bin/meetily $out/bin/meetily
   '';
 
+  # Video next to the audio: OBS records while Meetily records. A Meetily
+  # lifecycle hook (start|stop), declared in home/meetily.nix; see
+  # meetily-actuallyfree/obs-hook.sh. OBS comes from here, not from PATH.
+  meetily-obs-hook = prev.writeShellApplication {
+    name = "meetily-obs-hook";
+    runtimeInputs = [
+      prev.obs-studio
+      prev.obs-cmd
+      prev.jq
+      prev.systemd
+      prev.procps
+      prev.coreutils
+      prev.gnused
+    ];
+    text = builtins.readFile ./meetily-actuallyfree/obs-hook.sh;
+  };
+
   # `nix run .#meetily-actuallyfree-smoke` — end-to-end wiring check
-  # (detection → consent notification → recording start) in a throwaway
-  # profile; see meetily-actuallyfree/smoke.sh.
+  # (detection → consent notification → recording start → OBS video via the
+  # hook → tray stop) in a throwaway profile; see meetily-actuallyfree/smoke.sh.
   smokeNotifyd = prev.python3.withPackages (ps: [ ps.dbus-fast ]);
   meetily-actuallyfree-smoke = prev.writeShellApplication {
     name = "meetily-actuallyfree-smoke";
@@ -192,6 +212,7 @@ let
       prev.pulseaudio
       prev.dbus
       prev.xvfb-run
+      prev.obs-cmd
       prev.jq
       prev.sqlite
       prev.findutils
@@ -204,10 +225,11 @@ let
     ];
     text = ''
       NOTIFYD=(${lib.getExe smokeNotifyd} ${./meetily-actuallyfree/fake-notifyd.py})
+      OBS_HOOK=${lib.getExe meetily-obs-hook}
     ''
     + builtins.readFile ./meetily-actuallyfree/smoke.sh;
   };
 in
 {
-  inherit meetily-actuallyfree meetily-actuallyfree-unwrapped meetily-actuallyfree-smoke;
+  inherit meetily-actuallyfree meetily-actuallyfree-unwrapped meetily-actuallyfree-smoke meetily-obs-hook;
 }
