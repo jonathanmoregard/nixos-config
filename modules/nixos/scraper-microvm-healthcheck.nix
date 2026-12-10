@@ -27,8 +27,9 @@ in
 #
 # Mirrors research-agent-microvm-healthcheck.nix. Probes the scraper VM's
 # sshd on host port 2225 once per minute via `ssh-keyscan` (no auth, no
-# known_hosts mutation — just protocol banner) and restarts
-# microvm@scraper.service after 3 consecutive failures. Cooldown gate
+# known_hosts mutation — just protocol banner), and its API's /health on
+# host port 8123, and restarts microvm@scraper.service after 3
+# consecutive failures of either. Cooldown gate
 # prevents thrash if a restart fails to fix the issue.
 #
 # Why a separate watchdog from research-agent's:
@@ -40,11 +41,12 @@ in
 #     A combined watchdog would either restart both VMs on either VM's
 #     trouble or skew the timer cadence.
 #
-# Probe is ssh-keyscan against :2225 not curl against :8123 because the
-# scraper HTTP endpoint requires a bearer (which the watchdog must NOT
-# read — its job is liveness, not auth-correctness). sshd banner reachable
-# == VM userspace alive; the qemu hostfwd that breaks the HTTP API path
-# would also break sshd, so this probe catches both failure modes.
+# Probe: ssh-keyscan against :2225 (VM userspace alive) AND GET /health on
+# :8123 answering status ok. /health needs no bearer (the watchdog must NOT
+# read it — its job is liveness, not auth-correctness), and it is what the
+# drained roll (research-vm-roll.nix) waits for after a restart: a roll that
+# gives up on an unready scraper hands it to this watchdog, so an API that
+# is down while sshd answers must count as a failed probe here too.
 #
 # Give-up latch + desktop notification: mirrors
 # research-agent-microvm-healthcheck.nix — after GIVEUP_AFTER
@@ -77,7 +79,7 @@ in
   ];
 
   systemd.services.scraper-healthcheck = {
-    description = "Probe scraper microvm sshd and restart on persistent failure";
+    description = "Probe scraper microvm sshd and /health and restart on persistent failure";
     serviceConfig = {
       Type = "oneshot";
       # systemctl restart of the microvm unit requires root.
@@ -86,7 +88,7 @@ in
       # fail fast, next timer tick retries.
       TimeoutStartSec = "30s";
     };
-    path = [ pkgs.openssh pkgs.systemd pkgs.coreutils ];
+    path = [ pkgs.openssh pkgs.systemd pkgs.coreutils pkgs.curl pkgs.jq ];
     script = import ../../lib/script.nix ./scraper-healthcheck.sh {
       keyscanTypes = keyscanTypes;
     };
@@ -110,7 +112,7 @@ in
   };
 
   systemd.timers.scraper-healthcheck = {
-    description = "Periodic liveness probe for scraper microvm sshd";
+    description = "Periodic liveness probe for scraper microvm sshd and /health";
     wantedBy = [ "timers.target" ];
     timerConfig = {
       # 5-min boot delay so the VM has a fair chance to come up on a

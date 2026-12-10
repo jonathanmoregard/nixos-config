@@ -9,8 +9,11 @@
 # /var/lib/microvms (moved under the workspace). No MCP process runs in the
 # build, so the marker check passes over nothing; every case sets the rest.
 #
-# Inputs (env): protocheck (the package).
+# Inputs (env): protocheck (the package); moveLink and fakeMcp (this
+# directory's g3-move-link.py and fake-research-agent-mcp-bootstrap.py).
 set -uo pipefail
+moveLink=${moveLink:-$(dirname "$0")/g3-move-link.py}
+fakeMcp=${fakeMcp:-$(dirname "$0")/fake-research-agent-mcp-bootstrap.py}
 
 fail() {
   echo "FAIL: $*"
@@ -287,3 +290,74 @@ SETUP=naive g3 naive-stamp
 grep -qF "FAIL $G/server.log: 1 line(s) stamped without a UTC offset" "$G/out" \
   || fail "g3-naive-stamp: refusal does not name the offset-less line"
 echo "g3-naive-stamp: FAIL closed: ok"
+
+# ---- The end re-read covers every link (#444 AF1RM, AF1RN): one link
+# moves right after G3's snapshot, to a twin runner naming the same source
+# (g3-move-link.py). Each VM still reads as rolled through the snapshot's
+# runners, so only the end re-read can refuse. All six links, one at a
+# time: a re-read of fewer (one VM's links, `booted` only) passes one.
+for vm in scraper research-agent; do
+  for r in booted current next; do
+    G3_PRE="import runpy; runpy.run_path('$moveLink', init_globals={'VM': '$vm', 'LINK': '$r'})" g3 "moved-$vm-$r"
+    [ -d "$G/$vm-$r-twin" ] || fail "g3-moved-$vm-$r: precondition: the hook never ran"
+    [ "$RC" = 1 ] || fail "g3-moved-$vm-$r: rc=$RC: $vm/$r moved after the snapshot and G3 did not refuse"
+    grep -qF "FAIL runner links changed during the check: $vm/$r $G/$vm-$r -> $G/$vm-$r-twin (" "$G/out" \
+      || fail "g3-moved-$vm-$r: refusal does not name the moved link"
+    [ "$(grep -c '^FAIL ' "$G/out")" = 1 ] || fail "g3-moved-$vm-$r: refused for more than the moved link"
+  done
+done
+echo "g3-moved: FAIL on each of the six links moved after the snapshot: ok"
+
+# ---- The research VM runs the scraper's code (#444 AF1Q7): each VM's
+# booted, current and next agree, but not with the other VM's (the roll's
+# order, research after the scraper, not done yet). broker-only needs both
+# on the one source, either way round.
+RB=$OLD RCUR=$OLD g3 split
+[ "$RC" = 1 ] || fail "g3-split: rc=$RC: the scraper on NEW, the research VM on OLD must refuse"
+grep -qF "FAIL research VM code $OLD != the scraper's $NEW " "$G/out" || fail "g3-split: refusal does not name both VMs' code"
+[ "$(grep -c '^FAIL ' "$G/out")" = 1 ] || fail "g3-split: refused for more than the split"
+SB=$OLD/scraper SC=$OLD/scraper g3 split-rev
+[ "$RC" = 1 ] || fail "g3-split-rev: rc=$RC: the research VM on NEW, the scraper on OLD must refuse"
+grep -qF "FAIL research VM code $NEW != the scraper's $OLD " "$G/out" || fail "g3-split-rev: refusal does not name both VMs' code"
+echo "g3-split: FAIL with the two VMs on different code, either way round: ok"
+
+# ---- Every live MCP process logs where check 2 reads (#444 review body:
+# an authoritative log for every MCP session). A session's server writes
+# the log research-agent-mcp's wrapper labels on its python command line
+# (`-X research_agent_log=<path>`; its environ is unreadable, the bootstrap
+# making it non-dumpable). One live, marked MCP process, its log elsewhere
+# holding a legacy dial from 10 min ago: G3 must refuse rather than pass on
+# the log it reads. With the label naming G3's log it passes; with no label
+# (not started by the wrapper) it refuses.
+# fake_mcp [python options]: a live MCP process (FAKE) started as the
+# wrapper starts the bootstrap, marked with its own start tick as
+# research-agent's mcp_marker.py does.
+fake_mcp() {
+  "$py" "$@" "$fakeMcp" &
+  FAKE=$!
+  for _ in $(seq 100); do grep -qa research-agent-mcp-bootstrap "/proc/$FAKE/cmdline" 2>/dev/null && break; sleep 0.05; done
+  local st rest
+  st=$(cat "/proc/$FAKE/stat"); rest=${st##*)}
+  # Field 22 (start tick) is the 20th after the comm's closing paren.
+  # shellcheck disable=SC2086
+  set -- $rest
+  mkdir -p "$G/run/research-agent-mcp"
+  printf '%s\n' "${20}" > "$G/run/research-agent-mcp/$FAKE"
+}
+mcp_elsewhere() { printf '%s\n' "$OLDLINE" > "$LOG"; legacy_line alt > "$G/alt.log"; fake_mcp -X "research_agent_log=$G/alt.log"; }
+mcp_here() { printf '%s\n' "$OLDLINE" > "$LOG"; fake_mcp -X "research_agent_log=$LOG"; }
+mcp_unlabelled() { printf '%s\n' "$OLDLINE" > "$LOG"; fake_mcp; }
+SETUP=mcp_elsewhere g3 mcp-log-elsewhere
+kill "$FAKE"; wait "$FAKE" 2>/dev/null
+grep -qx "examined 1 MCP process(es) of uid $(id -u)" "$G/out" || fail "g3-mcp-log-elsewhere: precondition: G3 did not examine the one MCP process"
+[ "$RC" = 1 ] || fail "g3-mcp-log-elsewhere: rc=$RC: a live MCP logging a legacy dial elsewhere passed"
+grep -qF "FAIL pid $FAKE: logs to $G/alt.log, not $G/server.log" "$G/out" || fail "g3-mcp-log-elsewhere: refusal does not name the process's log"
+SETUP=mcp_here g3 mcp-log-here
+kill "$FAKE"; wait "$FAKE" 2>/dev/null
+[ "$RC" = 0 ] || fail "g3-mcp-log-here: rc=$RC: a marked MCP logging where G3 reads must pass"
+grep -qx "ok   pid $FAKE: protocol marker present" "$G/out" || fail "g3-mcp-log-here: the process is not reported ok"
+SETUP=mcp_unlabelled g3 mcp-log-unlabelled
+kill "$FAKE"; wait "$FAKE" 2>/dev/null
+[ "$RC" = 1 ] || fail "g3-mcp-log-unlabelled: rc=$RC: an MCP whose log is unknown passed"
+grep -qF "FAIL pid $FAKE: no log label" "$G/out" || fail "g3-mcp-log-unlabelled: refusal does not say why"
+echo "g3-mcp-log: FAIL on a live MCP logging elsewhere or unlabelled, PASS on one logging here: ok"

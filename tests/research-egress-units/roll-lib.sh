@@ -154,6 +154,11 @@ ws() {
   [ "$INST" = scraper ] && sub=/scraper
   source_file "$FS/store-a" "$NEW$sub"
   source_file "$FS/store-b" "$OLD$sub"
+  # Both bootable (bin/microvm-run, what microvm@'s ConditionPathExists and
+  # the installer's seed check look for), as a switch's runners are.
+  mkdir -p "$FS/store-a/bin" "$FS/store-b/bin"
+  : > "$FS/store-a/bin/microvm-run"
+  : > "$FS/store-b/bin/microvm-run"
   if [ "$INST" = research-agent ]; then
     mkdir -p "$FS/var/lib/microvms/scraper"
     scraper_at "$NEW/scraper"

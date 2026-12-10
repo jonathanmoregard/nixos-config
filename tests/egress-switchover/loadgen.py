@@ -53,6 +53,11 @@ CTL = Path("/run/lane-ctl")
 KEY_VARS = ("EXA_API_KEY", "TAVILY_API_KEY", "EUIPO_CLIENT_ID", "EUIPO_CLIENT_SECRET",
             "EBAY_CLIENT_ID", "EBAY_CLIENT_SECRET", "TRADERA_APP_ID", "TRADERA_APP_KEY")
 VARIANTS = ["exa", "ikea", "ebay", "browse", "intercept"]
+# The canaries fake_agent.py's canaries() runs for a `canary` plan in broker
+# mode, each of which must come back `refused` (canary_browse_open is the
+# session they need, not a canary). All must be there: a run that skipped
+# them would otherwise pass every "refused" check by having none.
+CANARIES = ("canary_render", "canary_goto", "canary_opaque_fill", "canary_template", "canary_exa_query")
 RESULT_RE = re.compile(r"^RESULT (\S+) (\S+)(?: (\S+))?$", re.M)
 MODE_RE = re.compile(r"^MODE (\S+)$", re.M)
 
@@ -214,6 +219,9 @@ def main() -> None:
                 rec["artifacts"] = len(artifact_gate.fetch_artifacts(rid))
             want_fail = [r for r in rec["results"] if r[0].startswith("canary_")
                          and r[0] != "canary_browse_open" and r[1] != "refused"]
+            if plan.get("canary") and rec["mode"] == "broker":
+                seen = {r[0] for r in rec["results"]}
+                want_fail += [[s, "missing", ""] for s in CANARIES if s not in seen]
             # A legacy jail carries the 8 keys in its environment by design;
             # only a broker-mode jail must be clean, and must have been able
             # to read every process's environ (`envcheck_unreadable` 0):

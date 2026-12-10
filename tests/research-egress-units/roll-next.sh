@@ -436,6 +436,9 @@ if want "$CASE"; then
   S=$FS/var/lib/microvms/research-agent
   runner "$FS/store-a" "$NEW" bootable
   runner "$FS/store-b" "$OLD" bootable
+  # The scraper approved NEW (its `current`): the research VM may follow.
+  runner "$FS/store-sa" "$NEW/scraper" bootable
+  ln -sfn "$FS/store-sa" "$FS/var/lib/microvms/scraper/current"
   inst() { bash "$W/install" research-agent "$1" "$FS/toplevel" >> "$W/install.log" 2>&1 || fail "$CASE: installer rc=$?: $(cat "$W/install.log")"; }
   # Fresh: no runner link at all. current seeded from next.
   rm "$S/next" "$S/current" "$S/booted"
@@ -455,10 +458,102 @@ if want "$CASE"; then
   # Same runner again (every switch re-runs it): nothing armed.
   inst "$FS/store-c-runner"
   [ "$(timer_arms)" = 2 ] || fail "$CASE: an unchanged next armed the retry"
-  # current dangling (its runner gone): seeded from next.
+  # current dangling (its runner gone), the scraper's approved runner on
+  # store-a's code: seeded from next.
   ln -sfn "$FS/gone" "$S/current"
   inst "$FS/store-a"
   [ "$(link current)" = "$FS/store-a" ] || fail "$CASE: a dangling current was not seeded: $(link current)"
   grep -q "seeded" "$W/install.log" || fail "$CASE: the seed is not logged"
   echo "$CASE: next staged, current seeded only when unbootable, retry armed on change: ok"
+fi
+
+# The research VM's seed keeps the roll's order (#444 AF1Q1): `current`
+# moves to the staged runner only when the scraper's approved runner (its
+# `current`, what its every start boots) mounts the same code. Otherwise the
+# installer leaves `current` and arms the retry: the roll approves it once
+# the scraper runs that code. Fresh (no link at all) the same.
+CASE=install-order
+if want "$CASE"; then
+  ws "$CASE" research-agent
+  [ -s "$W/install" ] || fail "$CASE: precondition: no installer (env install)"
+  S=$FS/var/lib/microvms/research-agent
+  runner "$FS/store-sb" "$OLD/scraper" bootable
+  ln -sfn "$FS/store-sb" "$FS/var/lib/microvms/scraper/current"   # the scraper approved OLD
+  ln -sfn "$FS/gone" "$S/current"
+  bash "$W/install" research-agent "$FS/store-a" "$FS/toplevel" > "$W/install.log" 2>&1 || fail "$CASE: installer rc=$?: $(cat "$W/install.log")"
+  [ "$(link current)" = "$FS/gone" ] \
+    || fail "$CASE: the installer seeded current ($(link current), NEW) while the scraper's approved runner is OLD: the research VM's next start boots code ahead of the scraper"
+  grep -q "the scraper's approved runner" "$W/install.log" || fail "$CASE: the left seed is not logged: $(cat "$W/install.log")"
+  [ "$(timer_arms)" = 1 ] || fail "$CASE: no retry armed for the seed left to the roll"
+  rm "$S/next" "$S/current" "$S/booted"
+  : > "$W/calls.log"
+  bash "$W/install" research-agent "$FS/store-a" "$FS/toplevel" >> "$W/install.log" 2>&1 || fail "$CASE: installer rc=$?"
+  [ "$(link current)" = none ] || fail "$CASE: fresh: seeded current ($(link current)) ahead of the scraper"
+  [ "$(timer_arms)" = 1 ] || fail "$CASE: fresh: no retry armed"
+  # The scraper's own seed has no order to keep: always from next.
+  ws "$CASE-scraper" scraper
+  rm "$FS/var/lib/microvms/scraper/current"
+  bash "$W/install" scraper "$FS/store-a" "$FS/toplevel" > "$W/install.log" 2>&1 || fail "$CASE: scraper installer rc=$?"
+  [ "$(link current)" = "$FS/store-a" ] || fail "$CASE: the scraper's first install did not seed current: $(link current)"
+  echo "$CASE: the research VM's seed waits for the scraper's approved code, the scraper's does not: ok"
+fi
+
+# A research VM whose `current` names no bootable runner never started
+# (microvm@'s condition refused the switch's start), so the roll is the
+# one to approve the staged runner, after its order check, and to start the
+# VM the switch meant to start. An operator's stop (condition passed) it
+# leaves stopped. Behind the scraper, it defers and current stays.
+for variant in refused stopped gated; do
+  CASE=unbootable-current-$variant
+  if want "$CASE"; then
+    ws "$CASE" research-agent
+    S=$FS/var/lib/microvms/research-agent
+    ln -sfn "$FS/gone" "$S/current"; rm "$S/booted"
+    echo inactive > "$W/vmstate"
+    if [ "$variant" = stopped ]; then echo yes; else echo no; fi > "$W/condition"
+    [ "$variant" = gated ] && scraper_at "$OLD/scraper"
+    mv "$W/stubs/systemctl" "$W/stubs/systemctl.real"
+    printf '#!%s\n[ "$*" = "show -P ConditionResult microvm@research-agent.service" ] && exec cat "%s/condition"\nexec "%s/stubs/systemctl.real" "$@"\n' \
+      "$BASH_BIN" "$W" "$W" > "$W/stubs/systemctl"
+    chmod +x "$W/stubs/systemctl"
+    run_roll
+    [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+    started=$(calls "start --no-block microvm@research-agent.service")
+    if [ "$variant" = gated ]; then
+      [ "$(link current)" = "$FS/gone" ] || fail "$CASE: current moved to $(link current) ahead of the scraper"
+      logs "the scraper still runs $OLD, not $NEW" || fail "$CASE: no order check"
+      [ "$(retry_arms)" = 1 ] || fail "$CASE: no retry armed"
+      [ "$started" = 0 ] || fail "$CASE: started the VM"
+    else
+      [ "$(link current)" = "$FS/store-a" ] \
+        || fail "$CASE: current $(link current): a VM with no bootable current must take the staged runner once the scraper runs its code"
+      [ "$(starts)" = 0 ] || fail "$CASE: restarted a VM that runs no guest"
+      if [ "$variant" = refused ]; then
+        [ "$started" = 1 ] || fail "$CASE: the start the switch meant (refused for want of a runner) was not made: $started starts"
+      else
+        [ "$started" = 0 ] || fail "$CASE: started a VM an operator stopped"
+      fi
+    fi
+    marker && fail "$CASE: marker left"
+    held 0 || held 1 && fail "$CASE: a slot is still held"
+    echo "$CASE: ok"
+  fi
+done
+
+# ---- What a preserved `current` mounts is pinned (#444 AF1Q3) --------------
+# The VM stopped (no `booted`: microvm-set-booted@'s stop removed it), its
+# bootable `current` kept by the installer: the next start boots it, so its
+# share source (named with the store context dropped) needs a GC root even
+# when no roll restarts anything.
+CASE=gcroot-current
+if want "$CASE"; then
+  ws "$CASE" research-agent
+  rm "$FS/var/lib/microvms/research-agent/booted"
+  echo inactive > "$W/vmstate"
+  run_roll
+  [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+  logs "not needed: microvm@research-agent is inactive" || fail "$CASE: precondition: the roll had something to do"
+  [ "$(readlink "$FS/gcroots/research-vm-research-agent-current-src" 2>/dev/null)" = "$OLD" ] \
+    || fail "$CASE: no GC root for the source current mounts ($OLD): [$(ls "$FS/gcroots" | tr '\n' ' ')]"
+  echo "$CASE: current's source pinned with the VM stopped: ok"
 fi

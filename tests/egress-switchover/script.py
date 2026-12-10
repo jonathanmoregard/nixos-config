@@ -19,6 +19,9 @@ C = LANE  # noqa: F821 (defined by the prelude)
 SRC = LANE_SRCS  # noqa: F821
 EBAY = LANE_EBAY  # noqa: F821
 KEYED = set(C["keyedHosts"])
+# The canaries fake_agent.py's canaries() runs for a broker-mode `canary`
+# plan; each must come back `refused` (loadgen.py holds the same tuple).
+CANARIES = ("canary_render", "canary_goto", "canary_opaque_fill", "canary_template", "canary_exa_query")
 # The 8 exact test key values. Never grep for the bare `LANEKEY-` prefix:
 # fake_agent.py carries it as KEY_MARK and sits in the src the agent
 # mounts as /workspace, so a prefix grep matched the marker's own
@@ -388,6 +391,14 @@ def journal_count(unit, pattern):
 def released(vm):
     return int(host.succeed(
         f"journalctl -u research-vm-roll@{vm}.service -o cat | grep -c ': released$' || true").strip())
+
+
+def released_ts(vm, n):
+    """Epoch seconds of the vm roll's n-th `released` line (1-based)."""
+    ts = host.succeed(f"journalctl -u research-vm-roll@{vm}.service -o short-unix "
+                      f"| grep ': released$' | sed -n {n}p | cut -d' ' -f1").strip()
+    assert ts, f"research-vm-roll@{vm} has no {n}th release"
+    return float(ts)
 
 
 def wait_released(vm, before, timeout=900):
@@ -1011,6 +1022,9 @@ with subtest("T4: switch into contract-new; drained roll; zero failed calls"):
     # the first one the lane drives with the era broker-only.
     assert_handover("T4", out, "code changed", pid0, ho0, loaded0)
     wait_released("research-agent", n_agent)
+    # The contract guest serves calls from its roll's release on: T5's
+    # keyed-egress audit starts there, not where the lane next looks.
+    MARK["T4release"] = released_ts("research-agent", n_agent + 1)
     agent_phase("contract-new")
     # From here the guest runs the contract era: T5's keyed-egress check
     # covers T4's own probes below, not only what follows them.
@@ -1097,6 +1111,10 @@ with subtest("T5: final state"):
         f"T5: the jail envcheck could not read {verdicts.get('envcheck_unreadable')} process environ(s): {verdicts}"
     assert r["ok"] and r["mode"] == "broker", f"T5 jail run: {r}"
     assert verdicts.get("envcheck") == "clean" and verdicts.get("tlsprobe") == "ok", verdicts
+    # Every canary there and refused (loadgen.py's CANARIES, fake_agent.py's
+    # canaries()): with none, the check below would pass on nothing.
+    assert all(verdicts.get(s) == "refused" for s in CANARIES), \
+        f"T5: a canary of the jail run missing or not refused: {verdicts}"
     assert all(v == "refused" for s, v in verdicts.items()
                if s.startswith("canary_") and s != "canary_browse_open"), verdicts
     hits = key_hits(agent, "-r /workspace /etc")
@@ -1114,7 +1132,7 @@ with subtest("T5: final state"):
     no_key_in_guest("T5")
     reqs = [json.loads(x) for x in upstream.succeed("cat /var/log/upstream/requests.jsonl").splitlines() if x]
     leaks = [x for x in reqs if x["client"] == C["agentGlobal"] and x["host"] in KEYED
-             and x["ts"] > MARK["T4contract"]]
+             and x["ts"] > MARK["T4release"]]
     assert not leaks, f"T5: keyed hosts reached from the agent under contract: {leaks[:5]}"
     from_host = [x for x in reqs if x["host"] in KEYED and x["ts"] > MARK["T4contract"]]
     assert from_host and all(x["client"] != C["agentGlobal"] for x in from_host), \

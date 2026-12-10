@@ -122,7 +122,12 @@ count=$(read_int "$COUNT_FILE")
 # killing a warm guest every ~15min once 3 misses lined up. The
 # scraper renders JS with chromium on 2 vcpus — banner latency
 # spikes past 5s under load are routine, not a liveness signal.
-if ssh-keyscan -t @keyscanTypes@ -p 2225 -T 10 127.0.0.1 2>/dev/null | grep -q '^[^#]'; then
+# And its API: /health (no bearer) answering status ok, the drained
+# roll's readiness for this VM (research-vm-roll.sh, ready()). A roll that
+# gives up on it hands the VM to this watchdog, so a guest whose sshd
+# answers while its API does not must count here too.
+if ssh-keyscan -t @keyscanTypes@ -p 2225 -T 10 127.0.0.1 2>/dev/null | grep -q '^[^#]' \
+  && curl -fsS -m 10 http://127.0.0.1:8123/health 2>/dev/null | jq -e '.status == "ok"' >/dev/null 2>&1; then
   if [ "$count" -gt 0 ]; then
     echo "healthcheck: recovered after $count consecutive failures"
   fi

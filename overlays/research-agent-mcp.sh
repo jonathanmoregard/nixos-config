@@ -52,7 +52,18 @@ export RESEARCH_BROKER_ADMIN="${RESEARCH_BROKER_ADMIN:-/run/research-broker/admi
 # package's `slots` equals the researchAgent.slots option.
 export RESEARCH_SLOTS=@slots@
 
+# The log the dual-mode server.py (the one that writes G3's protocol
+# marker) writes, resolved as it resolves it: RESEARCH_AGENT_LOG, else
+# $XDG_STATE_HOME/research-agent/server.log, else ~/.local/state/... .
+# Labelled on the python command line below, where G3
+# (research-mcp-protocheck, research-vm-roll.nix) reads it for every live
+# MCP process: their environ is unreadable to it (non-dumpable). Not
+# exported: older server.py takes RESEARCH_AGENT_LOG for its own rotating
+# ~/.cache log. A -X option reaches sys._xoptions only, never the
+# server's argv.
+server_log="${RESEARCH_AGENT_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/research-agent/server.log}"
+
 # The bootstrap is the final process. It disables dumpability before
 # reading agenix, then runs mcp_server.server in-process; this shell
 # never receives a secret value.
-exec @venv@/bin/python3 @researchAgentMcpBootstrap@ "$@"
+exec @venv@/bin/python3 -X "research_agent_log=$server_log" @researchAgentMcpBootstrap@ "$@"

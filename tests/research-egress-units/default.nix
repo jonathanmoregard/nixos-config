@@ -41,12 +41,22 @@
 #     after another lets the calls queued behind the first take their slots
 #     before it drains; a readiness probe whose ssh hangs is bounded; and
 #     both watchdogs check for the roll again where they queue a restart.
+#     The research VM's installer seeds `current` only onto the code the
+#     scraper's `current` mounts; a stopped VM whose `current` names no
+#     bootable runner gets the staged one approved after the order check
+#     (and started, when its last start was refused for want of one); every
+#     roll run pins what `current` mounts; a give-up waits out the whole
+#     readiness ceiling; the scraper's watchdog restarts a scraper whose
+#     /health is down; the scraper kicks the research roll only after its
+#     own.
 #   G3 (g3-harness.sh): the installed research-mcp-protocheck refuses
 #     while either microVM's booted code is not its current code, or its
 #     runner state is missing or unreadable; it finds a legacy dial in a
 #     logrotate rotation (.1, .9) of server.log, and reads the log where
 #     research-agent writes it by default ($XDG_STATE_HOME, else
-#     ~/.local/state).
+#     ~/.local/state). It refuses the two VMs on different code, any of
+#     the six runner links moved during the check, and a live MCP process
+#     whose wrapper label names another log, or none.
 #
 # vm-egress-switchover replays the switchover end to end; this check holds
 # the parts that lane cannot reach (a key rotation) or reaches only slowly.
@@ -160,6 +170,9 @@ assert lib.assertMsg (roll != rollExec && lib.hasSuffix "/bin/research-vm-roll" 
 assert lib.assertMsg (installCmd == "${install} research-agent ${base.microvm.vms.research-agent.config.config.microvm.declaredRunner} ${base.microvm.vms.research-agent.config.config.system.build.toplevel}"
     && lib.hasSuffix "/bin/research-vm-install" install)
   "install-microvm-research-agent's script is no longer `research-vm-install <vm> <declaredRunner> <toplevel>`: ${installCmd}";
+assert lib.assertMsg (let u = base.systemd.services."install-microvm-research-agent"; in
+    lib.elem "install-microvm-scraper.service" u.after && lib.elem "install-microvm-scraper.service" u.wants)
+  "install-microvm-research-agent must run after (and pull in) install-microvm-scraper: its seed reads the scraper's `current`, and a first install that ran it first would leave the research VM with no runner";
 assert lib.assertMsg ((brokerOf base).reloadIfChanged)
   "research-broker.service must stay reloadIfChanged: a restart is the terminal stop, a reload the handover";
 assert lib.assertMsg ((brokerOf base).restartTriggers == expectedTriggers) ''
@@ -178,7 +191,10 @@ pkgs.runCommand "research-egress-units"
   rotatedFile = rotated.age.secrets.tradera-app-key.file;
   inherit roll install backstop healthcheck scraperHealthcheck protocheck;
   rollLib = ./roll-lib.sh;
-  nativeBuildInputs = with pkgs; [ bash coreutils util-linux gnused gnugrep procps ];
+  moveLink = ./g3-move-link.py;
+  fakeMcp = ./fake-research-agent-mcp-bootstrap.py;
+  # jq: the scraper watchdog reads /health's status as the roll does.
+  nativeBuildInputs = with pkgs; [ bash coreutils util-linux gnused gnugrep procps jq ];
 } ''
   fail() { echo "FAIL: $*"; exit 1; }
   # The rendered unit, as the switch reads it.

@@ -12,7 +12,7 @@ set -uo pipefail
 # counts.
 ws f6-mute research-agent
 echo mute > "$W/restart-plan"
-set_var "$W/roll" READY_TIMEOUT 6
+set_var "$W/roll" READY_TIMEOUT 8
 timeout 30 bash "$W/roll" "$INST" > "$W/out.log" 2>&1 &
 pid=$!
 for _ in $(seq 100); do marker && break; "$REALSLEEP" 0.05; done
@@ -25,12 +25,21 @@ grep -q 'drained roll in progress' "$W/hc.log" || fail "f6-mute: the watchdog pr
 grep -q 'restart --no-block' "$W/calls.log" && fail "f6-mute: the watchdog restarted the VM during the roll"
 wait "$pid"
 RC=$?
+gave_up=$(date +%s%N)
 [ "$RC" = 1 ] || fail "f6-mute: a roll past its ceiling must exit 1, got rc=$RC"
+# Not before the ceiling (#444 AF1RG): the roll holds every slot and the
+# marker for READY_TIMEOUT (8 s) after its restart. It counts whole seconds
+# from just before the restart, so it gives up 7 s after it at the earliest;
+# 6.5 s leaves the restart stub's own latency room. A roll giving up at
+# half the ceiling (4-5 s) fails here.
+held_ms=$(( (gave_up - $(head -n 1 "$W/restart-times")) / 1000000 ))
+[ "$held_ms" -ge 6500 ] || fail "f6-mute: gave up ${held_ms} ms after the restart, before its 8 s ceiling"
 marker && fail "f6-mute: marker left after the roll gave up"
 held 0 || held 1 && fail "f6-mute: a slot is still held after the roll gave up"
 logs "released every slot and the marker" || fail "f6-mute: no give-up notice"
 [ -s "$FS/run/notify/roll-research-agent" ] || fail "f6-mute: no notification written"
 [ "$(starts)" = 1 ] || fail "f6-mute: the roll restarted the VM $(starts) times"
+echo "f6-mute: held every slot ${held_ms} ms after the restart"
 echo inactive > "$W/rollstate"
 echo 0 > "$FS/run/hc/fail-count"
 : > "$W/hc.log"
@@ -85,6 +94,30 @@ run_roll
 [ "$(calls "reset-failed microvm@scraper.service")" = 0 ] || fail "f6-scraper: the roll reset-failed the VM"
 marker && fail "f6-scraper: marker left"
 echo "f6-scraper: rc=1 in ${ELAPSED}s: ok"
+
+# The scraper's readiness is /health ok, and its give-up hands the VM to its
+# watchdog (#444 AF1Q0): a scraper whose sshd answers and whose /health
+# stays down must be restarted by that watchdog, as the give-up says.
+CASE=giveup-health-watchdog
+ws "$CASE" scraper
+echo '{"status":"ok","open_sessions":0,"pending_artifacts":0}' > "$W/health-pre"
+echo unreachable > "$W/health-post"
+run_roll
+[ "$RC" = 1 ] || fail "$CASE: precondition: the roll did not give up (rc=$RC)"
+logs "not ready 4s after a drained restart; released every slot and the marker, its watchdog takes over" \
+  || fail "$CASE: precondition: no give-up handing the scraper to its watchdog"
+echo inactive > "$W/rollstate"
+echo 0 > "$FS/run/hc/fail-count"; echo 0 > "$FS/run/hc/last-restart-epoch"
+for _ in 1 2 3; do hc; done
+[ "$(grep -c '^ssh-keyscan' "$W/calls.log")" = 3 ] || fail "$CASE: precondition: the watchdog did not probe sshd every tick"
+grep -q 'restart --no-block microvm@scraper.service' "$W/calls.log" \
+  || fail "$CASE: the watchdog left a scraper with sshd up and /health down alone ($(cat "$FS/run/hc/fail-count") strikes): the give-up's handover is void"
+# Control: /health ok, no strike.
+echo '{"status":"ok","open_sessions":0,"pending_artifacts":0}' > "$W/health-post"
+echo 0 > "$FS/run/hc/fail-count"; : > "$W/calls.log"
+hc
+[ "$(cat "$FS/run/hc/fail-count")" = 0 ] || fail "$CASE: a scraper answering sshd and /health ok was struck"
+echo "$CASE: the watchdog restarts a scraper whose /health is down: ok"
 
 # ---- F7: a scraper whose health is broken; the per-cycle slot bound -------
 
@@ -239,6 +272,13 @@ run_roll
 [ "$(starts)" = 1 ] || fail "a-kick: precondition: the scraper must roll"
 grep -qx "systemctl start --no-block research-vm-roll@research-agent.service" "$W/calls.log" \
   || fail "a-kick: the scraper's roll did not start the research roll"
+# Only once the scraper runs what it will run (#444 AF1RP): after its own
+# restart and the /health probe that found it ready, never before.
+kick=$(grep -nx "systemctl start --no-block research-vm-roll@research-agent.service" "$W/calls.log" | head -n 1 | cut -d: -f1)
+restart=$(grep -nx "systemctl try-restart microvm@scraper.service" "$W/calls.log" | tail -n 1 | cut -d: -f1)
+last_probe=$(grep -n '^curl ' "$W/calls.log" | tail -n 1 | cut -d: -f1)
+[ "$kick" -gt "$restart" ] && [ "$kick" -gt "$last_probe" ] \
+  || fail "a-kick: the scraper started the research roll (calls.log line $kick) before its own roll was done (restart at $restart, last /health probe at $last_probe)"
 ws a-kick-idle scraper
 ln -sfn "$FS/store-a" "$FS/var/lib/microvms/scraper/current"
 ln -sfn "$FS/store-a" "$FS/var/lib/microvms/scraper/booted"

@@ -1007,6 +1007,15 @@ pkgs.testers.runNixOSTest {
     def roll_journal(vm):
         return workstation.succeed(f"journalctl -u research-vm-roll@{vm}.service --no-pager -o cat")
 
+    def last_ts_roll(vm, text):
+        # Epoch seconds of the roll's last journal line holding `text`.
+        ts = workstation.succeed(
+            f"journalctl -u research-vm-roll@{vm}.service --no-pager -o short-unix "
+            f"| grep -F -- {shlex.quote(text)} | tail -n 1 | cut -d' ' -f1"
+        ).strip()
+        assert ts, f"no {text!r} in research-vm-roll@{vm}'s journal"
+        return float(ts)
+
     def run_roll(vm, timeout=180):
         # Path units may already have started it; either way wait for a
         # finished run (Type=exec: active while it works).
@@ -1189,6 +1198,12 @@ pkgs.testers.runNixOSTest {
     assert slot_free(0) and slot_free(1), "a roll past its ceiling must give every slot back"
     workstation.succeed("test -s /run/microvm-healthcheck-notify/roll-scraper")
     assert "released every slot and the marker" in roll_journal("scraper"), roll_journal("scraper")
+    # ... and not before the ceiling: readyTimeoutSeconds (60 s here) from
+    # the restart, counted in whole seconds from just before it (#444 AF1RG).
+    restart_t = last_ts_roll("scraper", "; restarting microvm@scraper")
+    gave_t = last_ts_roll("scraper", "not ready 60s after a drained restart")
+    assert gave_t - restart_t >= 59, \
+        f"the roll gave the slots back {gave_t - restart_t:.1f}s after the restart, before its 60 s ceiling"
     # From here the watchdog's: with no roll running, the dead probe IS a
     # strike.
     workstation.succeed("echo 0 > /run/scraper-healthcheck/fail-count")
@@ -1583,9 +1598,12 @@ pkgs.testers.runNixOSTest {
     )
     assert rc != 0 and "G3 PASS" not in out and "must run as jonathan" in out, \
         f"G3 run as root must refuse, not pass over nothing: rc={rc} {out}"
-    # A pre-pull MCP process (no marker) holds the gate shut.
+    # A pre-pull MCP process (no marker) holds the gate shut. Labelled with
+    # its log as research-agent-mcp's wrapper labels it (`-X
+    # research_agent_log=`, G3's log here), so only the marker decides.
     workstation.succeed(
-        "systemd-run --uid=jonathan --unit=old-mcp ${pkgs.python3}/bin/python3 -c "
+        "systemd-run --uid=jonathan --unit=old-mcp ${pkgs.python3}/bin/python3 "
+        f"-X research_agent_log={LOG} -c "
         "'import time; time.sleep(3600)' /nix/store/x-research-agent-mcp-bootstrap.py"
     )
     workstation.wait_until_succeeds("systemctl show -P MainPID old-mcp.service | grep -qv '^0$'")
