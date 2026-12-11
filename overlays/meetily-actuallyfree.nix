@@ -2,19 +2,21 @@
 # https://github.com/TylerBuza/Meetily-ActuallyFree — a Meetily fork with
 # on-device speaker labels (pyannote segmentation + WeSpeaker, optional
 # Nemotron), voice profiles and meeting detection. Its releases are
-# Windows/macOS only, so this builds it from source with:
+# Windows/macOS only, so this builds it from source.
 #
-#   * src = the fork's open PR #22 head (native PipeWire/PulseAudio capture,
-#     already rebased onto fork 0.2.23 / 613f375);
-#   * meetily-actuallyfree/linux-detect-consent-models.patch (ours):
-#       - Linux meeting detection from PipeWire mic holders (pw-dump), with
-#         browser meetings recognised by X11 window title, a 10 s start
-#         dwell and a 10 s end grace;
-#       - a Linux consent notification, "<App> meeting detected — Transcribe
-#         this meeting?" with Start recording / Skip; nothing records
-#         without Start (unless the explicit Labs automation is on);
-#       - any extra ggml-<name>.bin in the models dir is selectable, so
-#         KBLab kb-whisper can be used under its own name.
+# src = our fork, jonathanmoregard/Meetily-ActuallyFree, branch
+# linux-nixos-cr2: the upstream fork's open PR #22 head (native
+# PipeWire/PulseAudio capture, rebased onto fork 0.2.23 / 613f375) plus our
+# Linux work, which lives in our fork (and goes upstream from there), not as
+# a patch here:
+#   - Linux meeting detection from PipeWire mic holders (pw-dump), with
+#     browser meetings recognised by X11 window title, a 10 s start dwell
+#     and a 10 s end grace;
+#   - a Linux consent notification, "<App> meeting detected — Transcribe
+#     this meeting?" with Start recording / Skip; nothing records without
+#     Start (unless the explicit Labs automation is on);
+#   - any extra ggml-<name>.bin in the models dir is selectable, so KBLab
+#     kb-whisper can be used under its own name.
 #
 # Vulkan runs whisper.cpp on the tuxedo's AMD iGPU (no CUDA here).
 final: prev:
@@ -27,22 +29,17 @@ let
     version = "0.2.23-unstable-2026-11-20";
 
     src = prev.fetchFromGitHub {
-      owner = "TylerBuza";
+      owner = "jonathanmoregard";
       repo = "Meetily-ActuallyFree";
-      # PR #22 head: native PipeWire/PulseAudio capture on top of v0.2.23.
-      rev = "54926b3cf7a2fd3164f8d9ccb86ce06d2ad0f761";
-      hash = "sha256-zpyCp2Gk0TT97KnqZnVDlC6g9gKTnn9SBQw3/YnBvYQ="; # pragma: allowlist secret
+      # Branch linux-nixos-cr2.
+      rev = "6954b1d49e0f1a1667e1ed15fa948469fd7f97b1";
+      hash = "sha256-0O4QHSIos0UcOIfgl8yhgZmogwjxxDveKR3CwHjHkpE="; # pragma: allowlist secret
     };
-
-    # cargoPatches, not patches: it adds notify-rust to Cargo.lock, so the
-    # vendored dependencies must see it too.
-    cargoPatches = [ ./meetily-actuallyfree/linux-detect-consent-models.patch ];
 
     cargoHash = "sha256-1WzfoW+xu8wWc2rIFhAWc3qtbkX3QIzJXYP/L6mTtDs="; # pragma: allowlist secret
 
     pnpmRoot = "frontend";
     pnpmDeps = prev.fetchPnpmDeps {
-      # The patch set does not touch package.json or pnpm-lock.yaml.
       inherit (finalAttrs) pname version src;
       sourceRoot = "${finalAttrs.src.name}/frontend";
       pnpm = prev.pnpm_10;
