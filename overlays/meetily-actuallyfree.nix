@@ -194,6 +194,33 @@ let
     ];
     text = builtins.readFile ./meetily-actuallyfree/obs-hook.sh;
   };
+  # `nix run .#meetily-obs-hook-test` — that hook against a real OBS (the
+  # user's own recording left alone, a dead Meetily's leftover recording
+  # stopped, Custom Output (FFmpeg) refused, ...) on Xvfb in throwaway
+  # profiles; see meetily-actuallyfree/obs-hook-test.sh. Run it after
+  # changing obs-hook.sh: the smoke test only covers its plain start/stop.
+  meetily-obs-hook-test = prev.writeShellApplication {
+    name = "meetily-obs-hook-test";
+    # SC2329: helpers run indirectly (t NAME COMMAND...) look unused.
+    excludeShellChecks = [ "SC2329" ];
+    runtimeInputs = [
+      prev.obs-cmd
+      prev.xvfb-run
+      prev.dbus
+      prev.jq
+      prev.procps
+      prev.findutils
+      prev.diffutils
+      prev.coreutils
+      prev.gnugrep
+      prev.gnused
+    ];
+    text = ''
+      OBS_HOOK=${lib.getExe meetily-obs-hook}
+      OBS=${lib.getExe' prev.obs-studio "obs"}
+    ''
+    + builtins.readFile ./meetily-actuallyfree/obs-hook-test.sh;
+  };
   # Meetily's hooks.json running that hook. home/meetily.nix installs this
   # file and the smoke test runs the app on it.
   meetily-obs-hooks-json = prev.writeText "meetily-hooks.json" (builtins.toJSON {
@@ -238,5 +265,5 @@ let
 in
 {
   inherit meetily-actuallyfree meetily-actuallyfree-unwrapped meetily-actuallyfree-smoke meetily-obs-hook
-    meetily-obs-hooks-json;
+    meetily-obs-hook-test meetily-obs-hooks-json;
 }
