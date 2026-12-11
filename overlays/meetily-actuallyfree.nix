@@ -5,7 +5,7 @@
 # Windows/macOS only, so this builds it from source.
 #
 # src = our fork, jonathanmoregard/Meetily-ActuallyFree, branch
-# linux-nixos-cr2: the upstream fork's open PR #22 head (native
+# linux-nixos-hooks: the upstream fork's open PR #22 head (native
 # PipeWire/PulseAudio capture, rebased onto fork 0.2.23 / 613f375) plus our
 # Linux work, which lives in our fork (and goes upstream from there), not as
 # a patch here:
@@ -16,7 +16,10 @@
 #     this meeting?" with Start recording / Skip; nothing records without
 #     Start (unless the explicit Labs automation is on);
 #   - any extra ggml-<name>.bin in the models dir is selectable, so KBLab
-#     kb-whisper can be used under its own name.
+#     kb-whisper can be used under its own name;
+#   - lifecycle hooks: hooks.json in the data folder runs commands on
+#     meeting detected/ended and recording started/stopped (the fork's
+#     docs/HOOKS.md). home/meetily.nix uses them for OBS video.
 #
 # Vulkan runs whisper.cpp on the tuxedo's AMD iGPU (no CUDA here).
 final: prev:
@@ -31,9 +34,9 @@ let
     src = prev.fetchFromGitHub {
       owner = "jonathanmoregard";
       repo = "Meetily-ActuallyFree";
-      # Branch linux-nixos-cr2.
-      rev = "6954b1d49e0f1a1667e1ed15fa948469fd7f97b1";
-      hash = "sha256-0O4QHSIos0UcOIfgl8yhgZmogwjxxDveKR3CwHjHkpE="; # pragma: allowlist secret
+      # Branch linux-nixos-hooks.
+      rev = "2528d87df49ff597d45f059281bf615354ed70a7";
+      hash = "sha256-iAIcvMaXjDEQ8WweNINegcR5a+CsxD88cCN1MTtJp68="; # pragma: allowlist secret
     };
 
     cargoHash = "sha256-1WzfoW+xu8wWc2rIFhAWc3qtbkX3QIzJXYP/L6mTtDs="; # pragma: allowlist secret
