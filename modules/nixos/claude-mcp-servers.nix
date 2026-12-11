@@ -39,6 +39,12 @@ in
       klaffat-app-runner = served "klaffat-app-runner" 1900000;
       agent_e2e_broker = served "agent-e2e-broker" 3900000;
       jobs_broker = served "jobs-broker" 600000;
+      # Opens long text (commands, message drafts) in Xed as an unsaved
+      # document. TypeScript run directly: needs node >= 22.18.
+      xed_draft = {
+        command = "${pkgs.nodejs_22}/bin/node";
+        args = [ "${runtime}/mcps/xed-draft/server.mts" ];
+      };
       # Asks CodeRabbit to review a PR head. The relay holds nothing: the
       # broker runs as `coderabbit` behind a socket (modules/nixos/coderabbit-broker).
       coderabbit_broker = lib.mkIf config.services.coderabbitBroker.serving {
