@@ -35,8 +35,8 @@ let
       owner = "jonathanmoregard";
       repo = "Meetily-ActuallyFree";
       # Branch linux-nixos-hooks.
-      rev = "8f9cc98141cfc6e5902c49bf6544ddb67c4b9a4b";
-      hash = "sha256-9uMd7vSGUSrpEzsJBP+rymj4ZKLIFt5zCbHCVuA0TRk="; # pragma: allowlist secret
+      rev = "599e30379c3425756a4f3ee26870942d5d37b9c4";
+      hash = "sha256-To1l7EOW4yx8w9NDcMwMF22G6SIr1g+PlLwM/VcA1LY="; # pragma: allowlist secret
     };
 
     cargoHash = "sha256-1WzfoW+xu8wWc2rIFhAWc3qtbkX3QIzJXYP/L6mTtDs="; # pragma: allowlist secret

@@ -5,7 +5,7 @@
 # (meetily-obs-hooks-json, the hooks.json home/meetily.nix installs) to this
 # file.
 #
-# usage: meetily-actuallyfree-smoke [start|skip|quit|both] [--models DIR] [--keep]
+# usage: meetily-actuallyfree-smoke [start|skip|quit|term|both] [--models DIR] [--keep]
 #
 #   start     a fake "zoom" opens the mic; the fake notification server
 #             presses "Start recording"; the app must receive the press.
@@ -14,7 +14,9 @@
 #   skip      as start, but presses "Skip"; nothing may record.
 #   quit      as start, but the recording ends with the tray's Quit; quitting
 #             must still run the stop hook, which stops OBS (needs --models).
-#   both      runs skip, then start. With no mode: skip, start, then quit.
+#   term      as quit, but the app gets SIGTERM, as from systemd at logout or
+#             `systemctl --user stop meetily` (needs --models).
+#   both      runs skip, then start. With no mode: skip, start, quit, then term.
 #   --models  a directory of models (e.g. ~/.local/share/Meetily/models)
 #             linked into the throwaway profile; start mode then also requires
 #             the recording to start ("Recording started successfully").
@@ -64,8 +66,10 @@ fi
 if [[ "${1:-}" == __inner ]]; then
   # Runs inside dbus-run-session; see run_mode.
   mode=$2 T=$3
-  # quit records as start does; only how the recording ends differs.
-  "${NOTIFYD[@]}" "${mode/quit/start}" "$T/notify.jsonl" "$T/notifyd.ready" &
+  # quit and term record as start does; only how the recording ends differs.
+  notify_mode=$mode
+  [[ "$mode" == quit || "$mode" == term ]] && notify_mode=start
+  "${NOTIFYD[@]}" "$notify_mode" "$T/notify.jsonl" "$T/notifyd.ready" &
   for _ in $(seq 50); do [[ -e "$T/notifyd.ready" ]] && break; sleep 0.1; done
   [[ -e "$T/notifyd.ready" ]] || { echo "fake notification server did not start" >&2; exit 1; }
 
@@ -101,15 +105,24 @@ if [[ "${1:-}" == __inner ]]; then
   if grep -qF "Recording started successfully" "$T/meetily.log"; then
     # Video: the recording_started hook gets OBS recording; let it run, then
     # stop the recording from the tray menu, as a user would (quit: quit
-    # Meetily from it instead). The app discards a take under 10 s (its
-    # whole meeting folder), so run past that.
+    # Meetily from it instead; term: SIGTERM this run's app, as systemd
+    # stops it). The app discards a take under 10 s (its whole meeting
+    # folder), so run past that.
     wait_log "Lifecycle hook recording_started" 70 && sleep 15
-    label="Stop Recording"
-    [[ "$mode" == quit ]] && label=Quit
-    for _ in $(seq 10); do
-      "${NOTIFYD[@]}" click "$label" "$T/notify.jsonl" && break
-      sleep 1
-    done
+    if [[ "$mode" == term ]]; then
+      for p in $(pgrep -x .meetily-wrappe); do
+        if grep -qzxF "XDG_CONFIG_HOME=$T/config" "/proc/$p/environ" 2>/dev/null; then
+          kill -TERM "$p" 2>/dev/null || true
+        fi
+      done
+    else
+      label="Stop Recording"
+      [[ "$mode" == quit ]] && label=Quit
+      for _ in $(seq 10); do
+        "${NOTIFYD[@]}" click "$label" "$T/notify.jsonl" && break
+        sleep 1
+      done
+    fi
     wait_log "Lifecycle hook recording_stopped" 40 || true
   fi
   # The OBS the hook launched: the one on this run's OBS config. Where it
@@ -136,10 +149,10 @@ fi
 
 usage() { sed -n '/^# usage:/,/^$/p' "$0" | sed 's/^# \{0,1\}//'; }
 
-modes=(skip start quit) models="" keep=0
+modes=(skip start quit term) models="" keep=0
 while (($#)); do
   case $1 in
-    start | skip | quit) modes=("$1") ;;
+    start | skip | quit | term) modes=("$1") ;;
     both) modes=(skip start) ;;
     --models) models=$(realpath "$2"); shift ;;
     --keep) keep=1 ;;
@@ -333,9 +346,13 @@ JSON
           grep -qF "Lifecycle hook recording_stopped \`$OBS_HOOK\` stdout: OBS stopped recording" "$log"
         check "start: OBS was not recording after the stop" \
           grep -qF "Active: false" "$T/obs-status.txt"
-      else
+      elif [[ "$mode" == quit ]]; then
         # OBS goes with the app's Xvfb here; on a desktop it would record on.
         check "quit: tray Quit ran the stop hook, which stopped OBS" \
+          grep -qF "Lifecycle hook recording_stopped \`$OBS_HOOK\` stdout: OBS stopped recording" "$log"
+      else
+        # As quit: OBS goes with the app's Xvfb here.
+        check "term: SIGTERM ran the stop hook, which stopped OBS" \
           grep -qF "Lifecycle hook recording_stopped \`$OBS_HOOK\` stdout: OBS stopped recording" "$log"
       fi
       check "$mode: the video file is in the meeting folder" \
