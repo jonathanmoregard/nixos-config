@@ -13,12 +13,17 @@
 #   and fails the hook), then launches OBS minimised to the tray in its own
 #   systemd user scope, so Meetily quitting never takes OBS down
 #   mid-recording. Waits up to 30 s for the WebSocket, points OBS's recording
-#   at the meeting's video folder and starts it. An OBS already recording
-#   (the user's own recording) is left alone. An OBS whose recording ignores
-#   that folder (Recording Type: Custom Output (FFmpeg)) fails the hook.
+#   at the meeting's video folder and starts it. A meeting folder that is
+#   gone by then (Meetily discarded the meeting) gets no recording. An OBS
+#   already recording into another meeting's video folder (a sibling
+#   meeting folder's video/: its Meetily died before the stop hook ran) is
+#   stopped first; an OBS recording anywhere else (the user's own
+#   recording) is left alone. An OBS whose recording ignores that folder
+#   (Recording Type: Custom Output (FFmpeg)) fails the hook.
 #   OBS saves the folder in the user's profile and it stays set after the
 #   meeting: OBS's own recordings go to the last meeting's video/ folder
-#   until the user picks another (Settings > Output).
+#   until the user picks another (Settings > Output), and the next meeting
+#   stops such a recording as an earlier meeting's.
 # stop: stops OBS's recording if it is recording into this meeting's folder.
 #
 # Errors exit non-zero with one line on stderr; Meetily logs it and notifies.
@@ -119,9 +124,23 @@ case "${1:-}" in
     connect_url
     wait_for_websocket 30 "$pid"
     if recording; then
-      die "OBS is already recording; that recording is left alone and this meeting gets no video."
+      # Into another meeting's video/ (a sibling of this meeting's folder):
+      # left by a Meetily that died before its stop hook ran.
+      folder=$(record_directory)
+      if [[ "$folder" == */video && "$folder" != "$video_dir" &&
+        "$(dirname "${folder%/video}")" == "$(dirname "$MEETILY_MEETING_DIR")" ]]; then
+        obs-cmd recording stop >/dev/null || die "OBS did not stop the recording into $folder; stop it in OBS."
+        wait_recording false || die "OBS still reports recording into $folder after the stop; stop it in OBS."
+        echo "OBS was still recording an earlier meeting into $folder; stopped it."
+      else
+        die "OBS is already recording; that recording is left alone and this meeting gets no video."
+      fi
     fi
-    mkdir -p "$video_dir"
+    if [[ ! -d "$MEETILY_MEETING_DIR" ]]; then
+      echo "The meeting folder is gone; nothing to record."
+      exit 0
+    fi
+    [[ -d "$video_dir" ]] || mkdir "$video_dir"
     obs-cmd record-directory set "$video_dir" >/dev/null || die "OBS refused $video_dir as its recording folder."
     folder=$(record_directory)
     if [[ "$folder" != "$video_dir" ]]; then
