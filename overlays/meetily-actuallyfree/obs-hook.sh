@@ -27,6 +27,8 @@
 # stop: stops OBS's recording if it is recording into this meeting's folder.
 #
 # Errors exit non-zero with one line on stderr; Meetily logs it and notifies.
+#
+# Tested against a real OBS by obs-hook-test.sh (nix run .#meetily-obs-hook-test).
 
 die() {
   echo "meetily-obs-hook: $*" >&2

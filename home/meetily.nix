@@ -25,6 +25,9 @@
   # meeting_detection.json, on every event. Start may wait up to 30 s for a
   # launched OBS; see overlays/meetily-actuallyfree/obs-hook.sh. The file is
   # pkgs.meetily-obs-hooks-json, the one the smoke test runs the app on.
+  # `nix run .#meetily-obs-hook-test` checks the hook itself against a real
+  # OBS (the user's own recording left alone, a dead Meetily's leftover
+  # recording stopped, ...).
   #
   # One-time setup: open OBS once, finish or skip its setup wizard and add a
   # Screen Capture source. Until then the start hook fails loudly (the wizard
