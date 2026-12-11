@@ -32,7 +32,8 @@
   #
   # The hook leaves OBS's recording folder set to the meeting's video/: OBS's
   # own recordings go to the last meeting's video/ folder until you pick
-  # another in OBS (Settings > Output).
+  # another in OBS (Settings > Output), and the next meeting's start stops
+  # such a recording as one an earlier Meetily left running.
   config.xdg.dataFile."Meetily/hooks.json".source = pkgs.meetily-obs-hooks-json;
 
   config.systemd.user.services.meetily = {
