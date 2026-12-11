@@ -213,7 +213,7 @@ if [[ "${1:-}" == __display ]]; then
   echo "== G: no meeting folder"
   setup G
   t "G start without MEETILY_MEETING_DIR fails" not env -u MEETILY_MEETING_DIR XDG_CONFIG_HOME="$R/G/config" "$OBS_HOOK" start
-  t "G unknown argument fails" not "$OBS_HOOK" bogus
+  t "G unknown argument fails" not env MEETILY_MEETING_DIR="$R/G/meeting" XDG_CONFIG_HOME="$R/G/config" "$OBS_HOOK" bogus
 
   echo; echo "failures: $fails"
   exit "$fails"
@@ -231,6 +231,11 @@ while (($#)); do
   shift
 done
 
+# A recording in the user's Meetily would start its hook against the test's OBS.
+if pgrep -u "$(id -u)" -x '\.meetily-wrappe' >/dev/null; then
+  echo "meetily-obs-hook-test: your Meetily is running; its recordings would drive the test's OBS. Quit it (or: systemctl --user stop meetily), then run again." >&2
+  exit 2
+fi
 if pgrep -u "$(id -u)" -x 'obs|\.obs-wrapped' >/dev/null; then
   echo "meetily-obs-hook-test: OBS is running; the hook would drive it. Quit OBS, then run again." >&2
   exit 2
