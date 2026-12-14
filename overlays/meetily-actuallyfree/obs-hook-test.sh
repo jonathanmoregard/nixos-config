@@ -2,8 +2,8 @@
 # OBS, case by case: no OBS config, the user's own recording left alone, an
 # unparseable or the user's own WebSocket config, an unclean OBS shutdown, an
 # idle OBS of the user's, Custom Output (FFmpeg), a dead Meetily's leftover
-# recording, a meeting folder discarded while start waits, no OBS, no meeting
-# folder. Packaged by overlays/meetily-actuallyfree.nix, which prepends
+# recording, a meeting folder discarded while start waits, a password
+# obs-cmd cannot send, no OBS, no meeting folder. Packaged by overlays/meetily-actuallyfree.nix, which prepends
 # OBS_HOOK (meetily-obs-hook) and OBS (the obs the hook launches) to this
 # file.
 #
@@ -14,7 +14,7 @@
 # Isolation: every case has its own throwaway HOME and XDG_CONFIG_HOME, OBS
 # runs on Xvfb and D-Bus is a private session bus. The hook's OBS still runs
 # in a scope of your systemd user manager, as it does for Meetily, and its
-# WebSocket listens on localhost ports 4455-4462.
+# WebSocket listens on localhost ports 4455-4463.
 #
 # So it refuses to run while OBS runs: the hook drives whichever OBS of yours
 # runs, and that OBS would get the test's recordings.
@@ -204,6 +204,19 @@ if [[ "${1:-}" == __display ]]; then
   t "M the meeting folder is not recreated" test ! -e "$R/M/meeting"
   t "M OBS is not recording" inactive M
   stop_obs M
+
+  echo "== N: a password obs-cmd cannot send fails at once, before OBS is launched"
+  setup N
+  mkdir -p "$(dirname "$(cfg "$R/N")")"
+  echo '{"server_enabled": true, "auth_required": true, "server_password": "pw#1/x", "server_port": 4463, "first_load": false}' >>"$(cfg "$R/N")"
+  cp "$(cfg "$R/N")" "$R/N/orig.json"
+  t0=$SECONDS
+  t "N start fails" not hook N start
+  t "N start fails within 5 s" test $((SECONDS - t0)) -lt 5
+  t "N stderr names the password" grep -qi "password" "$R/N/start.err"
+  t "N OBS not launched" not obs_pid N
+  t "N config untouched" cmp -s "$(cfg "$R/N")" "$R/N/orig.json"
+  stop_obs N
 
   echo "== F: stop with no OBS running"
   setup F

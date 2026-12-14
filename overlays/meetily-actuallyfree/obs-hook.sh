@@ -42,6 +42,9 @@ obs_running() { pgrep -u "$(id -u)" -x 'obs|\.obs-wrapped' >/dev/null; }
 check_config() {
   jq -e 'type == "object"' "$config" >/dev/null 2>&1 ||
     die "OBS's WebSocket settings in $config are not a JSON object; left alone. Fix or remove that file."
+  # obs-cmd takes the password raw from the URL path, undecoded (see connect_url).
+  jq -e '.auth_required == false or ((.server_password // "") | test("^[A-Za-z0-9._~!$&\\x27()*+,;=:@-]*$"))' "$config" >/dev/null ||
+    die "OBS's WebSocket password in $config has a character obs-cmd cannot send (only letters, digits and -._~!\$&'()*+,;=:@ pass). Set another in OBS (Tools > WebSocket Server Settings)."
 }
 
 # Turns the server on (auth on) in a config that has it off or is missing.
