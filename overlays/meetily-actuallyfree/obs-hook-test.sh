@@ -217,6 +217,12 @@ if [[ "${1:-}" == __display ]]; then
   t "N OBS not launched" not obs_pid N
   t "N config untouched" cmp -s "$(cfg "$R/N")" "$R/N/orig.json"
   stop_obs N
+  echo '{"server_enabled": false, "auth_required": false, "server_password": "pw#1/x", "server_port": 4463}' >"$(cfg "$R/N")"
+  cp "$(cfg "$R/N")" "$R/N/orig.json"
+  t "N server off, auth off: start fails" not hook N start
+  t "N server off, auth off: OBS not launched" not obs_pid N
+  t "N server off, auth off: config untouched" cmp -s "$(cfg "$R/N")" "$R/N/orig.json"
+  stop_obs N
 
   echo "== F: stop with no OBS running"
   setup F
