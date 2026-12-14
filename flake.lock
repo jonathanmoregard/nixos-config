@@ -866,11 +866,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797246231,
-        "narHash": "sha256-R/tynNaYKUQuLCEvpHItFp5Lvkr7PSOAP7YlbyXelZ4=",
+        "lastModified": 1797281596,
+        "narHash": "sha256-8+soedEluPNiHQqkckxuUYFqc88+i/chGLxaMryDIVI=",
         "owner": "jonathanmoregard",
         "repo": "voquill",
-        "rev": "d3da02c0c1470aec7a340df18337bc6847d8d701",
+        "rev": "2d7a83aed960a3e5568f5aa32cf7b60d2cdf5a4b",
         "type": "github"
       },
       "original": {
