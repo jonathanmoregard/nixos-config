@@ -36,6 +36,9 @@ let
 
   policy = {
     allowManagedMcpServersOnly = true;
+    # claude.ai account connectors never load locally; a server wanted from
+    # one is registered in claude.mcp.servers instead. True in any scope wins.
+    disableClaudeAiConnectors = true;
     allowedMcpServers =
       lib.mapAttrsToList (_: s: { serverCommand = argvOf s; }) stdio
       ++ map (c: { serverCommand = c; }) cfg.extraAllowedCommands
