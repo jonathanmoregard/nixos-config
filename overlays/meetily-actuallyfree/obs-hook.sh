@@ -9,8 +9,9 @@
 #
 # start: with no OBS running, turns OBS's WebSocket server on in OBS's config
 #   if it is off (auth on, a generated password; a config with the server
-#   already on is used as it is, one that is not a JSON object is left alone
-#   and fails the hook), then launches OBS minimised to the tray in its own
+#   already on is used as it is, except that the hook never launches an OBS
+#   whose server runs without a password; one that is not a JSON object is
+#   left alone and fails the hook), then launches OBS minimised to the tray in its own
 #   systemd user scope, so Meetily quitting never takes OBS down
 #   mid-recording. Waits up to 30 s for the WebSocket, points OBS's recording
 #   at the meeting's video folder and starts it. A meeting folder that is
@@ -133,6 +134,9 @@ case "${1:-}" in
     pid=""
     if ! obs_running; then
       enable_server
+      # Never open a WebSocket server without a password on the user's behalf.
+      jq -e '.auth_required != false' "$config" >/dev/null ||
+        die "OBS's WebSocket server is set to run without a password ($config); the hook does not open such an OBS itself. Turn on authentication in OBS (Tools > WebSocket Server Settings), or open OBS before the meeting."
       # --multi also skips OBS's unclean-shutdown check, whose Safe Mode
       # dialog would hold the WebSocket server back (no other OBS runs here).
       systemd-run --user --scope --collect --quiet -u "meetily-obs-$$" \

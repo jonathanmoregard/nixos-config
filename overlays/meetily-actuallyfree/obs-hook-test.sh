@@ -129,7 +129,12 @@ if [[ "${1:-}" == __display ]]; then
   setup H
   mkdir -p "$(dirname "$(cfg "$R/H")")"
   echo '{"server_enabled": true, "auth_required": false, "server_password": "unused", "server_port": 4458, "first_load": false}' >>"$(cfg "$R/H")"
-  t "H start exits 0" hook H start
+  t "H start without OBS running fails" not hook H start
+  t "H stderr says it needs a password" grep -q "without a password" "$R/H/start.err"
+  t "H OBS not launched by the hook" not obs_pid H
+  ( XDG_CONFIG_HOME="$R/H/config" HOME="$R/H" "$OBS" --minimize-to-tray --multi >/dev/null 2>&1 </dev/null & )
+  for _ in $(seq 30); do OBS_WEBSOCKET_URL=obsws://localhost:4458/ obs-cmd info >/dev/null 2>&1 && break; sleep 1; done
+  t "H start with the user's OBS open exits 0" hook H start
   t "H recording (no password sent)" env OBS_WEBSOCKET_URL=obsws://localhost:4458/ obs-cmd recording status-active
   t "H stop exits 0" hook H stop
   stop_obs H
