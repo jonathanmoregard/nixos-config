@@ -80,10 +80,19 @@ def records():
         # with errors="replace", and an odd line's exact bytes are the
         # evidence. Per file, so a file's unterminated tail never runs into
         # the next file's first line.
-        files = host.succeed("for f in /var/log/switchover/*.jsonl; do "
-                             "[ -e \"$f\" ] && base64 -w 0 \"$f\" && echo; done; true").split()
+        # One "<file> <base64|!read-error>" line per file, the newline
+        # unconditional: a base64 that fails partway can no longer run into
+        # the next file's output (CI 49410116160, T5b: "Incorrect padding").
+        out = host.succeed("for f in /var/log/switchover/*.jsonl; do [ -e \"$f\" ] || continue; "
+                           "printf '%s ' \"$f\"; base64 -w 0 \"$f\" || printf '!read-error'; echo; done; true")
         rs, odd = [], []
-        for raw in map(base64.b64decode, files):
+        for entry in out.splitlines():
+            name, _, b64 = entry.partition(" ")
+            try:
+                raw = base64.b64decode(b64, validate=True)
+            except ValueError:  # binascii.Error: the read itself was bad, not a record
+                odd.append(f"{name}: unreadable base64 (len={len(b64)}) {b64[-80:]!r}".encode())
+                continue
             lines = raw.split(b"\n")
             for i, line in enumerate(lines):
                 try:
@@ -104,7 +113,7 @@ def records():
         say(f"records: read {attempt + 1} holds {len(odd)} whole line(s) that are no loadgen record "
             f"(raw bytes): " + "; ".join(f"len={len(x)} {x[:1200]!r}" for x in odd[:3])
             + f" | on disk without \"step\" (raw bytes): {on_disk!r}")
-    raise AssertionError("records: lines that are no loadgen record in 3 reads running (see the say lines above)")
+    raise AssertionError("records: lines that are no loadgen record, or unreadable files, in 3 reads running (see the say lines above)")
 
 
 def xfail(r):
@@ -1091,6 +1100,11 @@ with subtest("T5: final state"):
         f"T5: a new-mcp call left a research-prompt.* in {agent_home}"
     check_no_failures("T5")
     no_key_in_guest("T5")
+    # Final state: the broker is the only scraper-bearer holder (T0 checked
+    # the guest could read it under legacy paths).
+    rc = agent.execute("test -e /etc/scraper/token")[0]
+    assert rc != 0, "T5: the guest still sees /etc/scraper/token in the final state"
+    say("T5: /etc/scraper/token absent in the guest")
     reqs = [json.loads(x) for x in upstream.succeed("cat /var/log/upstream/requests.jsonl").splitlines() if x]
     leaks = [x for x in reqs if x["client"] == C["agentGlobal"] and x["host"] in KEYED
              and x["ts"] > MARK["T4release"]]
