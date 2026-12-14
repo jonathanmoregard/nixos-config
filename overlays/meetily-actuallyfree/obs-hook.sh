@@ -60,10 +60,11 @@ enable_server() {
   mkdir -p "$(dirname "$config")"
   tmp=$(mktemp "$config.XXXXXX") # 0600: it holds the password
   # first_load false: on a first load OBS replaces the password with its own.
-  jq --arg password "$password" '
+  # The password goes through jq's environment, not its argv (world-readable).
+  OBS_HOOK_PASSWORD=$password jq '
       .server_enabled = true | .auth_required = true | .first_load = false
       | .server_port //= 4455 | .alerts_enabled //= false
-      | if (.server_password // "") == "" then .server_password = $password else . end' \
+      | if (.server_password // "") == "" then .server_password = env.OBS_HOOK_PASSWORD else . end' \
     <<<"$current" >"$tmp"
   mv "$tmp" "$config"
 }
@@ -94,7 +95,18 @@ wait_for_websocket() {
   done
 }
 
-recording() { obs-cmd recording status-active >/dev/null 2>&1; }
+# recording: true while OBS has a recording open, paused ones included; false
+# when it has none; an OBS that does not answer fails the hook. (obs-cmd's
+# status-active fails alike on paused, inactive and no answer.)
+recording() {
+  local out
+  out=$(obs-cmd recording status 2>&1) || die "OBS did not report its recording status: $out"
+  case $out in
+    *"Active: true"*) return 0 ;;
+    *"Active: false"*) return 1 ;;
+    *) die "OBS's recording status is unreadable: $out" ;;
+  esac
+}
 
 record_directory() {
   local out

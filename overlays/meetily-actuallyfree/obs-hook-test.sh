@@ -3,7 +3,8 @@
 # unparseable or the user's own WebSocket config, an unclean OBS shutdown, an
 # idle OBS of the user's, Custom Output (FFmpeg), a dead Meetily's leftover
 # recording, a meeting folder discarded while start waits, a password
-# obs-cmd cannot send, no OBS, no meeting folder. Packaged by overlays/meetily-actuallyfree.nix, which prepends
+# obs-cmd cannot send, a paused meeting recording, no OBS, no meeting
+# folder. Packaged by overlays/meetily-actuallyfree.nix, which prepends
 # OBS_HOOK (meetily-obs-hook) and OBS (the obs the hook launches) to this
 # file.
 #
@@ -48,6 +49,7 @@ if [[ "${1:-}" == __display ]]; then
   }
   active() { OBS_WEBSOCKET_URL=$(url "$1") obs-cmd recording status-active >/dev/null 2>&1; }
   inactive() { OBS_WEBSOCKET_URL=$(url "$1") obs-cmd recording status | grep -q 'Active: false'; }
+  paused() { OBS_WEBSOCKET_URL=$(url "$1") obs-cmd recording status | grep -q 'Paused: true'; }
   recdir() { OBS_WEBSOCKET_URL=$(url "$1") obs-cmd record-directory get | sed -n 's/^Current record directory: //p'; }
   hook() { # hook CASE start|stop [MEETING]
     XDG_CONFIG_HOME="$R/$1/config" HOME="$R/$1" MEETILY_MEETING_DIR="${3:-$R/$1/meeting}" \
@@ -223,6 +225,19 @@ if [[ "${1:-}" == __display ]]; then
   t "N server off, auth off: OBS not launched" not obs_pid N
   t "N server off, auth off: config untouched" cmp -s "$(cfg "$R/N")" "$R/N/orig.json"
   stop_obs N
+
+  echo "== O: a meeting recording paused in OBS is still stopped"
+  setup O
+  t "O start exits 0" hook O start
+  sleep 2
+  OBS_WEBSOCKET_URL=$(url O) obs-cmd recording pause >/dev/null
+  for _ in $(seq 20); do paused O && break; sleep 0.5; done
+  t "O setup: recording paused" paused O
+  t "O stop exits 0" hook O stop
+  t "O stop says it stopped" grep -q "OBS stopped recording" "$R/O/stop.out"
+  t "O OBS stopped recording" inactive O
+  t "O video file in meeting/video" test -n "$(find "$R/O/meeting/video" -type f -size +0 2>/dev/null)"
+  stop_obs O
 
   echo "== F: stop with no OBS running"
   setup F
