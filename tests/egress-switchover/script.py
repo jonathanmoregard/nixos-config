@@ -354,15 +354,15 @@ def last_ts(unit, pattern):
 
 NAV_PRESENT = "[broker] scraper nav-gate=present policy-body-max=4194304"
 NAV_ABSENT = "[broker] scraper nav-gate=absent"
+NAV_UNKNOWN = "[broker] scraper capability=unknown"
 
 
 def broker_browse_meets_gated_scraper(step, since):
     """Drive two broker browses, one after the other. The broker reads the
-    scraper's capability once per incarnation, and a reply from a new boot
-    drops it, so the first call after a scraper roll may still go out on the
-    previous read; the read of THIS scraper (nav-gate present) is logged by
-    the next call at the latest: before the second browse's session opened.
-    Never absent or unknown in the window (at or after `since`)."""
+    scraper's /health live at each registration (and each /admin/health), so
+    a read of THIS scraper (nav-gate present) is logged before the second
+    browse's session opened. Never absent or unknown in the window (at or
+    after `since`)."""
     rids = []
     for i in (1, 2):
         name = f"{step.lower()}-browse{i}"
@@ -696,6 +696,10 @@ with subtest("T2d: the scraper rolls first; an old-guest run opens a session on 
     # G3: the scraper runs the new pin now, the research VM still the old
     # one, whose guest answers pre-broker: under broker-only every dial to
     # it would fail closed. G3 asks the guest itself.
+    # G3 reads /admin/health, which is the broker's first read of the
+    # rolled scraper (cached for that incarnation): T2r's capability window
+    # opens here. int() floors, so it can only widen the window.
+    G3_ROLLED_START = int(now())
     rc, out = g3()
     say(f"G3 with the scraper rolled and the research VM not: rc={rc}\n{out}")
     assert rc == 1 and "FAIL research VM guest: pre-broker" in out, \
@@ -707,7 +711,6 @@ with subtest("T2r: the research VM's roll; new-mcp broker, legacy-mcp legacy gue
     # Calls that start before the roll takes its slots still run on the old
     # guest: they are `T2roll`; `T2r` starts once the roll has released.
     set_step("T2roll")
-    T2R_START = int(now())
     release_roll("research-agent")
     host.succeed("systemctl start research-vm-roll@research-agent.service")
     wait_released("research-agent", n_agent)
@@ -741,8 +744,9 @@ with subtest("T2r: the research VM's roll; new-mcp broker, legacy-mcp legacy gue
         "every browse call's screenshot artifact must reach the host: " + json.dumps(browse)
     assert gcroot("research-agent") == SRC["new"], f"T2r: booted-src GC root: {gcroot('research-agent')}"
     assert gcroot("scraper") == SRC["new"], f"T2r: scraper booted-src GC root: {gcroot('scraper')}"
-    # The broker's first scraper traffic ever: it meets the rolled scraper.
-    broker_browse_meets_gated_scraper("T2r", T2R_START)
+    # The broker reads the rolled scraper live at T2d's G3 (/admin/health)
+    # and at each registration: the window opens at that G3.
+    broker_browse_meets_gated_scraper("T2r", G3_ROLLED_START)
     check_no_failures("T2r")
 
 with subtest("T2b: code2 bump reloads the broker (never restarts it); a long browse run spans it"):
@@ -951,6 +955,8 @@ with subtest("T3 logrotate: logrotate.service renames server.log under a live MC
     host.fail(f"grep -q 'egress dial id={r['id']} ' {LOG}.1")
     assert host.succeed(f"stat -c %i {LOG}").strip() != ino, "T3rot: server.log is still the rotated inode"
     # The final PASS before contract: every check reports ok.
+    # G4 counts legacy dials from here through the B switch (T4).
+    G4_LEGACY = log_count("mode=legacy ")
     rc, out = g3()
     say(f"G3, final PASS before contract: rc={rc}\n{out}")
     assert rc == 0 and "G3 PASS" in out, f"T3rot: G3 must pass: {out}"
@@ -985,6 +991,10 @@ with subtest("T4: switch into contract-new; drained roll; zero failed calls"):
     # After the broker-only flip: the successor broker reads the scraper
     # afresh and finds the nav gate.
     broker_browse_meets_gated_scraper("T4", T4_SWITCH)
+    # G4: no call took the legacy path (keys in the MCP's env) between the
+    # final G3 PASS and the B switch; the era flip alone cannot close that.
+    assert log_count("mode=legacy ") == G4_LEGACY, \
+        f"G4: legacy dials between the final G3 PASS and the B switch: {G4_LEGACY} -> {log_count('mode=legacy ')}"
     check_no_failures("T4")
     MARK["T4done"] = now()
 
@@ -1155,7 +1165,7 @@ with subtest("T5p: real chromium, final state: refused popups and navigations en
             bad.append(f"{case}: blocked_navigation {got!r}, want {'none' if may_block is None else repr(may_block)}")
 
     def t5p_intercept(case, page, actions, **want):
-        code, reply, secs = scraper_post("/intercept", {
+        code, reply, secs = scraper_post("/gated/intercept", {
             "url": LANE_A + page, "actions": actions, "capture_patterns": [],
             "timeout_ms": 20000, "nav_policy": policy})
         t5p_check(case, code, reply, secs, **want)
@@ -1164,7 +1174,7 @@ with subtest("T5p: real chromium, final state: refused popups and navigations en
         """Open (gated); then, given `actions`, one act whose reply is the one
         checked against `want`. The open alone is checked against `want`
         otherwise. Always closed."""
-        code, reply, secs = scraper_post("/session/open", {
+        code, reply, secs = scraper_post("/gated/session/open", {
             "url": LANE_A + page, "timeout_ms": 20000, "nav_policy": policy})
         sid = reply.get("session_id")
         if not sid:
@@ -1175,7 +1185,7 @@ with subtest("T5p: real chromium, final state: refused popups and navigations en
         else:
             t5p_check(f"{case} open", code, reply, secs, final=LANE_A + page)
             if sid:
-                code, reply, secs = scraper_post(f"/session/{sid}/act", {
+                code, reply, secs = scraper_post(f"/gated/session/{sid}/act", {
                     "actions": actions, "timeout_ms": 20000, "nav_policy": policy})
                 t5p_check(f"{case} act", code, reply, secs, **want)
         if sid:
@@ -1685,11 +1695,14 @@ with subtest("End: aggregate"):
     say(f"total calls={len(rs)} failed={len(bad)}")
     assert not bad, json.dumps(bad[:5])
     # The broker may meet an older scraper (the rolls run in either order:
-    # T6r drives it); nowhere an unreadable capability.
+    # T6r drives it). Every /admin/health read is live, so a health poll
+    # that lands while the scraper VM restarts reads `unknown`: allowed
+    # here; the per-step windows (broker_browse_meets_gated_scraper) still
+    # refuse it where calls run.
     caps_cmd = "journalctl -u research-broker.service -o cat {} | grep -E 'scraper (nav-gate|capability)=' || true"
     whole = host.succeed(caps_cmd.format("")).splitlines()
     say(f"broker capability reads, whole lane: {sorted(set(whole))} ({len(whole)})")
-    assert set(whole) <= {NAV_PRESENT, NAV_ABSENT}, f"an unreadable scraper capability: {sorted(set(whole))}"
+    assert set(whole) <= {NAV_PRESENT, NAV_ABSENT, NAV_UNKNOWN}, f"an unexpected scraper capability line: {sorted(set(whole))}"
     # Fail-closed only where designed: every `research-broker unavailable` is
     # one of the driven xfail- requests, for its expected reason.
     unavailable = {r.get("req"): r.get("reason") for r in rs if r.get("error") == "research-broker unavailable"}
