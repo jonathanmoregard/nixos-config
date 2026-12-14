@@ -45,6 +45,13 @@ in
         command = "${pkgs.nodejs_22}/bin/node";
         args = [ "${runtime}/mcps/xed-draft/server.mts" ];
       };
+      # Flashes the Corne keyboard from a hex the session compiled in its
+      # sandbox, which has no /dev/ttyACM*. Starts a hardened systemd user
+      # unit and returns at once; the user presses reset on each half.
+      flash_broker = {
+        command = "${pkgs.nodejs_22}/bin/node";
+        args = [ "${runtime}/mcps/flash-broker/server.mts" ];
+      };
       # Asks CodeRabbit to review a PR head. The relay holds nothing: the
       # broker runs as `coderabbit` behind a socket (modules/nixos/coderabbit-broker).
       coderabbit_broker = lib.mkIf config.services.coderabbitBroker.serving {
