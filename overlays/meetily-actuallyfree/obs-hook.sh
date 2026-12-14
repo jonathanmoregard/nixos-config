@@ -167,6 +167,10 @@ case "${1:-}" in
     obs-cmd recording start >/dev/null || die "OBS did not start recording."
     wait_recording true ||
       die "OBS accepted the start but is not recording. Check the OBS window (on its first run a setup wizard holds recording back)."
+    # Another OBS client may have moved the folder between the check and the start.
+    folder=$(record_directory)
+    [[ "$folder" == "$video_dir" ]] ||
+      die "OBS's recording folder changed to ${folder:-another folder} as the recording started; this meeting's video may be there. Stop it in OBS."
     echo "OBS is recording into $video_dir"
     ;;
   stop)
