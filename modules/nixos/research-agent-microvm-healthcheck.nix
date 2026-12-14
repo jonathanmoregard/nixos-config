@@ -131,7 +131,7 @@ in
       # next timer tick retries.
       TimeoutStartSec = "30s";
     };
-    path = [ pkgs.openssh pkgs.systemd pkgs.coreutils pkgs.getent pkgs.bash ];
+    path = [ pkgs.openssh pkgs.systemd pkgs.coreutils pkgs.getent pkgs.bash pkgs.util-linux ];
     script = import ../../lib/script.nix ./research-agent-healthcheck.sh {
       keyscanTypes = keyscanTypes;
     };

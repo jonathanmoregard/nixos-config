@@ -11,52 +11,40 @@
 #     generated research-vm-roll script and research-vm-install (the
 #     install-microvm script) run against a private file tree with
 #     systemctl/curl/ssh stubbed. The installer stages a switch's runner as
-#     `next`, seeds `current` only when it names no bootable runner, and
-#     arms the retry timer when `next` changed. The roll reads `next` once
-#     with every slot held, checks it, makes it `current` and restarts once
-#     (try-restart); a runner staged during the restart is rolled by the
-#     next pass, at most 3 a run, then a deferral. An operator's stop at
-#     any point stays a stop; a start that failed for good releases every
-#     slot and the marker at once and exits 1 (the watchdog recovers it);
-#     past readyTimeoutSeconds unready the same; either give-up arms the
-#     retry, so a runner a switch staged meanwhile is still rolled. A VM
-#     that runs no guest (failed, or between two of Restart='s attempts)
-#     takes a staged runner as `current` without a start, after the same
-#     order check: a revert of a runner that cannot start lands. The marker exists only
-#     while a live roll holds the roll lock: a roll stopped mid-mark
-#     removes it, the ExecStopPost backstop spares a live roll's. A scraper
-#     whose /health is unreachable or malformed for the whole quiet cap
-#     (never busy) is rolled anyway; a busy one defers; a slot a run holds
-#     past slotWaitSeconds makes the roll give every slot back and defer.
-#     The research VM rolls only onto code the scraper already runs
-#     (checked before the drain and against the runner it promotes, with
-#     every slot held, fail closed), and every scraper roll run that ends
-#     starts the research roll. The drain probes first: with a slot busy
-#     the roll holds none while it waits for it (calls keep the others),
-#     then keeps it and takes the rest; one slotWaitSeconds bounds both
-#     waits; a kill or deferral gives every slot back; and the roll drains
-#     against a slot-only server cycling short runs. Two rolls started
-#     together take the roll lock in turn: the second holds no slot until
-#     the first releases, and defers past slotWaitSeconds. A roll right
-#     after another lets the calls queued behind the first take their slots
-#     before it drains; a readiness probe whose ssh hangs is bounded; and
-#     both watchdogs check for the roll again where they queue a restart.
-#     The research VM's installer seeds `current` only onto the code the
-#     scraper's `current` mounts; a stopped VM whose `current` names no
-#     bootable runner gets the staged one approved after the order check
-#     (and started, when its last start was refused for want of one); every
-#     roll run pins what `current` mounts; a give-up waits out the whole
-#     readiness ceiling; the scraper's watchdog restarts a scraper whose
-#     /health is down; the scraper kicks the research roll only after its
-#     own.
-#   G3 (g3-harness.sh): the installed research-mcp-protocheck refuses
-#     while either microVM's booted code is not its current code, or its
-#     runner state is missing or unreadable; it finds a legacy dial in a
-#     logrotate rotation (.1, .9) of server.log, and reads the log where
-#     research-agent writes it by default ($XDG_STATE_HOME, else
-#     ~/.local/state). It refuses the two VMs on different code, any of
-#     the six runner links moved during the check, and a live MCP process
-#     whose wrapper label names another log, or none.
+#     `next`, seeds `current` whenever it names no bootable runner, and arms
+#     the retry timer when `next` changed. The roll reads `next` once with
+#     every slot held, makes it `current` and restarts once (try-restart); a
+#     runner staged during the restart is rolled by the next pass, at most 3
+#     a run, then a deferral. An operator's stop at any point stays a stop; a
+#     start that failed for good releases every slot at once and exits 1 (the
+#     watchdog recovers it); past readyTimeoutSeconds unready the same;
+#     either give-up arms the retry, so a runner a switch staged meanwhile is
+#     still rolled. A VM that runs no guest (failed, or between two of
+#     Restart='s attempts) takes a staged runner as `current` without a
+#     start: a revert of a runner that cannot start lands. The VM lock is
+#     held from every slot held through the quiet wait and the restart, and
+#     is free once the roll ends, a SIGKILL included. A scraper whose /health
+#     is unreachable or malformed for the whole quiet cap (never busy) is
+#     rolled anyway; a busy one defers; a slot a run holds past
+#     slotWaitSeconds makes the roll give every slot back and defer. The
+#     drain probes first: with a slot busy the roll holds none while it
+#     waits for it (calls keep the others), then keeps it and takes the
+#     rest; one slotWaitSeconds bounds both waits; a kill or deferral gives
+#     every slot back; and the roll drains against a slot-only server
+#     cycling short runs. Two rolls started together take the roll lock in
+#     turn: the second holds no slot until the first releases, and defers
+#     past slotWaitSeconds. A roll right after another lets the calls queued
+#     behind the first take their slots before it drains; a readiness probe
+#     whose ssh hangs is bounded; both watchdogs stand down only while their
+#     own VM's roll runs and holds its VM lock, checked again where they
+#     queue a restart; every roll run pins what `current` mounts; a give-up
+#     waits out the whole readiness ceiling; the scraper's watchdog restarts
+#     a scraper whose /health is down.
+#   G3 (g3-harness.sh): the installed research-mcp-protocheck passes only
+#     on a guest answering broker-v1 (ssh stubbed), a broker /admin/health
+#     reporting the scraper broker-capable (g3-fake-broker.py), no pending
+#     roll and every live MCP process marked; each failing alone refuses,
+#     closed, and the guest's answer is never echoed.
 #
 # vm-egress-switchover replays the switchover end to end; this check holds
 # the parts that lane cannot reach (a key rotation) or reaches only slowly.
@@ -148,8 +136,7 @@ let
   # scripts as their modules fill them.
   rollExec = base.systemd.services."research-vm-roll@".serviceConfig.ExecStart;
   roll = lib.removeSuffix " %i" rollExec;
-  # The roll's ExecStopPost backstop, and install-microvm's script.
-  backstop = lib.removeSuffix " %i" base.systemd.services."research-vm-roll@".serviceConfig.ExecStopPost;
+  # install-microvm's script.
   installCmd = base.systemd.services."install-microvm-research-agent".script;
   install = builtins.head (lib.splitString " " installCmd);
   # G3, the package the host installs.
@@ -170,9 +157,6 @@ assert lib.assertMsg (roll != rollExec && lib.hasSuffix "/bin/research-vm-roll" 
 assert lib.assertMsg (installCmd == "${install} research-agent ${base.microvm.vms.research-agent.config.config.microvm.declaredRunner} ${base.microvm.vms.research-agent.config.config.system.build.toplevel}"
     && lib.hasSuffix "/bin/research-vm-install" install)
   "install-microvm-research-agent's script is no longer `research-vm-install <vm> <declaredRunner> <toplevel>`: ${installCmd}";
-assert lib.assertMsg (let u = base.systemd.services."install-microvm-research-agent"; in
-    lib.elem "install-microvm-scraper.service" u.after && lib.elem "install-microvm-scraper.service" u.wants)
-  "install-microvm-research-agent must run after (and pull in) install-microvm-scraper: its seed reads the scraper's `current`, and a first install that ran it first would leave the research VM with no runner";
 assert lib.assertMsg ((brokerOf base).reloadIfChanged)
   "research-broker.service must stay reloadIfChanged: a restart is the terminal stop, a reload the handover";
 assert lib.assertMsg ((brokerOf base).restartTriggers == expectedTriggers) ''
@@ -189,9 +173,9 @@ pkgs.runCommand "research-egress-units"
   rotatedUnit = "${unitOf rotated}/research-broker.service";
   expected = lib.concatStringsSep "\n" expectedTriggers;
   rotatedFile = rotated.age.secrets.tradera-app-key.file;
-  inherit roll install backstop healthcheck scraperHealthcheck protocheck;
+  inherit roll install healthcheck scraperHealthcheck protocheck;
   rollLib = ./roll-lib.sh;
-  moveLink = ./g3-move-link.py;
+  fakeBroker = ./g3-fake-broker.py;
   fakeMcp = ./fake-research-agent-mcp-bootstrap.py;
   # jq: the scraper watchdog reads /health's status as the roll does.
   nativeBuildInputs = with pkgs; [ bash coreutils util-linux gnused gnugrep procps jq ];

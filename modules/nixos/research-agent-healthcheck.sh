@@ -94,18 +94,19 @@ snapshot_console() {
 
 # A drained roll of this VM in progress: exit, no strike (see the call
 # before the state switch below). Checked there AND again where a restart
-# is queued: a tick that passed the first check just before the roll set
-# its marker probes the VM the roll is restarting, and the strike that
-# probe adds must not turn into a competing restart.
+# is queued: a tick that passed the first check just before the roll took
+# its lock probes the VM the roll is restarting, and the strike that probe
+# adds must not turn into a competing restart. In progress: the roll unit
+# runs AND its VM lock is busy (research-vm-roll.sh, VM_LOCK). A busy lock
+# alone is not enough: the file is readable, so any process may hold it.
 stand_down_for_roll() {
   local roll_state
-  [ -e /run/research-vm-roll/research-agent/marked ] || return 0
   roll_state=$(systemctl show -P ActiveState research-vm-roll@research-agent.service 2>/dev/null || true)
-  if [ "$roll_state" = active ] || [ "$roll_state" = activating ]; then
-    echo "healthcheck: drained roll in progress (research-vm-roll@research-agent); $1"
-    echo 0 > "$COUNT_FILE"
-    exit 0
-  fi
+  [ "$roll_state" = active ] || [ "$roll_state" = activating ] || return 0
+  flock -n /run/research-vm-roll/research-agent.lock true 2>/dev/null && return 0
+  echo "healthcheck: drained roll in progress (research-vm-roll@research-agent); $1"
+  echo 0 > "$COUNT_FILE"
+  exit 0
 }
 
 # Restart the VM unless the burst budget is exhausted. $1 is the
@@ -152,8 +153,7 @@ restart_or_give_up() {
   # qemu restart does not erase, so snapshotting after the restart
   # loses no evidence while removing any risk of blocking recovery.
   # The restart boots `current`, the runner the last drained roll approved
-  # (research-vm-roll.nix), never one a switch merely staged (`next`): the
-  # guest never runs ahead of the scraper's code.
+  # (research-vm-roll.nix), never one a switch merely staged (`next`).
   systemctl restart --no-block microvm@research-agent.service
   snapshot_console "$why"
   exit 0
@@ -175,9 +175,8 @@ restart_or_give_up() {
 # Drained roll in progress (research-vm-roll.nix): the research-agent is being
 # restarted on purpose, every research slot is held, nothing is
 # dialling it. Like a fresh heartbeat: skip the probe, no strike.
-# Only while that roll unit is actually running: the marker lives in
-# a jonathan-owned dir, so a stale or planted one must not silence
-# the watchdog. BEFORE the state switch: while the roll runs, a unit
+# Only while that roll unit is actually running (stand_down_for_roll).
+# BEFORE the state switch: while the roll runs, a unit
 # its restart left `failed` is the roll's to report (it releases every
 # slot and exits at once, and this watchdog recovers the VM from its
 # next tick), and the `failed` arm below would otherwise restart it

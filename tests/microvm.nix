@@ -1033,6 +1033,11 @@ pkgs.testers.runNixOSTest {
         # directory is what the path unit watches.
         workstation.succeed(f"ln -sfn /var/empty /var/lib/microvms/{vm}/booted")
 
+    def vm_locked(vm):
+        # The roll's VM lock (research-vm-roll.sh VM_LOCK), probed as its
+        # watchdog probes it.
+        return workstation.execute(f"flock -n /run/research-vm-roll/{vm}.lock true")[0] != 0
+
     GCROOT = "/nix/var/nix/gcroots/research-vm-{}-booted-src"
 
     def gcroot(vm):
@@ -1094,7 +1099,7 @@ pkgs.testers.runNixOSTest {
         assert res == "success", f"{why}: a deferral must exit 0, got {res}"
         # Another process takes every slot at once: nothing is held.
         assert slot_free(0) and slot_free(1), f"{why}: a deferred roll must give every slot back"
-        workstation.succeed("test ! -e /run/research-agent/rolling")
+        assert not vm_locked("scraper"), f"{why}: a deferred roll must give its VM lock back"
         t = workstation.succeed("systemctl show -P ActiveState research-vm-roll-retry-scraper.timer").strip()
         assert t == "active", f"{why}: the retry timer must be armed, got {t}"
 
@@ -1107,7 +1112,7 @@ pkgs.testers.runNixOSTest {
     workstation.succeed("systemctl start research-vm-roll@scraper.service")
     workstation.wait_until_succeeds("journalctl -u research-vm-roll@scraper.service -o cat | grep -q 'waiting for slot 1'")
     assert slot_free(0), "roll must hold no slot while it waits for slot 1 (slot 0 keeps serving)"
-    workstation.succeed("test ! -e /run/research-agent/rolling")
+    assert not vm_locked("scraper"), "the VM lock is taken only once every slot is held"
     before = deferrals()
     workstation.succeed("systemctl stop hold-slot-1.service")
     assert_deferred(before, "open session")
@@ -1118,7 +1123,7 @@ pkgs.testers.runNixOSTest {
     workstation.wait_until_succeeds("test $(cat /run/fake-scraper/boots | wc -l) -eq 2", timeout=60)
     wait_state("research-vm-roll@scraper.service", "inactive", 120)
     assert boots("scraper") == 2, f"expected exactly one restart, boots={boots('scraper')}"
-    workstation.succeed("test ! -e /run/research-agent/rolling")
+    assert not vm_locked("scraper")
     assert slot_free(0) and slot_free(1)
     assert workstation.succeed("readlink /var/lib/microvms/scraper/current") == \
         workstation.succeed("readlink /var/lib/microvms/scraper/booted"), "the restart must boot current"
@@ -1171,14 +1176,14 @@ pkgs.testers.runNixOSTest {
     wait_state("research-vm-roll@scraper.service", "inactive", 60)
 
     # 7. A guest that does not come back: within readyTimeoutSeconds the
-    #    roll keeps the marker and every slot (queued calls wait rather
+    #    roll keeps its VM lock and every slot (queued calls wait rather
     #    than dial a dead VM) and the scraper watchdog does not count the
     #    dead probe as a strike. Past the ceiling the roll gives both back,
     #    notifies and exits 1; from then on the watchdog's own logic
     #    applies. (A unit that FAILS meanwhile: the research VM below.)
     workstation.succeed("touch /run/fake-scraper/broken", "rm -f /run/microvm-healthcheck-notify/roll-scraper")
     pend("scraper")
-    workstation.wait_until_succeeds("test -e /run/research-agent/rolling", timeout=120)
+    workstation.wait_until_fails("flock -n /run/research-vm-roll/scraper.lock true", timeout=120)
     workstation.wait_until_succeeds("test $(cat /run/fake-scraper/boots | wc -l) -eq 6", timeout=60)
     assert unit_state("research-vm-roll@scraper.service") == "active"
     assert not slot_free(0) and not slot_free(1), "slots must stay held while the guest is down"
@@ -1190,14 +1195,14 @@ pkgs.testers.runNixOSTest {
         "journalctl -u scraper-healthcheck.service -o cat | grep -q 'drained roll in progress'"
     )
     assert boots("scraper") == 6, "the roll restarted the scraper more than once"
-    # The ceiling: every slot and the marker back, a notification, exit 1.
+    # The ceiling: every slot and the VM lock back, a notification, exit 1.
     workstation.wait_until_succeeds(
         "systemctl show -P Result research-vm-roll@scraper.service | grep -qx exit-code", timeout=120
     )
-    workstation.succeed("test ! -e /run/research-agent/rolling")
+    assert not vm_locked("scraper"), "a roll past its ceiling must give its VM lock back"
     assert slot_free(0) and slot_free(1), "a roll past its ceiling must give every slot back"
     workstation.succeed("test -s /run/microvm-healthcheck-notify/roll-scraper")
-    assert "released every slot and the marker" in roll_journal("scraper"), roll_journal("scraper")
+    assert "released every slot" in roll_journal("scraper"), roll_journal("scraper")
     # ... and not before the ceiling: readyTimeoutSeconds (60 s here) from
     # the restart, counted in whole seconds from just before it (#444 AF1RG).
     restart_t = last_ts_roll("scraper", "; restarting microvm@scraper")
@@ -1210,27 +1215,23 @@ pkgs.testers.runNixOSTest {
     workstation.succeed("systemctl start scraper-healthcheck.service")
     cnt = workstation.succeed("cat /run/scraper-healthcheck/fail-count").strip()
     assert cnt == "1", f"after the roll gave up, a failed probe must count, got {cnt}"
-    # A marker without a running roll (stale, or planted by a jonathan
-    # process: the dir is jonathan's) does not silence the watchdog.
-    workstation.succeed(as_jonathan("touch /run/research-agent/rolling"))
-    workstation.succeed("systemctl start scraper-healthcheck.service")
-    cnt = workstation.succeed("cat /run/scraper-healthcheck/fail-count").strip()
-    assert cnt == "2", f"a stale marker silenced the watchdog: fail-count={cnt}"
-    workstation.succeed("rm /run/research-agent/rolling")
-    # The marker the watchdog does read, its roll's own (root's), left
-    # behind with the roll unit not running: not a roll either.
+    # The VM lock held by a jonathan process (the file is readable to it)
+    # with no roll running: not a roll, the watchdog still counts.
     assert unit_state("research-vm-roll@scraper.service") not in ("active", "activating")
-    workstation.succeed("mkdir -p /run/research-vm-roll/scraper", "touch /run/research-vm-roll/scraper/marked")
-    workstation.succeed("echo 0 > /run/scraper-healthcheck/fail-count")
+    workstation.succeed(
+        "systemd-run --uid=jonathan --unit=hold-vm-lock "
+        "flock /run/research-vm-roll/scraper.lock /run/current-system/sw/bin/sleep infinity"
+    )
+    workstation.wait_until_succeeds("! flock -n /run/research-vm-roll/scraper.lock true")
     workstation.succeed("systemctl start scraper-healthcheck.service")
     cnt = workstation.succeed("cat /run/scraper-healthcheck/fail-count").strip()
-    assert cnt == "1", f"a stale private mark silenced the watchdog: fail-count={cnt}"
-    workstation.succeed("rm /run/research-vm-roll/scraper/marked")
+    assert cnt == "2", f"a VM lock held outside a roll silenced the watchdog: fail-count={cnt}"
+    workstation.succeed("systemctl stop hold-vm-lock.service")
     workstation.succeed("systemctl reset-failed research-vm-roll@scraper.service")
     workstation.succeed("rm /run/fake-scraper/broken", "systemctl restart microvm@scraper.service")
     workstation.wait_until_succeeds("${pkgs.curl}/bin/curl -sf -m 2 http://127.0.0.1:8123/health")
     wait_state("research-vm-roll@scraper.service", "inactive", 60)
-    workstation.succeed("test ! -e /run/research-agent/rolling")
+    assert not vm_locked("scraper")
     assert slot_free(0) and slot_free(1)
 
     # ---------------------------------------------------------------
@@ -1245,7 +1246,7 @@ pkgs.testers.runNixOSTest {
     keypath = "${nodes.workstation.age.secrets.research-agent-host-key.path}"
     workstation.succeed(
         f"d=$(readlink -m $(dirname {keypath})) && mkdir -p \"$d\" && "
-        f"install -m 0400 /run/fake-vm/client \"$d/$(basename {keypath})\""
+        f"install -o jonathan -g users -m 0400 /run/fake-vm/client \"$d/$(basename {keypath})\""
     )
     workstation.succeed("systemctl start microvm@research-agent.service")
     workstation.wait_until_succeeds("ssh-keyscan -t ed25519 -p 2223 127.0.0.1 | grep -q ed25519")
@@ -1328,13 +1329,13 @@ pkgs.testers.runNixOSTest {
     )
     wait_state("research-vm-roll@research-agent.service", "inactive", 120)
 
-    # The research watchdog honours the marker of its own roll only.
+    # The research watchdog stands down for its own roll.
     workstation.succeed(
         "rm -f /run/microvm-healthcheck-notify/roll-research-agent",
         "touch /run/fake-vm/broken", f"ln -sfn /var/empty {STATE}/booted",
     )
     workstation.succeed("systemctl start research-vm-roll@research-agent.service")
-    workstation.wait_until_succeeds("test -e /run/research-agent/rolling", timeout=60)
+    workstation.wait_until_fails("flock -n /run/research-vm-roll/research-agent.lock true", timeout=60)
     workstation.wait_until_succeeds(f"test $(cat /run/fake-vm/boots | wc -l) -eq {n_boots + 2}", timeout=60)
     workstation.succeed("echo 0 > /run/research-agent-healthcheck/fail-count")
     workstation.succeed("systemctl start research-agent-healthcheck.service")
@@ -1346,7 +1347,7 @@ pkgs.testers.runNixOSTest {
 
     # The VM the roll restarted fails for good (Restart=no through a
     # runtime drop-in, then SIGKILL): the roll does not start it again. It
-    # releases every slot and the marker at once, notifies and exits 1;
+    # releases every slot and its VM lock at once, notifies and exits 1;
     # the VM is the watchdog's.
     workstation.succeed(
         "mkdir -p /run/systemd/system/microvm@research-agent.service.d",
@@ -1361,11 +1362,11 @@ pkgs.testers.runNixOSTest {
     workstation.wait_until_succeeds(
         "systemctl show -P Result research-vm-roll@research-agent.service | grep -qx exit-code", timeout=30
     )
-    workstation.succeed("test ! -e /run/research-agent/rolling")
+    assert not vm_locked("research-agent"), "a roll whose VM failed must give its VM lock back"
     assert slot_free(0) and slot_free(1), "a roll whose VM failed must give every slot back"
     workstation.succeed("test -s /run/microvm-healthcheck-notify/roll-research-agent")
     j = roll_journal("research-agent")
-    assert "failed to start" in j and "released every slot and the marker" in j, j
+    assert "failed to start" in j and "released every slot" in j, j
     assert "reset-failed" not in j, f"the roll must not retry a failed start: {j}"
     assert boots("research-agent") == n_boots, "the roll started a failed VM again"
 
@@ -1395,7 +1396,7 @@ pkgs.testers.runNixOSTest {
     workstation.succeed("rm /run/fake-vm/broken", "systemctl restart microvm@research-agent.service")
     workstation.wait_until_succeeds("ssh-keyscan -t ed25519 -p 2223 127.0.0.1 | grep -q ed25519")
     wait_state("research-vm-roll@research-agent.service", "inactive", 120)
-    workstation.succeed("test ! -e /run/research-agent/rolling")
+    assert not vm_locked("research-agent")
     assert slot_free(0) and slot_free(1)
 
     # ---------------------------------------------------------------
@@ -1546,16 +1547,15 @@ pkgs.testers.runNixOSTest {
 
     # ---------------------------------------------------------------
     # research-mcp-protocheck (gate G3, §12.6): every live MCP python
-    # process carries a protocol marker holding its own start tick, and
-    # server.log shows no legacy dial inside the window.
+    # process carries a protocol marker holding its own start tick, and the
+    # guest and the scraper's capability are asked live. The guest is the
+    # fake research VM (this host's sshd as `agent`), asked over the real
+    # ssh path with the host key as jonathan; the stub broker reports no
+    # scraper capability, so that check refuses here every time.
     # ---------------------------------------------------------------
     UID = workstation.succeed("id -u jonathan").strip()
     RUN = f"/run/user/{UID}"
     MARKS = f"{RUN}/research-agent-mcp"
-    # research-agent's default (no RESEARCH_AGENT_LOG, no XDG_STATE_HOME),
-    # which G3 reads by default too. No MCP runs here to create it.
-    LOG = "/home/jonathan/.local/state/research-agent/server.log"
-    workstation.succeed(as_jonathan("mkdir -p /home/jonathan/.local/state/research-agent"))
     def protocheck(args=""):
         return workstation.execute(as_jonathan(
             f"env XDG_RUNTIME_DIR={RUN} research-mcp-protocheck {args}"
@@ -1566,50 +1566,33 @@ pkgs.testers.runNixOSTest {
             as_jonathan(f"mkdir -p {MARKS}"),
             f"install -o jonathan -g users -m 0600 /tmp/marker {MARKS}/{pid}",
         )
-    # research-agent stamps server.log in UTC, with the Z.
-    old_ts = workstation.succeed("date -u -d '-2 days' +%Y-%m-%dT%H:%M:%S").strip()
-    new_ts = workstation.succeed("date -u -d '-1 hour' +%Y-%m-%dT%H:%M:%S").strip()
-    workstation.succeed(as_jonathan(
-        f"sh -c 'printf \"%s.000Z INFO pid=1 research-agent dial mode=broker era=legacy-ok\\n\" {old_ts} > {LOG}'"
-    ))
     workstation.wait_until_succeeds(f"test -d {RUN}")
-    # Check 3, the scraper runs current code, reads both of its runners'
-    # workspace source as jonathan. The scraper VM is stopped here (its
-    # :8123 is a stand-in, above), so no booted runner names a source: G3
-    # refuses. Then `booted` -> `current`, as its start would link it.
+    # The guest's protocol marker, where the fake guest's shell reads it.
+    workstation.succeed("mkdir -p /workspace/scripts", "echo broker-v1 > /workspace/scripts/.guest-protocol")
     rc, out = protocheck()
-    assert rc == 1 and "FAIL scraper: cannot prove it runs current code" in out, \
-        f"a scraper with no readable booted runner must fail the gate: {out}"
-    workstation.succeed("ln -sfn $(readlink /var/lib/microvms/scraper/current) /var/lib/microvms/scraper/booted")
-    rc, out = protocheck()
-    assert rc == 0, f"no MCP process, clean log: gate must pass: {out}"
-    assert f"ok   scraper runs current code {pinned}" in out, f"G3 must report the scraper's code: {out}"
-    # Check 4: the research VM (running since its restart above) mounts
-    # the pinned source too.
-    assert f"ok   research VM runs current code {pinned}" in out, f"G3 must report the research VM's code: {out}"
-    assert f"({LOG} and its rotations reach back to {old_ts}Z)" in out, f"G3 must read the default log: {out}"
+    assert rc == 1 and "ok   research VM guest answers broker-v1" in out, \
+        f"G3 must ask the guest over ssh as the MCP does: {out}"
+    assert "FAIL scraper capability: missing" in out, f"a broker that reports no scraper capability must refuse: {out}"
     # Zero is a legitimate count, but it must be VISIBLE: a run that
     # inspected nothing must not read like one that inspected everything.
     assert "examined 0 MCP process(es)" in out, f"the gate must state how many MCP processes it examined: {out}"
-    # Any other user (here root, pointed at the real log) scans an empty
-    # marker dir and its own processes only: refused, never a PASS.
-    rc, out = workstation.execute(
-        f"env XDG_RUNTIME_DIR={RUN} RESEARCH_AGENT_LOG={LOG} research-mcp-protocheck"
-    )
+    workstation.succeed("echo broker-v0 > /workspace/scripts/.guest-protocol")
+    rc, out = protocheck()
+    assert rc == 1 and "FAIL research VM guest: pre-broker" in out, f"a pre-broker guest must refuse: {out}"
+    # Any other user (here root) scans an empty marker dir and its own
+    # processes only: refused, never a PASS.
+    rc, out = workstation.execute(f"env XDG_RUNTIME_DIR={RUN} research-mcp-protocheck")
     assert rc != 0 and "G3 PASS" not in out and "must run as jonathan" in out, \
         f"G3 run as root must refuse, not pass over nothing: rc={rc} {out}"
-    # A pre-pull MCP process (no marker) holds the gate shut. Labelled with
-    # its log as research-agent-mcp's wrapper labels it (`-X
-    # research_agent_log=`, G3's log here), so only the marker decides.
+    # A pre-pull MCP process (no marker) holds the gate shut.
     workstation.succeed(
-        "systemd-run --uid=jonathan --unit=old-mcp ${pkgs.python3}/bin/python3 "
-        f"-X research_agent_log={LOG} -c "
+        "systemd-run --uid=jonathan --unit=old-mcp ${pkgs.python3}/bin/python3 -c "
         "'import time; time.sleep(3600)' /nix/store/x-research-agent-mcp-bootstrap.py"
     )
     workstation.wait_until_succeeds("systemctl show -P MainPID old-mcp.service | grep -qv '^0$'")
     pid = workstation.succeed("systemctl show -P MainPID old-mcp.service").strip()
     rc, out = protocheck()
-    assert rc != 0 and pid in out, f"unmarked MCP pid {pid} must fail the gate: rc={rc} {out}"
+    assert rc != 0 and f"FAIL pid {pid}: no protocol marker" in out, f"unmarked MCP pid {pid} must fail the gate: rc={rc} {out}"
     assert "examined 1 MCP process(es)" in out, f"the gate must count the process it failed: {out}"
     # The marker holds its writer's own start tick (field 22 of
     # /proc/<pid>/stat, research-agent mcp_marker.py). Live only on an
@@ -1622,32 +1605,20 @@ pkgs.testers.runNixOSTest {
         mark(pid, content)
         rc, out = protocheck()
         print(f"[diag] protocheck, marker {why}: rc={rc} {out.strip()}")
-        assert rc != 0 and pid in out, f"marker ({why}) must not pass pid {pid}: rc={rc} {out}"
+        assert rc != 0 and f"FAIL pid {pid}: marker" in out, f"marker ({why}) must not pass pid {pid}: rc={rc} {out}"
     mark(pid, f"{ticks}\n")
     workstation.succeed(f"chmod 0000 {MARKS}/{pid}")
     rc, out = protocheck()
     print(f"[diag] protocheck, marker unreadable: rc={rc} {out.strip()}")
-    assert rc != 0 and pid in out, f"an unreadable marker must fail closed: rc={rc} {out}"
+    assert rc != 0 and f"FAIL pid {pid}: marker" in out, f"an unreadable marker must fail closed: rc={rc} {out}"
     workstation.succeed(f"chmod 0600 {MARKS}/{pid}")
-    # Exact match, even with an mtime older than the process: passes.
+    # Exact match, even with an mtime older than the process: the process
+    # passes check 1 (the scraper check still refuses here, above).
     workstation.succeed(f"touch -d '-1 day' {MARKS}/{pid}")
     rc, out = protocheck()
     print(f"[diag] protocheck, matching marker: rc={rc} {out.strip()}")
-    assert rc == 0, f"marked MCP process: gate must pass: {out}"
-    # A legacy dial inside the window holds it shut; outside it does not.
-    workstation.succeed(as_jonathan(
-        f"sh -c 'printf \"%s.000Z INFO pid=2 research-agent dial mode=legacy reason=no-broker era=legacy-ok\\n\" {new_ts} >> {LOG}'"
-    ))
-    rc, out = protocheck()
-    assert rc != 0 and "mode=legacy" in out, f"legacy dial in window must fail: {out}"
-    rc, out = protocheck("--window-hours 0.5")
-    assert rc == 0, f"legacy dial outside a 30 min window must pass: {out}"
-    # A log that does not reach back over the whole window proves nothing.
-    workstation.succeed(as_jonathan(
-        f"sh -c 'printf \"%s.000Z INFO pid=1 research-agent dial mode=broker\\n\" {new_ts} > {LOG}'"
-    ))
-    rc, out = protocheck()
-    assert rc != 0, f"a log shorter than the window must fail the gate: {out}"
+    assert f"ok   pid {pid}: protocol marker present" in out and f"FAIL pid {pid}" not in out, \
+        f"marked MCP process: check 1 must pass: {out}"
     workstation.succeed("systemctl stop old-mcp.service")
   '';
 }

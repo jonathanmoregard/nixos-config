@@ -1,13 +1,13 @@
 # Shared by roll-harness.sh and roll-next.sh: the GENERATED research-vm-roll
 # script (the unit's own ExecStart), run against a private file tree with
 # systemctl, curl, ssh-keyscan, ssh and sleep stubbed; the research-agent
-# watchdog script beside it; the generated installer (install-microvm-<vm>'s
-# script) and the roll unit's ExecStopPost backstop. Time is real; the
-# timings are shrunk by rewriting their assignments in a copy.
+# watchdog script beside it; and the generated installer (install-microvm-<vm>'s
+# script). Time is real; the timings are shrunk by rewriting their
+# assignments in a copy.
 #
 # Inputs (env): roll (the generated script), healthcheck and
-# scraperHealthcheck (the two watchdogs' filled script texts), install (the
-# installer) and backstop (the roll unit's ExecStopPost).
+# scraperHealthcheck (the two watchdogs' filled script texts) and install
+# (the installer).
 set -uo pipefail
 
 fail() {
@@ -90,15 +90,6 @@ source_file() {
   printf '%s\n' "$2" > "$1/share/microvm/virtiofs/workspace/source"
 }
 
-# scraper_at <text>|none: what the scraper's booted runner names (research VM
-# workspaces only); `none` is a runner that names no source.
-scraper_at() {
-  local d
-  d=$(mktemp -d "$FS/store-s.XXXXXX")
-  [ "$1" = none ] || source_file "$d" "$1"
-  ln -sfn "$d" "$FS/var/lib/microvms/scraper/booted"
-}
-
 # staged <script> <W> <name>: <script> (a writeShellApplication: the roll or
 # the installer) at <W>/<name>, paths moved under FS, stubs first on PATH.
 staged() {
@@ -110,8 +101,7 @@ staged() {
 }
 
 # ws <name> <inst>: a fresh workspace W with fs FS, the rewritten roll at
-# $W/roll, the installer at $W/install, the ExecStopPost backstop at
-# $W/backstop and stubs in $W/stubs. The runner links are what a switch
+# $W/roll, the installer at $W/install and stubs in $W/stubs. The runner links are what a switch
 # leaves: `next` (store-a, the switch's runner, mounting NEW) staged, and
 # `current` = `booted` (store-b, mounting OLD), the runner the last roll
 # approved and the VM runs. Behaviour files:
@@ -125,8 +115,7 @@ staged() {
 #                   repeats. Every start first points
 #                   `booted` at `current`, as microvm-set-booted@ does.
 #   up              exists once a restart succeeded: the guest answers
-#   health-pre      /health before `up` (while active): `unreachable` or JSON;
-#                   for the research VM, the scraper's /health (ok unless set)
+#   health-pre      /health before `up` (while active): `unreachable` or JSON
 #   health-post     /health after `up` (default: ok and idle)
 ws() {
   W=$PWD/ws/$1
@@ -142,14 +131,11 @@ ws() {
   set_var_if "$W/roll" RESTART_BACKOFF_MAX 2
   set_var "$W/roll" SLOT_WAIT 2
   [ -z "${install:-}" ] || staged "$install" "$W" install
-  [ -z "${backstop:-}" ] || rewrite "$backstop" "$W/backstop" "$FS"
   ln -s "$FS/store-a" "$FS/var/lib/microvms/$INST/next"
   ln -s "$FS/store-b" "$FS/var/lib/microvms/$INST/current"
   ln -s "$FS/store-b" "$FS/var/lib/microvms/$INST/booted"
   # Runners name their /workspace share source (the scraper's is
-  # <src>/scraper): next mounts NEW, current and booted OLD. For the
-  # research VM the scraper has already rolled to NEW, so the ordering gate
-  # passes unless a case says otherwise (scraper_at).
+  # <src>/scraper): next mounts NEW, current and booted OLD.
   local sub=""
   [ "$INST" = scraper ] && sub=/scraper
   source_file "$FS/store-a" "$NEW$sub"
@@ -159,10 +145,6 @@ ws() {
   mkdir -p "$FS/store-a/bin" "$FS/store-b/bin"
   : > "$FS/store-a/bin/microvm-run"
   : > "$FS/store-b/bin/microvm-run"
-  if [ "$INST" = research-agent ]; then
-    mkdir -p "$FS/var/lib/microvms/scraper"
-    scraper_at "$NEW/scraper"
-  fi
   : > "$FS/lock/agent.lock.0"
   : > "$FS/lock/agent.lock.1"
   echo active > "$W/vmstate"
@@ -263,16 +245,18 @@ calls() { grep -c "^systemctl $1" "$W/calls.log" || true; }
 # starts: restarts of this workspace's VM, either verb.
 starts() { grep -cxE "systemctl (try-)?restart microvm@$INST\.service" "$W/calls.log" || true; }
 held() { ! flock -n "$FS/lock/agent.lock.$1" true; }
-marker() { [ -e "$FS/run/research-agent/rolling" ]; }
+# vm_locked: this VM's roll lock (research-vm-roll.sh VM_LOCK) is held, as
+# its watchdog probes it.
+vm_locked() { ! flock -n "$FS/run/research-vm-roll/$INST.lock" true; }
 logs() { grep -qF "$1" "$W/out.log"; }
 # link <next|current|booted>: where that runner link of this VM points.
 link() { readlink "$FS/var/lib/microvms/$INST/$1" 2>/dev/null || echo none; }
-# wait_marker: up to 10 s for the roll to set the marker (it logs "holding
-# slot" before it marks, so that line is no proof the marker is there yet).
-wait_marker() {
+# wait_vm_locked: up to 10 s for the roll to take its VM lock (it logs
+# "holding slot" before, so that line is no proof the lock is held yet).
+wait_vm_locked() {
   local _
-  for _ in $(seq 200); do marker && return 0; "$REALSLEEP" 0.05; done
-  fail "${CASE:-?}: the roll never set the marker"
+  for _ in $(seq 200); do vm_locked && return 0; "$REALSLEEP" 0.05; done
+  fail "${CASE:-?}: the roll never took its VM lock"
 }
 
 # The workspace instance's watchdog, paths moved under its fs. HC_ONLINE=1:
@@ -375,8 +359,6 @@ two_ws() {
   set_var "$WB/roll" ROLL_LOCK "$FSA/var/lib/research-vm-roll/roll.lock"
   # B's stub records the slots it holds at its restart: the shared ones.
   sed -i "s|$fsb/lock/|$FSA/lock/|g" "$WB/stubs/systemctl"
-  # B's backstop: the shared roll lock and marker.
-  [ ! -e "$WB/backstop" ] || sed -i "s|$fsb/|$FSA/|g" "$WB/backstop"
 }
 # as_a / as_b: point the helpers (W, INST) at one roll.
 as_a() { W=$WA; INST=scraper; }

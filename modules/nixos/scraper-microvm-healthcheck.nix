@@ -88,7 +88,7 @@ in
       # fail fast, next timer tick retries.
       TimeoutStartSec = "30s";
     };
-    path = [ pkgs.openssh pkgs.systemd pkgs.coreutils pkgs.curl pkgs.jq ];
+    path = [ pkgs.openssh pkgs.systemd pkgs.coreutils pkgs.curl pkgs.jq pkgs.util-linux ];
     script = import ../../lib/script.nix ./scraper-healthcheck.sh {
       keyscanTypes = keyscanTypes;
     };

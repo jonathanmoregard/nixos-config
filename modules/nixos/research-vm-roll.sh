@@ -7,8 +7,11 @@ esac
 STATE=/var/lib/microvms/$inst
 LOCK_DIR=@lockDir@
 SLOTS=@slots@
-MARKER=/run/research-agent/rolling
-OWN=/run/research-vm-roll/$inst/marked
+# A roll of this VM in progress: held (flock) from the moment every slot is
+# held until they go back, root's file. Readers (its watchdog) probe it
+# with LOCK_NB. A lock ends with its holder, however the holder ends, so
+# nothing is left to clean up.
+VM_LOCK=/run/research-vm-roll/$inst.lock
 GCROOT=/nix/var/nix/gcroots/research-vm-$inst-booted-src
 CUR_GCROOT=/nix/var/nix/gcroots/research-vm-$inst-current-src
 NOTIFY=/run/microvm-healthcheck-notify/roll-$inst
@@ -36,47 +39,34 @@ notify() {
   date +%s > "$NOTIFY" 2>/dev/null || true
 }
 
-# ---- marker: /run/research-agent is jonathan's dir, so never write
-# through a name there (a planted symlink would aim root's write).
-# mktemp is O_EXCL, rename replaces a symlink rather than following
-# it, unlink never follows.
-# Invariant: the marker exists only while a live roll holds the roll
-# lock. Only a roll holding it marks (every slot held, so the lock
-# too) and unmarks; each removes a stale one as it takes the lock;
-# ExecStopPost (unmarkScript) only while the lock is free.
-LOCK_HELD=0
-mark() {
-  local tmp
-  if tmp=$(mktemp /run/research-agent/.rolling.XXXXXX) && mv -fT "$tmp" "$MARKER"; then
-    : > "$OWN"
-  else
-    rm -f "${tmp:-}"
-    log "could not set $MARKER; the watchdog may count probes during the restart"
-  fi
-}
-unmark() {
-  if [ "$LOCK_HELD" = 1 ]; then rm -f "$MARKER" "$OWN"; fi
-}
-
-# ---- roll lock and slots
+# ---- roll lock, slots and VM_LOCK
 FDS=()
 ROLL_FD=""
-# The slots, then the roll lock: the next roll starts on free slots.
+VM_FD=""
+# hold_vm_lock: VM_LOCK, once every slot is held. Its readers hold it for
+# an instant, so a short wait; past it, 1 (the caller defers).
+hold_vm_lock() {
+  exec {VM_FD}>>"$VM_LOCK" && flock -x -w 5 "$VM_FD"
+}
+# VM_LOCK, the slots, then the roll lock: the next roll starts on free
+# slots.
 release_all() {
   local fd
+  if [ -n "$VM_FD" ]; then
+    exec {VM_FD}>&-
+    VM_FD=""
+  fi
   if [ "${#FDS[@]}" -gt 0 ]; then
     for fd in "${FDS[@]}"; do exec {fd}<&-; done
     FDS=()
     date +%s > "$RELEASED" 2>/dev/null || true
   fi
   if [ -n "$ROLL_FD" ]; then
-    LOCK_HELD=0
     exec {ROLL_FD}<&-
     ROLL_FD=""
   fi
 }
-cleanup() { unmark; release_all; }
-trap cleanup EXIT
+trap release_all EXIT
 trap 'exit 143' TERM INT
 
 config_error() {
@@ -139,12 +129,6 @@ wait_slot() {
 # and every slot back and defers, DRAIN_WHY saying why), so queued
 # calls never wait behind a long run AND the roll.
 DRAIN_WHY=""
-# got_lock: the roll lock is this roll's. A marker now is stale (the
-# invariant above: no other roll is alive to own it).
-got_lock() {
-  LOCK_HELD=1
-  rm -f "$MARKER" "$OWN"
-}
 acquire_all() {
   local i busy="" left released
   DEADLINE=$(( $(date +%s) + SLOT_WAIT ))
@@ -163,10 +147,9 @@ acquire_all() {
       log "still waiting for the roll lock"
     done
   fi
-  got_lock
   # Back-to-back drains (this run rolling again for a change that
-  # landed during its roll, or the scraper roll's kick of the research
-  # roll): the calls that queued behind the last roll go first. Their
+  # landed during its roll, or the other VM's roll just before this
+  # one): the calls that queued behind the last roll go first. Their
   # FIFO head tries the slots every ~2 s (research-agent
   # _VM_LOCK_HEAD_POLL_SECS, jittered up to 2.5 s); probed at once, the
   # slots just freed are this roll's, and those calls wait out a
@@ -252,30 +235,6 @@ promote() {
   log "current -> $1 (approved)"
 }
 
-# Research VM: does the scraper already run the code <runner> would
-# boot, and answer? Fail closed: a source that cannot be read is not
-# reached. `booted` is set when the scraper STARTS, so a scraper roll
-# that booted the code and then gave up unready leaves it naming the
-# new code; its /health must say ok too.
-GATE=""
-scraper_reached() {
-  local want have
-  want=$(src_of "$1")
-  have=$(src_of /var/lib/microvms/scraper/booted)
-  if [ -z "$want" ]; then
-    GATE="$1 names no store workspace source"
-  elif [ -z "$have" ]; then
-    GATE="the scraper's booted runner names no store workspace source"
-  elif [ "$want" != "$have" ]; then
-    GATE="the scraper still runs $have, not $want; the research VM rolls after it"
-  elif ! health | jq -e '.status == "ok"' >/dev/null 2>&1; then
-    GATE="the scraper runs $want but its /health is not ok; the research VM rolls after it is ready"
-  else
-    return 0
-  fi
-  return 1
-}
-
 # need [next]: 0 = roll (REASON says why; DOWN=1: the VM runs no
 # guest, so approve without a start), 1 = nothing to do (logged),
 # 2 = defer (DEFER_WHY). `next` as given (the value the roll read
@@ -335,15 +294,6 @@ need() {
       log "not needed: next == current, and microvm@$inst is failed (its watchdog restarts it)"
       return 1 ;;
     *)
-      # Stopped, with a `current` that names no bootable runner (the
-      # installer left the seed to this roll: the scraper did not run
-      # that code yet): no start can boot anything, so approve `next` as
-      # for a VM that runs no guest.
-      if [ "$nxt" != "$cur" ] && [ ! -e "$STATE/current/bin/microvm-run" ]; then
-        DOWN=1
-        REASON="next $nxt != current $cur; current names no bootable runner, so microvm@$inst cannot start"
-        return 0
-      fi
       # Stopped: nothing to drain. Its next start boots `current`
       # (approved), and the path unit runs this after that start.
       log "not needed: microvm@$inst is $st (its next start boots current, and the roll follows)"
@@ -402,7 +352,7 @@ scraper_idle() {
 # Every command bounded whole (READY_PROBE_S, then SIGKILL 2 s on):
 # ssh's ConnectTimeout covers the connection and key exchange only, so
 # a guest that accepts and then hangs in authentication or the session
-# would hold every slot and the marker past READY_TIMEOUT. At most
+# would hold every slot past READY_TIMEOUT. At most
 # three commands, 51 s: inside the minute the assertion below keeps
 # for the last probe and the restart job.
 ready() {
@@ -429,7 +379,7 @@ ready() {
   fi
 }
 
-# Give every slot and the marker back and fail the unit: the VM's own
+# Give every slot back and fail the unit: the VM's own
 # watchdog (which skips its probe only while a roll runs) then takes
 # it over with its restart, cooldown and give-up logic. And arm the
 # retry: a switch during this roll may have staged a runner it never
@@ -437,7 +387,6 @@ ready() {
 # this run (a start of a running unit does nothing). need() decides
 # then; without it that runner would wait for the next switch.
 give_up() {
-  unmark
   release_all
   notify "$1"
   systemctl restart "research-vm-roll-retry-$inst.timer" \
@@ -447,8 +396,8 @@ give_up() {
 
 # roll <T>: promote T, restart once, wait until the VM runs T and
 # answers, bounded by READY_TIMEOUT from the restart. Nothing else
-# restarts the VM meanwhile (its watchdog skips while the marker is
-# set); systemd's Restart= may retry a start (the unit activating).
+# restarts the VM meanwhile (its watchdog skips while this roll holds
+# VM_LOCK); systemd's Restart= may retry a start (the unit activating).
 roll() {
   local t=$1 deadline st
   promote "$t"
@@ -461,24 +410,22 @@ roll() {
     st=$(vm_state || true)
     case "$st" in
       inactive)
-        unmark
         release_all
-        log "microvm@$inst is inactive: stopped outside the roll; left stopped, every slot and the marker released (its next start boots current, $t)"
+        log "microvm@$inst is inactive: stopped outside the roll; left stopped, every slot released (its next start boots current, $t)"
         exit 0 ;;
       failed)
-        give_up "microvm@$inst failed to start $t; released every slot and the marker, its watchdog takes over" ;;
+        give_up "microvm@$inst failed to start $t; released every slot, its watchdog takes over" ;;
     esac
     if [ "$(date +%s)" -ge "$deadline" ]; then
-      give_up "microvm@$inst not ready ${READY_TIMEOUT}s after a drained restart; released every slot and the marker, its watchdog takes over"
+      give_up "microvm@$inst not ready ${READY_TIMEOUT}s after a drained restart; released every slot, its watchdog takes over"
     fi
     sleep 5
   done
   if [ "$(link booted)" != "$t" ]; then
-    give_up "microvm@$inst booted $(link booted), not the approved $t; released every slot and the marker"
+    give_up "microvm@$inst booted $(link booted), not the approved $t; released every slot"
   fi
   log "ready"
   pin_booted_src
-  unmark
   release_all
   log "released"
 }
@@ -495,7 +442,6 @@ roll() {
 PENDING_SINCE=/var/lib/research-vm-roll/$inst.pending-since
 PENDING_NOTIFIED=/var/lib/research-vm-roll/$inst.pending-notified
 defer() {
-  unmark
   release_all
   local since
   [ -s "$PENDING_SINCE" ] || date +%s > "$PENDING_SINCE"
@@ -524,13 +470,10 @@ while :; do
   fi
   rolls=$((rolls + 1))
   log "roll needed: $REASON"
-  # Before the drain: no slot taken for a roll that cannot happen.
-  if [ "$inst" = research-agent ] && ! scraper_reached "$(link next)"; then defer "$GATE"; fi
   if ! acquire_all; then defer "$DRAIN_WHY"; fi
-  # Marked from here, while every slot is held: queued calls extend
-  # their wait over the scraper's quiet wait too (research-agent
-  # mcp_server/server.py, _ROLL_MARKER_PATH), not only the restart.
-  mark
+  # From here, while every slot is held, through the scraper's quiet
+  # wait and the restart: its watchdog stands down.
+  hold_vm_lock || defer "could not hold $VM_LOCK for 5s"
   # A scraper that runs no guest has no session to wait for; one that
   # came up since need() said so waits below.
   quiet=0
@@ -544,7 +487,6 @@ while :; do
   T=$(link next)
   rc=0; need "$T" || rc=$?
   if [ "$rc" = 1 ]; then
-    unmark
     release_all
     break
   fi
@@ -552,30 +494,13 @@ while :; do
   if [ "$inst" = scraper ] && [ "$DOWN" = 0 ] && [ "$quiet" = 0 ] && ! scraper_idle; then
     defer "the scraper reported work for ${QUIET}s"
   fi
-  if [ "$inst" = research-agent ] && ! scraper_reached "$T"; then defer "$GATE"; fi
   if [ "$DOWN" = 1 ]; then
     promote "$T"
-    unmark
     release_all
     log "microvm@$inst runs no guest; $T approved without a start: its next start (Restart=, its watchdog, an operator) boots it"
-    # Stopped because its last start found no bootable runner (a start
-    # the switch or the host boot made): that start, now it can boot.
-    # A stop of a running VM (the condition passed) stays a stop. The
-    # start re-links `booted`, and the path unit runs the roll after it.
-    if [ "$(vm_state)" = inactive ] && [ "$(systemctl show -P ConditionResult "microvm@$inst.service")" = no ]; then
-      log "microvm@$inst's last start was refused for want of a bootable runner; starting it on $T"
-      systemctl start --no-block "microvm@$inst.service" || log "could not start microvm@$inst"
-      break
-    fi
     continue
   fi
   roll "$T"
   # A switch during the roll staged a newer `next`: need() again.
 done
 rm -f "$PENDING_SINCE" "$PENDING_NOTIFIED"
-# The scraper now runs what it will run: a research VM roll deferred
-# on it (see scraper_reached) goes now, not at its next retry.
-if [ "$inst" = scraper ]; then
-  systemctl start --no-block research-vm-roll@research-agent.service \
-    || log "could not start research-vm-roll@research-agent; its retry timer or next trigger runs it"
-fi

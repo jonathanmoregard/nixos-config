@@ -1,7 +1,7 @@
 { config, lib, pkgs, ... }:
 # Zero-downtime machinery for the research-agent egress-broker switchover
 # (research-agent docs/egress-broker.md §12): the drained VM roll, the
-# research-slot files it locks, the deploy-era marker the MCP server
+# research-slot files it locks, the deploy-era file the MCP server
 # reads, and the G3 gate script.
 #
 # Why a roll at all: microvm.nix restarts a declarative VM whenever its
@@ -13,13 +13,9 @@
 #
 #   next     what the last switch staged. install-microvm-<vm> (its script
 #            replaced here, `installScript`) re-links it on every switch, and
-#            points `current` at it only when `current` names no bootable
-#            runner (a first install, a runner gone) and, for the research
-#            VM, the scraper's `current` mounts the same code (the order
-#            below; its installer runs after the scraper's); left unseeded,
-#            the roll approves it once the scraper runs that code, and starts
-#            the VM whose start found no runner. A changed `next`, or a seed
-#            left to the roll, arms research-vm-roll-retry-<vm>.timer.
+#            points `current` at it when `current` names no bootable runner
+#            (a first install, a runner gone). A changed `next` arms
+#            research-vm-roll-retry-<vm>.timer.
 #   current  the last runner a roll approved. Only the roll moves it, once
 #            per roll, holding every slot, after its checks. Every start of
 #            microvm@<vm> boots it (microvm.nix's ExecStart), whoever starts
@@ -34,35 +30,23 @@
 # first thing it does, whatever it then finds to do (a stopped VM has no
 # `booted`, and its next start boots `current`).
 #
+# The two VMs roll independently, in either order. Which protocol a call
+# speaks is decided per connection by the existing handshakes, not by the
+# order of the rolls: the MCP asks the guest for `broker-v1` on every
+# attempt, and the broker reads the scraper's capability from its /health.
+#
 # The roll, research-vm-roll@<vm>:
 #   1. need:    `next` != `current`, or the VM active and `booted` !=
 #               `current`. A VM starting or stopping outside the roll
 #               defers (below); a stopped one is left alone: its next start
 #               boots `current`, and the path unit runs the roll after it.
-#               Unless `current` names no bootable runner (the installer
-#               left the seed to the roll): that one is approved as below;
 #               One that runs no guest (failed, or between two of Restart='s
 #               attempts) has nothing to drain and no start of the roll's
-#               to wait for: the roll approves `next` all the same (order,
-#               drain, mark, promote, below) and starts nothing; its next
-#               start (Restart=, its watchdog, an operator) boots it. Else a
+#               to wait for: the roll approves `next` all the same (drain,
+#               lock, promote, below) and starts nothing; its next start
+#               (Restart=, its watchdog, an operator) boots it. Else a
 #               revert of a runner that cannot start never lands: every
-#               start boots that runner again. A stopped VM whose last start
-#               was refused for want of a bootable runner (ConditionResult
-#               no) is started once its `current` is approved;
-#      order:   research VM only: the scraper must already RUN the code the
-#               roll would boot (its booted runner's workspace source is the
-#               store path `next` mounts) and answer /health ok, checked
-#               before the drain and again, against the runner the roll
-#               then promotes, with every slot held. Otherwise the roll
-#               defers (below), holding nothing; every scraper roll run that
-#               ends starts this one again, and a deferred one is retried
-#               every scraperQuietSeconds and notified past 24 h pending.
-#               No start boots a runner the roll did not approve, so the
-#               research VM never runs code ahead of the scraper. When the
-#               scraper rolls, the research VM's `current` is one generation
-#               behind until its own roll, kicked by the scraper's, ends
-#               (G3 refuses in that window);
+#               start boots that runner again;
 #   2. drain:   flock the roll lock (one roll at a time); within 5 s of
 #               the last roll's release, let the calls queued behind it
 #               take their slots first; then every
@@ -80,19 +64,13 @@
 #               and arms research-vm-roll-retry-<vm>.timer (calls must never
 #               wait past their 1800 s slot budget; the three caps together
 #               stay under it, asserted below);
-#   3. mark:    as soon as every slot is held (before the scraper's quiet
-#               wait and the order re-check): /run/research-agent/rolling,
-#               which extends queued research() calls' slot wait, and this
-#               VM's own /run/research-vm-roll/<vm>/marked, which its
-#               watchdog skips its probe for while this unit is running.
-#               The marker exists only while a live roll holds the roll
-#               lock: the roll holding it removes it (release, deferral,
-#               its exit trap); the next roll removes a stale one as it
-#               takes the lock; ExecStopPost removes it only while the lock
-#               is free (a busy lock is a live roll, and the marker its);
-#   4. promote: still behind after the waits? Read `next` once (T); the
-#               order re-check runs against T; pin T's share source;
-#               `current` := T, atomically;
+#   3. lock:    as soon as every slot is held (before the scraper's quiet
+#               wait): flock /run/research-vm-roll/<vm>.lock (root's), held
+#               until the slots go back. This VM's watchdog skips its probe
+#               while that lock is busy and this unit runs. A lock ends with
+#               the process that holds it, so a killed roll leaves nothing;
+#   4. promote: still behind after the waits? Read `next` once (T); pin
+#               T's share source; `current` := T, atomically;
 #   5. restart: one `systemctl try-restart microvm@<vm>` (its own graceful
 #               ExecStop). try-restart leaves a stopped unit stopped, so an
 #               operator's stop at any point is final;
@@ -107,14 +85,14 @@
 #               research-vm-roll-retry-<vm>.timer: a switch during the roll
 #               staged a runner it never looked at, and the installer's
 #               retry of it fired into this run, a no-op while it ran;
-#   7. release: marker, slots, then the roll lock; then need() again with
-#               a fresh `next` (a switch during the roll): at most 3 rolls a
-#               run, then defer.
-# A guest that does not come back keeps the marker and the slots (queued
-# calls wait instead of dialling a dead VM) for at most readyTimeoutSeconds
-# from the restart. Past that the roll releases both, notifies, arms its
-# retry and exits 1: the VM's watchdog, which skips its probe only while a
-# roll runs, then restarts it under its own cooldown and give-up rules.
+#   7. release: the VM lock, slots, then the roll lock; then need() again
+#               with a fresh `next` (a switch during the roll): at most 3
+#               rolls a run, then defer.
+# A guest that does not come back keeps the slots (queued calls wait
+# instead of dialling a dead VM) for at most readyTimeoutSeconds from the
+# restart. Past that the roll releases them, notifies, arms its retry and
+# exits 1: the VM's watchdog, which skips its probe only while a roll runs,
+# then restarts it under its own cooldown and give-up rules.
 let
   cfg = config.researchAgent;
   lockDir = "/home/jonathan/.cache/research-agent";
@@ -138,29 +116,19 @@ let
   # install-microvm-<vm>'s script (microvm.nix's re-links `current`, which
   # would boot the switch's runner at the VM's next start, whoever starts
   # it): stage the runner as `next`; `current` only when it names no
-  # bootable runner (first install, or its runner gone), and for the
-  # research VM only onto the code the scraper's `current` mounts. A changed
-  # `next` arms the roll's retry timer: a roll running now (whose unit a
-  # start does not re-run) may already have made its last check; so does a
-  # seed left to the roll.
+  # bootable runner (first install, or its runner gone). A changed `next`
+  # arms the roll's retry timer: a roll running now (whose unit a start
+  # does not re-run) may already have made its last check.
   installScript = pkgs.writeShellApplication {
     name = "research-vm-install";
     runtimeInputs = with pkgs; [ coreutils systemd ];
     text = builtins.readFile ./research-vm-install.sh;
   };
 
-  # ExecStopPost: a roll killed outright (SIGKILL skips its EXIT trap)
-  # leaves the marker. Removed only while the roll lock is free: a busy
-  # lock is a live roll (the other VM's), and the marker is its. Exits 0
-  # either way: sparing a live roll's marker is this working, and a
-  # failing ExecStopPost would fail the unit (a switch reports it failed).
-  unmarkScript = pkgs.writeShellScript "research-vm-roll-unmark" ''
-    ${pkgs.util-linux}/bin/flock -n /var/lib/research-vm-roll/roll.lock \
-      ${pkgs.coreutils}/bin/rm -f /run/research-agent/rolling || true
-  '';
-
   # G3 (§12.6): may the contract step (nixos-B) merge? Only when no MCP
-  # process able to take the legacy path is alive, and none took it lately.
+  # process able to take the legacy path is alive, and both VMs answer
+  # broker now (the guest's probe, the scraper's capability as the broker
+  # reads it).
   protocheck = pkgs.writers.writePython3Bin "research-mcp-protocheck"
     { flakeIgnore = [ "E501" ]; } (builtins.readFile ./research-mcp-protocheck.py);
 in
@@ -218,9 +186,9 @@ in
         default = 600;
         description = ''
           Ceiling on a drained restart: how long after it the roll keeps
-          every slot and the marker while the VM is not ready (systemd's
+          every slot while the VM is not ready (systemd's
           Restart= may retry a start meanwhile). Past it, or as soon as the
-          unit has failed for good, the roll releases both, notifies and
+          unit has failed for good, the roll releases them, notifies and
           exits 1, and the VM's watchdog takes over.
         '';
       };
@@ -259,10 +227,8 @@ in
     # Rotation of research-agent's server.log, which every MCP process
     # (one per Claude Code session) appends to and none rotates: its
     # WatchedFileHandler reopens the path on the next record once this has
-    # renamed it. G3's log check reads server.log and .1 to .9, so plain
-    # numbered renames, uncompressed: no dateext, no compress. nocreate:
-    # the next record creates the file; a `create` here would race the
-    # writers' own reopen of the same path.
+    # renamed it. nocreate: the next record creates the file; a `create`
+    # here would race the writers' own reopen of the same path.
     services.logrotate.settings.research-agent-server-log = {
       files = "/home/jonathan/.local/state/research-agent/server.log";
       su = "jonathan users";
@@ -321,7 +287,6 @@ in
           Type = "exec";
           User = "root";
           ExecStart = "${rollScript}/bin/research-vm-roll %i";
-          ExecStopPost = "${unmarkScript} %i";
           StateDirectory = "research-vm-roll";
           StateDirectoryMode = "0700";
           RuntimeDirectory = "research-vm-roll/%i";
@@ -344,11 +309,6 @@ in
         # `current` (installScript above).
         script = lib.mkForce
           "${installScript}/bin/research-vm-install ${vm} ${guest.microvm.declaredRunner} ${guest.system.build.toplevel}";
-      } // lib.optionalAttrs (vm == "research-agent") {
-        # The research VM's seed reads the scraper's `current`: the
-        # scraper's installer first (a first install seeds both, in order).
-        wants = [ "install-microvm-scraper.service" ];
-        after = [ "install-microvm-scraper.service" ];
       });
 
     systemd.paths = lib.genAttrs (map (vm: "research-vm-roll-${vm}") vms) (name:
@@ -368,9 +328,8 @@ in
       });
 
     # Retry for a deferred roll (a slot held past slotWaitSeconds, the
-    # scraper busy for the whole cap, the research VM waiting for the
-    # scraper to run its code, the VM starting or stopping outside the
-    # roll, `next` moving during 3 rolls), and the installer's nudge when a
+    # scraper busy for the whole cap, the VM starting or stopping outside
+    # the roll, `next` moving during 3 rolls), and the installer's nudge when a
     # switch changes `next` (a roll running then may be past its last
     # look). Not wanted by anything: only the roll and the installer arm it
     # (`systemctl restart` re-arms OnActiveSec), so an idle host runs no

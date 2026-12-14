@@ -1,23 +1,23 @@
 # The cases of the drained roll that predate its three runner links (see
-# roll-next.sh for those): drain, deferral, order, markers, watchdogs.
+# roll-next.sh for those): drain, deferral, the VM lock, watchdogs.
 set -uo pipefail
 # shellcheck source=/dev/null
 . "${rollLib:-$(dirname "$0")/roll-lib.sh}"
 
 # ---- F6: a VM start during a roll that does not come back -----------------
 
-# The guest never answers (its unit is up): the roll keeps every slot and the
-# marker (the watchdog skips meanwhile) until readyTimeoutSeconds, then gives
-# both back, notifies and exits 1; from then on the watchdog's own probe
+# The guest never answers (its unit is up): the roll keeps every slot and its
+# VM lock (the watchdog skips meanwhile) until readyTimeoutSeconds, then gives
+# them back, notifies and exits 1; from then on the watchdog's own probe
 # counts.
 ws f6-mute research-agent
 echo mute > "$W/restart-plan"
 set_var "$W/roll" READY_TIMEOUT 8
 timeout 30 bash "$W/roll" "$INST" > "$W/out.log" 2>&1 &
 pid=$!
-for _ in $(seq 100); do marker && break; "$REALSLEEP" 0.05; done
+for _ in $(seq 100); do vm_locked && break; "$REALSLEEP" 0.05; done
 "$REALSLEEP" 1
-marker || fail "f6-mute: no marker while the roll waits"
+vm_locked || fail "f6-mute: no VM lock while the roll waits"
 held 0 && held 1 || fail "f6-mute: the roll must hold every slot while within its ceiling"
 echo active > "$W/rollstate"
 hc
@@ -27,16 +27,16 @@ wait "$pid"
 RC=$?
 gave_up=$(date +%s%N)
 [ "$RC" = 1 ] || fail "f6-mute: a roll past its ceiling must exit 1, got rc=$RC"
-# Not before the ceiling (#444 AF1RG): the roll holds every slot and the
-# marker for READY_TIMEOUT (8 s) after its restart. It counts whole seconds
+# Not before the ceiling (#444 AF1RG): the roll holds every slot and its
+# VM lock for READY_TIMEOUT (8 s) after its restart. It counts whole seconds
 # from just before the restart, so it gives up 7 s after it at the earliest;
 # 6.5 s leaves the restart stub's own latency room. A roll giving up at
 # half the ceiling (4-5 s) fails here.
 held_ms=$(( (gave_up - $(head -n 1 "$W/restart-times")) / 1000000 ))
 [ "$held_ms" -ge 6500 ] || fail "f6-mute: gave up ${held_ms} ms after the restart, before its 8 s ceiling"
-marker && fail "f6-mute: marker left after the roll gave up"
+vm_locked && fail "f6-mute: VM lock still held after the roll gave up"
 held 0 || held 1 && fail "f6-mute: a slot is still held after the roll gave up"
-logs "released every slot and the marker" || fail "f6-mute: no give-up notice"
+logs "released every slot" || fail "f6-mute: no give-up notice"
 [ -s "$FS/run/notify/roll-research-agent" ] || fail "f6-mute: no notification written"
 [ "$(starts)" = 1 ] || fail "f6-mute: the roll restarted the VM $(starts) times"
 echo "f6-mute: held every slot ${held_ms} ms after the restart"
@@ -49,14 +49,14 @@ grep -q 'drained roll in progress' "$W/hc.log" && fail "f6-mute: the watchdog st
 echo "f6-mute: rc=1 at the ceiling; watchdog skipped during, counts after: ok"
 
 # A start that fails: the roll does not retry it (microvm@'s Restart= and
-# the watchdog own recovery): every slot and the marker back, notify, exit 1
+# the watchdog own recovery): every slot and the VM lock back, notify, exit 1
 # at once; the watchdog then restarts the failed VM.
 ws f6-dead research-agent
 echo fail > "$W/restart-plan"
 run_roll
 [ "$RC" = 1 ] || fail "f6-dead: a failed start must exit 1, got rc=$RC"
 [ "$ELAPSED" -le 3 ] || fail "f6-dead: took ${ELAPSED}s to hand a failed VM over"
-marker && fail "f6-dead: marker left after the roll gave up"
+vm_locked && fail "f6-dead: VM lock still held after the roll gave up"
 held 0 || held 1 && fail "f6-dead: a slot is still held after the roll gave up"
 [ -s "$FS/run/notify/roll-research-agent" ] || fail "f6-dead: no notification written"
 [ "$(starts)" = 1 ] || fail "f6-dead: the roll started the VM again ($(starts) starts)"
@@ -81,7 +81,7 @@ wait "$ROLL"; RC=$?
 [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
 [ "$(starts)" = 1 ] || fail "$CASE: expected 1 start, got $(starts)"
 logs ": ready" && logs ": released" || fail "$CASE: not ready/released"
-marker && fail "$CASE: marker left"
+vm_locked && fail "$CASE: VM lock still held"
 echo "$CASE: waited for the unit's own restart: ok"
 
 # The scraper instance takes the same path (its readiness is /health).
@@ -92,7 +92,7 @@ run_roll
 [ "$RC" = 1 ] || fail "f6-scraper: rc=$RC"
 [ "$ELAPSED" -le 3 ] || fail "f6-scraper: took ${ELAPSED}s to hand a failed VM over"
 [ "$(calls "reset-failed microvm@scraper.service")" = 0 ] || fail "f6-scraper: the roll reset-failed the VM"
-marker && fail "f6-scraper: marker left"
+vm_locked && fail "f6-scraper: VM lock still held"
 echo "f6-scraper: rc=1 in ${ELAPSED}s: ok"
 
 # The scraper's readiness is /health ok, and its give-up hands the VM to its
@@ -104,7 +104,7 @@ echo '{"status":"ok","open_sessions":0,"pending_artifacts":0}' > "$W/health-pre"
 echo unreachable > "$W/health-post"
 run_roll
 [ "$RC" = 1 ] || fail "$CASE: precondition: the roll did not give up (rc=$RC)"
-logs "not ready 4s after a drained restart; released every slot and the marker, its watchdog takes over" \
+logs "not ready 4s after a drained restart; released every slot, its watchdog takes over" \
   || fail "$CASE: precondition: no give-up handing the scraper to its watchdog"
 echo inactive > "$W/rollstate"
 echo 0 > "$FS/run/hc/fail-count"; echo 0 > "$FS/run/hc/last-restart-epoch"
@@ -130,7 +130,7 @@ run_roll
 [ "$(starts)" = 1 ] || fail "f7-unreachable: expected one restart"
 [ "$(calls "restart research-vm-roll-retry")" = 0 ] || fail "f7-unreachable: deferred instead of rolling"
 logs "rolling anyway" && logs ": released" || fail "f7-unreachable: no roll-anyway / release"
-marker && fail "f7-unreachable: marker left"
+vm_locked && fail "f7-unreachable: VM lock still held"
 echo "f7-unreachable: rolled after the cap: ok"
 
 # Malformed counters: the same.
@@ -188,106 +188,6 @@ held 0 && fail "slot-wait: slot 0 still held"
 [ "$ELAPSED" -le 8 ] || fail "slot-wait: took ${ELAPSED}s against a 2 s slot wait"
 [ -s "$FS/var/lib/research-vm-roll/research-agent.pending-since" ] || fail "slot-wait: pending-since not recorded"
 echo "slot-wait: deferred in ${ELAPSED}s: ok"
-
-# ---- Ordering: the research VM rolls only onto code the scraper runs -----
-
-GATE_MSG="the research VM rolls after it"
-
-# The scraper still runs OLD: the research roll defers before the drain (no
-# slot taken, so no call queues behind a roll that cannot happen), restarts
-# nothing, arms its retry and records the pending time.
-ws a-gated research-agent
-scraper_at "$OLD/scraper"
-run_roll
-[ "$RC" = 0 ] || fail "a-gated: rc=$RC"
-[ "$(starts)" = 0 ] || fail "a-gated: rolled the research VM ahead of the scraper"
-logs "deferred; every slot released" && logs "the scraper still runs $OLD, not $NEW; $GATE_MSG" \
-  || fail "a-gated: no deferral naming the scraper's code"
-logs "holding slot" && fail "a-gated: took a slot for a roll the scraper's code forbids"
-[ "$(calls "restart research-vm-roll-retry-research-agent.timer")" = 1 ] || fail "a-gated: retry timer not armed"
-[ -s "$FS/var/lib/research-vm-roll/research-agent.pending-since" ] || fail "a-gated: pending-since not recorded"
-held 0 || held 1 && fail "a-gated: a slot is still held"
-echo "a-gated: deferred before the drain: ok"
-
-# The scraper's booted runner names no source: not proven, fail closed.
-ws a-unreadable research-agent
-scraper_at none
-run_roll
-[ "$RC" = 0 ] || fail "a-unreadable: rc=$RC"
-[ "$(starts)" = 0 ] || fail "a-unreadable: rolled on an unreadable scraper source"
-logs "the scraper's booted runner names no store workspace source" || fail "a-unreadable: no deferral reason"
-echo "a-unreadable: deferred: ok"
-
-# Re-checked with every slot held: the scraper passes the first check, then
-# (while the roll waits for slot 1) its booted runner goes back to OLD; the
-# roll that wins every slot must defer, not boot NEW ahead of it.
-ws a-recheck research-agent
-set_var "$W/roll" SLOT_WAIT 4
-# A loaded builder: the roll reaches its first check late (need()'s
-# systemctl answers after 0.7 s); the choreography must not depend on that.
-mv "$W/stubs/systemctl" "$W/stubs/systemctl.real"
-cat > "$W/stubs/systemctl" <<STUB
-#!$BASH_BIN
-[ "\$*" = "show -P ActiveState microvm@research-agent.service" ] && "$REALSLEEP" 0.7
-exec "$W/stubs/systemctl.real" "\$@"
-STUB
-chmod +x "$W/stubs/systemctl"
-# The holder flips the scraper's booted runner back to OLD only once the
-# roll waits for slot 1 (its first check passed), then releases slot 1: the
-# roll wins every slot after the flip, whatever the timing.
-source_file "$FS/store-b-scraper" "$OLD/scraper"
-cat > "$W/holder.sh" <<STUB
-for _ in \$(seq 400); do
-  grep -qF 'waiting for slot 1' "$W/out.log" 2>/dev/null && break
-  "$REALSLEEP" 0.05
-done
-ln -sfn "$FS/store-b-scraper" "$FS/var/lib/microvms/scraper/booted"
-STUB
-flock "$FS/lock/agent.lock.1" bash "$W/holder.sh" &
-holder=$!
-for _ in $(seq 100); do held 1 && break; "$REALSLEEP" 0.05; done
-run_roll
-wait "$holder" 2>/dev/null
-[ "$RC" = 0 ] || fail "a-recheck: rc=$RC"
-logs "waiting for slot 1" || fail "a-recheck: precondition: the first check must pass and the roll wait for slot 1"
-[ "$(starts)" = 0 ] || fail "a-recheck: rolled after the scraper went back to OLD"
-logs "the scraper still runs $OLD, not $NEW" || fail "a-recheck: no deferral at the held-slots check"
-held 0 || held 1 && fail "a-recheck: a slot is still held"
-echo "a-recheck: deferred with every slot held: ok"
-
-# The scraper at NEW: the research roll goes (f6-recover rolls the same way).
-ws a-reached research-agent
-run_roll
-[ "$RC" = 0 ] || fail "a-reached: rc=$RC"
-[ "$(starts)" = 1 ] || fail "a-reached: did not roll with the scraper at NEW"
-logs "$GATE_MSG" && fail "a-reached: deferred although the scraper runs NEW"
-echo "a-reached: rolled: ok"
-
-# Every scraper roll run that ends starts the research roll: after a roll,
-# and on a run that finds nothing to do.
-ws a-kick scraper
-echo '{"status":"ok","open_sessions":0,"pending_artifacts":0}' > "$W/health-pre"
-run_roll
-[ "$RC" = 0 ] || fail "a-kick: rc=$RC"
-[ "$(starts)" = 1 ] || fail "a-kick: precondition: the scraper must roll"
-grep -qx "systemctl start --no-block research-vm-roll@research-agent.service" "$W/calls.log" \
-  || fail "a-kick: the scraper's roll did not start the research roll"
-# Only once the scraper runs what it will run (#444 AF1RP): after its own
-# restart and the /health probe that found it ready, never before.
-kick=$(grep -nx "systemctl start --no-block research-vm-roll@research-agent.service" "$W/calls.log" | head -n 1 | cut -d: -f1)
-restart=$(grep -nx "systemctl try-restart microvm@scraper.service" "$W/calls.log" | tail -n 1 | cut -d: -f1)
-last_probe=$(grep -n '^curl ' "$W/calls.log" | tail -n 1 | cut -d: -f1)
-[ "$kick" -gt "$restart" ] && [ "$kick" -gt "$last_probe" ] \
-  || fail "a-kick: the scraper started the research roll (calls.log line $kick) before its own roll was done (restart at $restart, last /health probe at $last_probe)"
-ws a-kick-idle scraper
-ln -sfn "$FS/store-a" "$FS/var/lib/microvms/scraper/current"
-ln -sfn "$FS/store-a" "$FS/var/lib/microvms/scraper/booted"
-run_roll
-[ "$RC" = 0 ] || fail "a-kick-idle: rc=$RC"
-logs "not needed: next == current == booted" || fail "a-kick-idle: precondition: nothing to roll"
-grep -qx "systemctl start --no-block research-vm-roll@research-agent.service" "$W/calls.log" \
-  || fail "a-kick-idle: a scraper run with nothing to do did not start the research roll"
-echo "a-kick: the scraper's roll starts the research roll: ok"
 
 # ---- Probe-first drain ----------------------------------------------------
 #
@@ -500,9 +400,9 @@ echo "$CASE: deferred in ${ELAPSED}s holding nothing: ok"
 
 # ---- The watchdogs re-check the roll right before restarting --------------
 #
-# A watchdog tick that passed its roll check before the roll set the marker
-# probes the VM the roll is restarting: that probe fails, and the strike it
-# adds (the third here) would queue a competing restart and spend the give-up
+# A watchdog tick that passed its roll check before the roll started probes
+# the VM the roll is restarting: that probe fails, and the strike it adds
+# (the third here) would queue a competing restart and spend the give-up
 # budget. The check is made again where the restart is queued.
 for inst in research-agent scraper; do
   CASE=hc-race-$inst
@@ -510,16 +410,17 @@ for inst in research-agent scraper; do
   echo inactive > "$W/rollstate"
   echo 2 > "$FS/run/hc/fail-count"
   echo 0 > "$FS/run/hc/last-restart-epoch"
-  # The probe fails because the roll marks and restarts the VM meanwhile.
+  # The roll's VM lock, held: the roll took it before its unit read active.
+  hold_until "$FS/run/research-vm-roll/$inst.lock" "$W/release-lock"
+  # The probe fails because the roll starts and restarts the VM meanwhile.
   cat > "$W/stubs/ssh-keyscan" <<STUB
 #!$BASH_BIN
 echo "ssh-keyscan \$*" >> "$W/calls.log"
-: > "$FS/run/research-agent/rolling"
-: > "$FS/run/research-vm-roll/$inst/marked"
 echo active > "$W/rollstate"
 exit 1
 STUB
   HC_ONLINE=1 hc
+  touch "$W/release-lock"; wait "$HOLDER"
   grep -q '^ssh-keyscan' "$W/calls.log" || fail "$CASE: precondition: the watchdog did not probe"
   grep -q 'restart --no-block' "$W/calls.log" && fail "$CASE: the watchdog queued a restart while a drained roll ran"
   grep -q 'drained roll in progress' "$W/hc.log" || fail "$CASE: the watchdog did not name the roll it stood down for"
@@ -527,36 +428,41 @@ STUB
   echo "$CASE: no competing restart: ok"
 done
 
-# ---- A roll of the OTHER VM does not silence this VM's watchdog -------------
+# ---- Only this VM's live roll silences its watchdog -------------------------
 #
-# Both rolls write the one marker the MCP reads (/run/research-agent/rolling),
-# and a roll unit is active while it waits for the roll lock. So with the
-# scraper restarting, the research VM's watchdog saw a marker and its own roll
-# unit active (waiting its turn) and stood down for a roll that was not
-# restarting its VM. It stands down only for its own roll's mark
-# (/run/research-vm-roll/<vm>/marked, root's).
+# A roll unit is active while it waits for the roll lock, so with the other
+# VM restarting, this VM's roll unit is active (waiting its turn): the
+# watchdog stands down only while its own roll holds its own VM lock. And the
+# lock file is readable, so a lock some other process holds with this VM's
+# roll unit not running is no roll either.
 for inst in research-agent scraper; do
   other=scraper; [ "$inst" = scraper ] && other=research-agent
-  CASE=hc-other-roll-$inst
-  ws "$CASE" "$inst"
-  echo active > "$W/rollstate"      # this VM's roll: waiting for the roll lock
-  mkdir -p "$FS/run/research-vm-roll/$other"
-  : > "$FS/run/research-agent/rolling"
-  : > "$FS/run/research-vm-roll/$other/marked"
-  echo 2 > "$FS/run/hc/fail-count"
-  echo 0 > "$FS/run/hc/last-restart-epoch"
-  HC_ONLINE=1 hc
-  grep -q 'drained roll in progress' "$W/hc.log" && fail "$CASE: the watchdog stood down for the $other roll"
-  grep -q "restart --no-block microvm@$inst.service" "$W/calls.log" \
-    || fail "$CASE: a VM failing its third probe was not restarted while the $other VM rolled"
-  echo "$CASE: not silenced by the $other roll: ok"
+  for v in other-roll held-no-roll; do
+    CASE=hc-$v-$inst
+    ws "$CASE" "$inst"
+    if [ "$v" = other-roll ]; then
+      echo active > "$W/rollstate"      # this VM's roll: waiting for the roll lock
+      hold_until "$FS/run/research-vm-roll/$other.lock" "$W/release-lock"
+    else
+      echo inactive > "$W/rollstate"
+      hold_until "$FS/run/research-vm-roll/$inst.lock" "$W/release-lock"
+    fi
+    echo 2 > "$FS/run/hc/fail-count"
+    echo 0 > "$FS/run/hc/last-restart-epoch"
+    HC_ONLINE=1 hc
+    touch "$W/release-lock"; wait "$HOLDER"
+    grep -q 'drained roll in progress' "$W/hc.log" && fail "$CASE: the watchdog stood down with no roll of its VM restarting it"
+    grep -q "restart --no-block microvm@$inst.service" "$W/calls.log" \
+      || fail "$CASE: a VM failing its third probe was not restarted"
+    echo "$CASE: not silenced: ok"
+  done
 done
 
 # ---- The readiness probe is bounded as a whole ----------------------------
 #
 # ssh's ConnectTimeout covers the connection and the key exchange only. A
 # guest that accepts and then hangs (authentication, the session) must not
-# keep every slot and the marker past READY_TIMEOUT.
+# keep every slot past READY_TIMEOUT.
 CASE=ready-ssh-hang
 ws "$CASE" research-agent
 set_var "$W/roll" READY_PROBE_S 2
@@ -569,9 +475,9 @@ run_roll 40
 grep -q '^ssh -F ' "$W/calls.log" || fail "$CASE: precondition: the readiness probe never reached the hanging ssh"
 [ "$RC" = 1 ] || fail "$CASE: a guest whose ssh hangs must be given up on at READY_TIMEOUT (rc=1), got rc=$RC after ${ELAPSED}s"
 [ "$ELAPSED" -le 15 ] || fail "$CASE: gave up after ${ELAPSED}s against a 4 s ceiling and a 2 s probe"
-logs "released every slot and the marker" || fail "$CASE: no give-up notice"
+logs "released every slot" || fail "$CASE: no give-up notice"
 held 0 || held 1 && fail "$CASE: a slot is still held"
-marker && fail "$CASE: marker left"
+vm_locked && fail "$CASE: VM lock still held"
 echo "$CASE: gave up in ${ELAPSED}s: ok"
 
 # ---- Back-to-back drains let the queued calls in first ---------------------
@@ -596,8 +502,7 @@ if [ ! -e "$W/relinked" ]; then
 fi
 STUB
 bg_roll
-for _ in $(seq 200); do marker && break; "$REALSLEEP" 0.05; done
-marker || fail "$CASE: precondition: the first roll never marked"
+wait_vm_locked
 # The queued call: polls slot 0 every 1 s, runs 0.3 s once it has it.
 cat > "$W/caller.sh" <<STUB
 until flock -n -x "$FS/lock/agent.lock.0" bash -c 'date +%s%N > "$W/admitted"; "$REALSLEEP" 0.3'; do
@@ -645,35 +550,34 @@ logs "the roll lock and the handoff took 3s" || fail "$CASE: the deferral does n
 held 0 || held 1 && fail "$CASE: a slot is still held"
 echo "$CASE: deferred at the deadline, inside the handoff: ok"
 
-# ---- The marker covers every phase that holds the slots -------------------
+# ---- The VM lock covers every phase that holds the slots -------------------
 #
-# Queued research() calls extend their slot wait only while
-# /run/research-agent/rolling exists. The scraper's quiet wait holds every
-# slot too: unmarked, a call whose 1800 s ran out meanwhile would fail
-# "research backend busy" against a roll. Marked from the moment every slot
-# is held; a deferral clears it. The roll logs "holding slot 1" before it
-# marks, so the case waits for the marker itself: on a loaded builder (here
-# mktemp, the marker's first step, slowed by 0.5 s) that line comes well
-# before it.
-CASE=quiet-marked
-ws "$CASE" scraper
-set_var "$W/roll" QUIET 3
-echo '{"status":"ok","open_sessions":1,"pending_artifacts":0}' > "$W/health-pre"
-printf '#!%s\n"%s" 0.5\nexec "%s" "$@"\n' "$BASH_BIN" "$REALSLEEP" "$(command -v mktemp)" > "$W/stubs/mktemp"
-chmod +x "$W/stubs/mktemp"
-bg_roll
-wait_marker
-logs "deferred" && fail "$CASE: precondition: deferred before the quiet wait was observed"
-held 0 && held 1 || fail "$CASE: precondition: marked without holding every slot"
-logs "holding slot 1" || fail "$CASE: precondition: marked before the drain"
-[ -e "$FS/run/research-vm-roll/scraper/marked" ] || fail "$CASE: no per-VM mark while the slots are held"
-wait "$ROLL"; RC=$?
-[ "$RC" = 0 ] || fail "$CASE: rc=$RC"
-logs "deferred; every slot released" || fail "$CASE: precondition: did not defer"
-marker && fail "$CASE: marker left after the deferral"
-[ -e "$FS/run/research-vm-roll/scraper/marked" ] && fail "$CASE: per-VM mark left after the deferral"
-held 0 || held 1 && fail "$CASE: a slot is still held"
-echo "$CASE: marked through the quiet wait, cleared at the deferral: ok"
+# The scraper's quiet wait holds every slot too, and the watchdog must not
+# strike the scraper the roll is about to restart. Held from the moment every
+# slot is held; a deferral gives it back, and so does a SIGKILL (no EXIT
+# trap runs: the lock ends with the process).
+for end in defer KILL; do
+  CASE=quiet-locked-$end
+  ws "$CASE" scraper
+  if [ "$end" = defer ]; then set_var "$W/roll" QUIET 3; else set_var "$W/roll" QUIET 60; fi
+  echo '{"status":"ok","open_sessions":1,"pending_artifacts":0}' > "$W/health-pre"
+  bg_roll
+  wait_vm_locked
+  logs "deferred" && fail "$CASE: precondition: deferred before the quiet wait was observed"
+  held 0 && held 1 || fail "$CASE: precondition: VM lock held without every slot"
+  logs "holding slot 1" || fail "$CASE: precondition: VM lock taken before the drain"
+  if [ "$end" = defer ]; then
+    wait "$ROLL"; RC=$?
+    [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+    logs "deferred; every slot released" || fail "$CASE: precondition: did not defer"
+  else
+    kill -KILL -- "-$ROLL"; wait "$ROLL" 2>/dev/null
+    for _ in $(seq 100); do vm_locked || break; "$REALSLEEP" 0.05; done
+  fi
+  vm_locked && fail "$CASE: VM lock still held after the roll ended ($end)"
+  held 0 || held 1 && fail "$CASE: a slot is still held ($end)"
+  echo "$CASE: VM lock held through the quiet wait, free after the roll ($end): ok"
+done
 
 # ---- A VM stopped while the roll waited stays stopped ----------------------
 CASE=stopped-meanwhile
@@ -688,9 +592,9 @@ wait "$ROLL"; RC=$?
 [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
 [ "$(starts)" = 0 ] || fail "$CASE: started a VM an operator stopped during the slot wait"
 logs "not needed: microvm@research-agent is inactive" || fail "$CASE: no notice naming the stopped VM"
-marker && fail "$CASE: marker left"
+vm_locked && fail "$CASE: VM lock still held"
 held 0 || held 1 && fail "$CASE: a slot is still held"
-echo "$CASE: left stopped, slots and marker released: ok"
+echo "$CASE: left stopped, slots and VM lock released: ok"
 
 # ---- Readiness is the new guest's only once the restart job is done --------
 #
@@ -708,17 +612,3 @@ run_roll 40
 logs ": ready" && fail "$CASE: logged ready while the restart job still ran"
 held 0 || held 1 && fail "$CASE: a slot is still held"
 echo "$CASE: gave up at the ceiling, not ready on the old guest: ok"
-
-# ---- The research VM rolls after a scraper that answers --------------------
-#
-# `booted` names the scraper's new code from its START: a scraper roll that
-# booted it and then gave up unready leaves the source check satisfied.
-CASE=a-scraper-unready
-ws "$CASE" research-agent
-echo unreachable > "$W/health-pre"
-run_roll
-[ "$RC" = 0 ] || fail "$CASE: rc=$RC"
-[ "$(starts)" = 0 ] || fail "$CASE: rolled the research VM while the scraper's /health was down"
-logs "its /health is not ok; the research VM rolls after it is ready" || fail "$CASE: no deferral naming the scraper's health"
-logs "holding slot" && fail "$CASE: took a slot for a roll the scraper's health forbids"
-echo "$CASE: deferred until the scraper answers: ok"
