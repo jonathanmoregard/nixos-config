@@ -82,7 +82,7 @@ def no_key_in_guest(where):
 
 # ---------------------------------------------------------------- boot
 lane = host.shared_dir / "lane"
-for d in ("reports", "bearer", "ctl-agent", "ctl-scraper"):
+for d in ("reports", "bearer"):
     (lane / d).mkdir(parents=True, exist_ok=True)
     (lane / d).chmod(0o777)
 
@@ -104,16 +104,14 @@ host.succeed(f"install -m 0400 -o jonathan -g users {C['hostKey']} /run/agenix/r
 
 scraper.start()
 agent.start()
-for node in (agent, scraper):
-    node.wait_for_unit("multi-user.target")
-    node.wait_for_unit("lane-nodectl.service")
 
-with subtest("boot: both microVM units start their nodes on the pinned source"):
-    host.succeed("systemctl start --no-block microvm@research-agent.service microvm@scraper.service")
-    for vm in ("research-agent", "scraper"):
-        host.wait_until_succeeds(f"journalctl -u microvm@{vm}.service -o cat | grep -q 'reachable; READY'",
-                                 timeout=600)
-    say(host.succeed("journalctl -u microvm@research-agent.service -o cat | grep 'boots with'"))
+with subtest("boot: both guests up on the source their runners share"):
+    for node, vm in ((agent, "research-agent"), (scraper, "scraper")):
+        src = host.succeed(f"cat /var/lib/microvms/{vm}/current/share/microvm/virtiofs/workspace/source").strip()
+        node.succeed(f"mountpoint -q /workspace && test $(stat -c %d:%i /workspace) = $(stat -c %d:%i {src})")
+    agent.wait_for_unit("sshd.service")
+    host.wait_until_succeeds("curl -fsS -m 5 http://127.0.0.1:8123/health | grep -q ok", timeout=300)
+    say(f"guests: /workspace is the runners' source {src}")
 
 with subtest("research-broker unit: loopback listener, jonathan-only admin socket, sandbox score"):
     listen = host.succeed("ss -ltnH 'sport = :8124' | awk '{print $4}'").split()

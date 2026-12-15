@@ -4,7 +4,7 @@
 # Four nodes, no external network:
 #   host      plays the workstation: the real research-agent-microvm.nix,
 #             scraper-microvm.nix and research-broker.nix, the real microvm@
-#             units (only their ExecStart/ExecStop replaced), and research
+#             units (only their ExecStart replaced), and research
 #             calls made through the real research-agent-mcp wrapper, each
 #             calling the packaged mcp_server.server _run_agent inside
 #             _vm_lock (lane_call.py, via sitecustomize.py).
@@ -113,20 +113,25 @@ let
 
   python = "${pkgs.python3}/bin/python3";
 
-  # The ONLY change to microvm.nix's units: ExecStart and ExecStop of
-  # microvm@<vm> (vmctl.py), virtiofsd made inert (the nodes mount the host
-  # dirs over virtiofs), and no autostart: the testScript starts both VMs once
-  # their nodes are up.
+  # The ONLY change to microvm.nix's units: microvm@<vm> and its virtiofsd
+  # run `sleep infinity` instead of qemu and virtiofsd (no nested KVM). The
+  # guest nodes boot on their own with the pinned source bound at /workspace.
   laneVmUnits = {
-    systemd.services = lib.genAttrs [ "microvm@research-agent" "microvm@scraper" ] (n:
-      let vm = lib.removePrefix "microvm@" n; in {
-        wantedBy = lib.mkForce [ ];
-        serviceConfig.ExecStart = lib.mkForce [ "" "+${python} ${./research-egress/vmctl.py} ${vm} start" ];
-        serviceConfig.ExecStop = lib.mkForce [ "" "+${python} ${./research-egress/vmctl.py} ${vm} stop" ];
-      }) // lib.genAttrs [ "microvm-virtiofsd@research-agent" "microvm-virtiofsd@scraper" ] (_: {
-        serviceConfig.ExecStart = lib.mkForce [ "" "${pkgs.coreutils}/bin/sleep infinity" ];
-        serviceConfig.Type = lib.mkForce "simple";
-      });
+    systemd.services = lib.genAttrs [
+      "microvm@research-agent" "microvm@scraper"
+      "microvm-virtiofsd@research-agent" "microvm-virtiofsd@scraper"
+    ] (_: {
+      serviceConfig.ExecStart = lib.mkForce [ "" "${pkgs.coreutils}/bin/sleep infinity" ];
+      serviceConfig.Type = lib.mkForce "simple";
+    });
+  };
+  # What the runners share as /workspace: the pinned source, read-only.
+  workspace = {
+    virtualisation.fileSystems."/workspace" = {
+      device = "${mcp.src}";
+      fsType = "none";
+      options = [ "bind" "ro" ];
+    };
   };
 
   # The lane's half of an MCP process, on PYTHONPATH of the wrapper's
@@ -153,13 +158,6 @@ let
     # $SHARED_DIR/lane (bearer included) at /tmp/shared on every node.
     virtualisation.sharedDirectories.shared.source = lib.mkForce ''"$TMPDIR"/xchg'';
     networking.enableIPv6 = false;
-  };
-  nodectlService = role: {
-    systemd.services.lane-nodectl = {
-      wantedBy = [ "multi-user.target" ];
-      path = [ pkgs.procps pkgs.systemd pkgs.util-linux ];
-      serviceConfig.ExecStart = "${python} ${./research-egress/nodectl.py} ${role}";
-    };
   };
 in
 pkgs.testers.runNixOSTest {
@@ -220,8 +218,6 @@ pkgs.testers.runNixOSTest {
     virtualisation.sharedDirectories = {
       reports = share true ''"$SHARED_DIR"/lane/reports'' "/home/jonathan/Repos/research-agent/reports";
       bearer = share true ''"$SHARED_DIR"/lane/bearer'' "/var/lib/scraper-bearer";
-      ctlagent = share true ''"$SHARED_DIR"/lane/ctl-agent'' "/var/lib/lane-vmctl/research-agent";
-      ctlscraper = share true ''"$SHARED_DIR"/lane/ctl-scraper'' "/var/lib/lane-vmctl/scraper";
     };
 
     # SLIRP, emulated: 10.0.2.2 is this host's loopback for :8123/:8124.
@@ -269,7 +265,7 @@ pkgs.testers.runNixOSTest {
       g = nodes.host.microvm.vms.research-agent.config.config;
     in
     {
-      imports = [ noUserNic caBundleModule (nodectlService "agent") ../modules/nixos/research-agent-egress.nix ];
+      imports = [ noUserNic caBundleModule workspace ../modules/nixos/research-agent-egress.nix ];
       virtualisation.memorySize = 2048;
       virtualisation.cores = 2;
       networking.interfaces.eth1.ipv4.addresses = lib.mkAfter [
@@ -278,11 +274,10 @@ pkgs.testers.runNixOSTest {
       ];
 
       # The research VM's shares, over virtiofs from the same host
-      # directories. /workspace is not one: nodectl bind-mounts the store
+      # directories. /workspace is not one: `workspace` binds the store
       # path the runner shares (the test VMs see the build store).
       virtualisation.sharedDirectories = {
         out = share true ''"$SHARED_DIR"/lane/reports'' "/out";
-        nodectl = share true ''"$SHARED_DIR"/lane/ctl-agent'' "/var/lib/lane-nodectl";
       };
       systemd.tmpfiles.rules = [ "d /tool-cache 0777 root root -" ];
 
@@ -314,7 +309,7 @@ pkgs.testers.runNixOSTest {
       unit = gs.systemd.services.scraper-http;
     in
     {
-      imports = [ noUserNic caBundleModule (nodectlService "scraper") ../modules/nixos/scraper-egress.nix ];
+      imports = [ noUserNic caBundleModule workspace ../modules/nixos/scraper-egress.nix ];
       virtualisation.memorySize = 3072;
       virtualisation.cores = 2;
       networking.nameservers = [ ip.dns ];
@@ -326,7 +321,6 @@ pkgs.testers.runNixOSTest {
 
       virtualisation.sharedDirectories = {
         bearer = share false ''"$SHARED_DIR"/lane/bearer'' "/etc/scraper";
-        nodectl = share true ''"$SHARED_DIR"/lane/ctl-scraper'' "/var/lib/lane-nodectl";
       };
 
       users.users.scraper = {
@@ -336,9 +330,10 @@ pkgs.testers.runNixOSTest {
       environment.systemPackages = gs.environment.systemPackages;
 
       # The scraper guest's own unit (fields named, not copied wholesale);
-      # started by nodectl when the host starts microvm@scraper.
+      # started at boot, on the source at /workspace.
       systemd.services.scraper-http = {
         inherit (unit) description;
+        wantedBy = [ "multi-user.target" ];
         after = [ "network-online.target" "lane-scraper-trust.service" ];
         wants = [ "network-online.target" ];
         requires = [ "lane-scraper-trust.service" ];
