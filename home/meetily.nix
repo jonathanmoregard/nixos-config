@@ -29,9 +29,10 @@
   # OBS (the user's own recording left alone, a dead Meetily's leftover
   # recording stopped, ...).
   #
-  # One-time setup: open OBS once, finish or skip its setup wizard and add a
-  # Screen Capture source. Until then the start hook fails loudly (the wizard
-  # holds recording back) or records a blank scene.
+  # One-time setup: open OBS once and finish or skip its setup wizard. Until
+  # then the start hook fails loudly (the wizard holds recording back). No
+  # source to add: the hook records its own "Meetily meeting" scene, the
+  # meeting's window or the whole screen (obs-meeting-window.py).
   #
   # The hook leaves OBS's recording folder set to the meeting's video/: OBS's
   # own recordings go to the last meeting's video/ folder until you pick

@@ -5,14 +5,17 @@
 #   "Meetily meeting window"  xcomposite_input, the meeting's window;
 #   "Meetily screen"          xshm_input_v2, the whole first screen.
 # On every run it finds the meeting window (X11), enables the window item
-# with that window or, with no window found (or no X), the screen item;
-# disables the other, fits the enabled one to the canvas and switches OBS's
-# program scene to "Meetily meeting". The scene stays selected afterwards.
+# with that window or, with no window found (or a failed window search), the
+# screen item; disables the other, fits the enabled one to the canvas and
+# switches OBS's program scene to "Meetily meeting". The scene stays
+# selected afterwards. An OBS that is streaming or runs its virtual camera
+# is left alone: switching its scene would change what goes out live.
 #
 # The meeting window, first match wins:
-#   1. Google Meet: a window titled as Meetily's own detection recognises a
-#      Meet tab (meeting_detection.rs, browser_meeting_service): the title
-#      has "google meet" or "meet.google.com", or is the in-call
+#   1. Google Meet: a browser window (WM_CLASS token-matched against
+#      Meetily's BROWSER_KEYWORDS) titled as Meetily's own detection
+#      recognises a Meet tab (meeting_detection.rs, browser_meeting_service):
+#      the title has "google meet" or "meet.google.com", or is the in-call
 #      "Meet - abc-defg-hij" with -, – or —. A browser shows the active
 #      tab's title only, and OBS captures the whole browser window.
 #   2. Zoom: WM_CLASS has "zoom" and the title has "zoom meeting".
@@ -32,6 +35,7 @@
 
 import logging
 import os
+import re
 import sys
 from typing import NamedTuple, Optional
 
@@ -39,12 +43,15 @@ from obsws_python import ReqClient
 from obsws_python.error import OBSSDKError, OBSSDKRequestError
 from websocket import WebSocketException
 from Xlib import X, display
-from Xlib.error import DisplayError, XError
+from Xlib.error import XError
 
 SCENE = "Meetily meeting"
 WINDOW_INPUT = "Meetily meeting window"
 SCREEN_INPUT = "Meetily screen"
 IN_CALL_PREFIXES = ("meet - ", "meet – ", "meet — ")
+# Meetily's BROWSER_KEYWORDS (meeting_detection.rs).
+BROWSER_KEYWORDS = ("firefox", "librewolf", "floorp", "chromium", "chrome", "brave", "msedge", "edge", "vivaldi",
+                    "opera")
 
 
 class Window(NamedTuple):
@@ -70,6 +77,14 @@ def is_in_call_meet_title(lowercase_title):
     )
 
 
+def is_browser(wm_class):
+    """As Meetily's process_matches_keyword: a token (split at anything not
+    an ASCII letter or digit) of either WM_CLASS string starts with a browser
+    keyword."""
+    tokens = (t for c in wm_class or () for t in re.split(r"[^a-z0-9]", c.lower()) if t)
+    return any(t.startswith(kw) for t in tokens for kw in BROWSER_KEYWORDS)
+
+
 def is_zoom_meeting(window):
     return (window.wm_class is not None
             and any("zoom" in c.lower() for c in window.wm_class)
@@ -77,7 +92,7 @@ def is_zoom_meeting(window):
 
 
 def choose(windows):
-    for rule in (lambda win: is_meet_title(win.title), is_zoom_meeting):
+    for rule in (lambda win: is_browser(win.wm_class) and is_meet_title(win.title), is_zoom_meeting):
         found = next((win for win in windows if rule(win)), None)
         if found:
             return found
@@ -141,9 +156,21 @@ def _item(obs, inputs, name, kind, settings, update):
                         raw=True)["sceneItemId"]
 
 
+def virtual_camera_on(obs):
+    try:
+        return obs.send("GetVirtualCamStatus", raw=True)["outputActive"]
+    except OBSSDKRequestError as e:
+        if e.code == 604:  # InvalidResourceState: this OBS has no virtual camera (no v4l2loopback)
+            return False
+        raise
+
+
 def point_obs(obs, window):
     """Shows WINDOW (or, when None, the screen) in the helper's scene, fitted
-    to the canvas, and makes that scene OBS's program scene."""
+    to the canvas, and makes that scene OBS's program scene. False, with
+    nothing touched, while OBS streams or runs its virtual camera."""
+    if obs.send("GetStreamStatus", raw=True)["outputActive"] or virtual_camera_on(obs):
+        return False
     if SCENE not in [s["sceneName"] for s in obs.send("GetSceneList", raw=True)["scenes"]]:
         obs.send("CreateScene", {"sceneName": SCENE}, raw=True)
     inputs = [i["inputName"] for i in obs.send("GetInputList", raw=True)["inputs"]]
@@ -165,6 +192,7 @@ def point_obs(obs, window):
         },
     }, raw=True)
     obs.send("SetCurrentProgramScene", {"sceneName": SCENE}, raw=True)
+    return True
 
 
 def obs_address(env):
@@ -185,18 +213,19 @@ def run(env, find, connect):
         window = find()
         found = (f"OBS records the meeting window {window.id} ({window.wm_class[0] if window.wm_class else '?'})."
                  if window else "No meeting window found; OBS records the whole screen.")
-    except DisplayError as e:
-        window, found = None, f"Cannot read X's windows ({e}); OBS records the whole screen."
+    except Exception as e:  # any failed window search: no window, the screen
+        window, found = None, f"Cannot read X's windows ({type(e).__name__}: {e}); OBS records the whole screen."
     try:
         obs = connect(*obs_address(env))
         try:
-            point_obs(obs, window)
+            framed = point_obs(obs, window)
         finally:
             obs.disconnect()
     except (OBSSDKError, OSError, WebSocketException) as e:
         print(f"OBS did not take the meeting scene: {e}".replace("\n", " "), file=sys.stderr)
         return 1
-    print(found)
+    print(found if framed else "OBS is streaming or runs its virtual camera; its scene is left alone and"
+          " OBS records what it shows.")
     return 0
 
 

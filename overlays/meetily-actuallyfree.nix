@@ -190,7 +190,8 @@ let
       + builtins.readFile ./meetily-actuallyfree/obs-meeting-window.py;
     checkPhase = ''
       ${lib.getExe prev.xvfb-run} -a ${meetilyObsWindowPython.interpreter} -I \
-        ${./meetily-actuallyfree/obs-meeting-window-test.py} "$target"
+        ${./meetily-actuallyfree/obs-meeting-window-test.py} "$target" \
+        ${prev.obs-studio.src}/plugins/obs-websocket/docs/generated/protocol.json
     '';
     meta.mainProgram = "meetily-obs-window";
   };

@@ -249,7 +249,8 @@ if [[ "${1:-}" == __display ]]; then
 
   echo "== P: a Google Meet window: OBS records it in the Meetily meeting scene; with none, the screen"
   setup P
-  xterm -T "Meet - abc-defg-hij" -e sleep 600 &
+  # Classed as Firefox (WM_CLASS "Navigator", "firefox"): the Meet rule is for browser windows only.
+  xterm -name Navigator -class firefox -T "Meet - abc-defg-hij" -e sleep 600 &
   xtP=$!
   widP=
   for _ in $(seq 40); do

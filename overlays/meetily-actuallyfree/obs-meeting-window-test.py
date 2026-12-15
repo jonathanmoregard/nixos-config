@@ -1,21 +1,27 @@
 """Tests for obs-meeting-window.py: the meeting title rules, the window
 choice, the OBS requests and the window search on a real X server.
 
-usage: xvfb-run -a python3 -I obs-meeting-window-test.py PATH-OF-meetily-obs-window
+usage: xvfb-run -a python3 -I obs-meeting-window-test.py PATH-OF-meetily-obs-window PROTOCOL-JSON
 
-The meetily-obs-window build (overlays/meetily-actuallyfree.nix) runs it
-against the installed script.
+PROTOCOL-JSON is obs-websocket's docs/generated/protocol.json from the
+obs-studio source OBS is built from. The meetily-obs-window build
+(overlays/meetily-actuallyfree.nix) runs it against the installed script.
 """
 
 import importlib.machinery
 import importlib.util
 import io
+import json
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
 from Xlib import X, Xatom, display
+from Xlib.error import ConnectionClosedError, DisplayError
 
+with open(sys.argv.pop(2)) as f:
+    PROTOCOL = {r["requestType"]: {field["valueName"] for field in r["requestFields"]}
+                for r in json.load(f)["requests"]}
 _loader = importlib.machinery.SourceFileLoader("obs_meeting_window", sys.argv.pop(1))
 w = importlib.util.module_from_spec(importlib.util.spec_from_loader("obs_meeting_window", _loader))
 _loader.exec_module(w)
@@ -90,6 +96,24 @@ class Choose(unittest.TestCase):
     def test_zoom_home_only_is_no_match(self):
         self.assertIsNone(w.choose([Window(1, "Zoom Workplace", ZOOM)]))
 
+    def test_meet_rule_is_for_browsers_only(self):
+        # Meetily applies it to browser windows only (BROWSER_KEYWORDS).
+        self.assertIsNone(w.choose([Window(1, "google meet notes.md", ("kitty", "kitty"))]))
+        self.assertIsNone(w.choose([Window(1, "Meet - abc-defg-hij", None)]))
+        firefox = Window(2, "Meet - abc-defg-hij — Mozilla Firefox", ("Navigator", "firefox"))
+        self.assertEqual(w.choose([Window(1, "google meet notes.md", ("kitty", "kitty")), firefox]), firefox)
+
+    def test_browser_classes_as_meetily_tokens_them(self):
+        for wm_class in [("google-chrome", "Google-chrome"), ("Navigator", "firefox"), ("chromium-browser", "Chromium"),
+                         ("microsoft-edge", "Microsoft-edge"), ("brave-browser", "Brave-browser"),
+                         ("vivaldi-stable", "Vivaldi-stable"), ("Navigator", "librewolf"), ("Navigator", "floorp"),
+                         ("opera", "Opera")]:
+            with self.subTest(wm_class=wm_class):
+                self.assertTrue(w.is_browser(wm_class))
+        for wm_class in [("kitty", "kitty"), ("zoom", "zoom"), ("gnome-terminal-server", "Gnome-terminal"), None]:
+            with self.subTest(wm_class=wm_class):
+                self.assertFalse(w.is_browser(wm_class))
+
     def test_nothing(self):
         self.assertIsNone(w.choose([]))
         self.assertIsNone(w.choose([Window(1, "Inbox - Mail", CHROME)]))
@@ -106,11 +130,14 @@ class FakeObs:
     """Stands in for obsws_python.ReqClient: records send() calls.
 
     scenes, inputs: what exists; items: inputs that have an item in the
-    helper's scene; fail: a request type that fails."""
+    helper's scene; fail: a request type that fails; streaming, vcam: OBS
+    streams or runs its virtual camera (vcam None: OBS has no virtual camera,
+    as without v4l2loopback)."""
 
-    def __init__(self, scenes=(), inputs=(), items=(), fail=None):
+    def __init__(self, scenes=(), inputs=(), items=(), fail=None, streaming=False, vcam=False):
         self.scenes, self.inputs, self.items = list(scenes), list(inputs), list(items)
         self.fail, self.calls = fail, []
+        self.streaming, self.vcam = streaming, vcam
         self.next_id = 10
 
     def send(self, request, data=None, raw=False):
@@ -118,6 +145,9 @@ class FakeObs:
         self.calls.append((request, data))
         if request == self.fail:
             raise w.OBSSDKRequestError(request, 600, "failed for the test")
+        if request == "GetVirtualCamStatus" and self.vcam is None:
+            # What OBS 32.2.2 answers (RequestHandler_Outputs.cpp), seen live on Xvfb.
+            raise w.OBSSDKRequestError(request, 604, "VirtualCam is not available.")
         if request == "GetSceneItemId":
             if data["sourceName"] not in self.items:
                 raise w.OBSSDKRequestError(request, 600, "No scene items were found")
@@ -129,6 +159,8 @@ class FakeObs:
             "GetSceneList": {"scenes": [{"sceneName": s} for s in self.scenes]},
             "GetInputList": {"inputs": [{"inputName": i} for i in self.inputs]},
             "GetVideoSettings": {"baseWidth": 1920, "baseHeight": 1080},
+            "GetStreamStatus": {"outputActive": self.streaming, "outputReconnecting": False},
+            "GetVirtualCamStatus": {"outputActive": self.vcam},
         }.get(request)
 
     def disconnect(self):
@@ -156,8 +188,10 @@ def fit(item):
 class PointObs(unittest.TestCase):
     def test_fresh_obs_with_a_window(self):
         obs = FakeObs(scenes=["Scene"])
-        w.point_obs(obs, MEET)
+        self.assertTrue(w.point_obs(obs, MEET))
         self.assertEqual(obs.calls, [
+            ("GetStreamStatus", None),
+            ("GetVirtualCamStatus", None),
             ("GetSceneList", None),
             ("CreateScene", {"sceneName": SCENE}),
             ("GetInputList", None),
@@ -206,15 +240,34 @@ class PointObs(unittest.TestCase):
         self.assertEqual(obs.enabled(), {11: True, 1: False})
         self.assertEqual(obs.fitted(), [11])
 
-    def test_request_names_exist_in_obs_websocket(self):
-        # Request types of OBS 32.2.2's obs-websocket (docs/generated/protocol.json).
-        known = {"GetSceneList", "CreateScene", "GetInputList", "CreateInput", "SetInputSettings",
-                 "GetSceneItemId", "CreateSceneItem", "SetSceneItemEnabled", "GetVideoSettings",
-                 "SetSceneItemTransform", "SetCurrentProgramScene"}
-        for obs in [FakeObs(), FakeObs([SCENE], [WIN, SCREEN], [WIN, SCREEN]), FakeObs([SCENE], [WIN, SCREEN])]:
+    def test_while_streaming_the_live_scene_is_left_alone(self):
+        obs = FakeObs(scenes=["Scene"], streaming=True)
+        self.assertFalse(w.point_obs(obs, MEET))
+        self.assertLessEqual(set(obs.names()), {"GetStreamStatus", "GetVirtualCamStatus"})  # only looked
+
+    def test_with_the_virtual_camera_on_the_live_scene_is_left_alone(self):
+        obs = FakeObs(scenes=["Scene"], vcam=True)
+        self.assertFalse(w.point_obs(obs, None))
+        self.assertLessEqual(set(obs.names()), {"GetStreamStatus", "GetVirtualCamStatus"})  # only looked
+
+    def test_an_obs_without_a_virtual_camera_is_framed(self):
+        obs = FakeObs(scenes=["Scene"], vcam=None)
+        self.assertTrue(w.point_obs(obs, MEET))
+        self.assertEqual(obs.names()[-1], "SetCurrentProgramScene")
+
+    def test_requests_and_fields_exist_in_obs_websocket(self):
+        # Against protocol.json of the obs-studio source OBS is built from.
+        calls = []
+        for obs in [FakeObs(), FakeObs([SCENE], [WIN, SCREEN], [WIN, SCREEN]), FakeObs([SCENE], [WIN, SCREEN]),
+                    FakeObs(streaming=True), FakeObs(vcam=True)]:
             for window in (MEET, None):
                 w.point_obs(obs, window)
-                self.assertLessEqual(set(obs.names()), known)
+            calls += obs.calls
+        self.assertGreaterEqual({r for r, _ in calls}, {"CreateInput", "CreateSceneItem", "SetInputSettings"})
+        for request, data in calls:
+            with self.subTest(request=request):
+                self.assertIn(request, PROTOCOL)
+                self.assertLessEqual(set(data or {}), PROTOCOL[request])
 
 
 ENV = {"OBS_WEBSOCKET_URL": "obsws://localhost:4457/pw%41$&'()*+,;=:@-x"}
@@ -259,13 +312,36 @@ class Run(unittest.TestCase):
 
     def test_x_unreachable_uses_the_screen(self):
         def no_x():
-            raise w.DisplayError(":9")
+            raise DisplayError(":9")
 
         obs = FakeObs()
         rc, out, err, _ = self.run_main(no_x, obs)
         self.assertEqual((rc, err), (0, ""))
         self.assertIn("whole screen", out)
         self.assertEqual(obs.fitted(), [12])
+
+    def test_any_failure_of_the_window_search_uses_the_screen(self):
+        def x_lost():
+            raise ConnectionClosedError(":0")
+
+        def x_error():
+            raise RuntimeError("BadWindow on the root")
+
+        for find in (x_lost, x_error):
+            with self.subTest(find=find.__name__):
+                obs = FakeObs()
+                rc, out, err, _ = self.run_main(find, obs)
+                self.assertEqual((rc, err), (0, ""))
+                self.assertIn("whole screen", out)
+                self.assertEqual(obs.fitted(), [12])
+
+    def test_streaming_obs_records_what_it_shows(self):
+        obs = FakeObs(streaming=True)
+        rc, out, err, _ = self.run_main(lambda: MEET, obs)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual(out.count("\n"), 1)
+        self.assertIn("records what it shows", out)
+        self.assertNotIn("SetCurrentProgramScene", obs.names())
 
     def test_obs_error_exits_nonzero_with_one_line(self):
         rc, out, err, _ = self.run_main(lambda: MEET, FakeObs(fail="CreateInput"))

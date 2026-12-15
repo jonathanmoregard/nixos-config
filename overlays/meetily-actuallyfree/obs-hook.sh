@@ -28,8 +28,10 @@
 #   Before the recording starts, meetily-obs-window (obs-meeting-window.py)
 #   switches OBS to its "Meetily meeting" scene showing the meeting's window
 #   (Google Meet, Zoom), or the whole screen when it finds none; the scene
-#   stays selected afterwards. If that fails, the hook says so in one line and
-#   records whatever OBS shows: a meeting's video matters more than its framing.
+#   stays selected afterwards (an OBS that streams or runs its virtual camera
+#   keeps its scene). If that fails or takes over 15 s, the hook says so in
+#   one line and records whatever OBS shows: a meeting's video matters more
+#   than its framing, and start must finish within Meetily's 60 s timeout.
 # stop: stops OBS's recording if it is recording into this meeting's folder.
 #
 # Errors exit non-zero with one line on stderr; Meetily logs it and notifies.
@@ -174,9 +176,10 @@ case "${1:-}" in
       die "OBS records into a folder of its own (Settings > Output > Recording, Type: Custom Output (FFmpeg)); this meeting gets no video. Use the Standard type."
     fi
     # It reads OBS's address and password from OBS_WEBSOCKET_URL, as obs-cmd does.
-    if scene=$(meetily-obs-window 2>&1); then
+    if scene=$(timeout 15 meetily-obs-window 2>&1); then
       echo "$scene"
     else
+      (($? == 124)) && scene="Framing the meeting in OBS took over 15 s; stopped it."
       echo "Warning: ${scene//$'\n'/ } Recording what OBS shows."
     fi
     obs-cmd recording start >/dev/null || die "OBS did not start recording."
