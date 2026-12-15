@@ -159,8 +159,18 @@ def main() -> None:
             publish(progress_path, json.dumps(progress, sort_keys=True) + "\n")
 
     def emit(rec: dict) -> None:
-        with out_lock, open(out_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, sort_keys=True) + "\n")
+        # A call that cannot be recorded ends the process (#444 CnFgz): its
+        # record is the testScript's only account of the call, and a worker
+        # that lived on would leave the in-flight count (track, after this)
+        # off by one, so pause() would wait out its whole timeout on a call
+        # that ended. Dead, the MCP's unit fails where the lane can see it.
+        try:
+            with out_lock, open(out_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, sort_keys=True) + "\n")
+        except Exception as e:  # any failure to record is fatal
+            print(f"loadgen {args.name}: cannot record call {rec.get('id')} ({type(e).__name__}); exiting",
+                  file=sys.stderr, flush=True)
+            os._exit(1)
 
     def step() -> str:
         try:

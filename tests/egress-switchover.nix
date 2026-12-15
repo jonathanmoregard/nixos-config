@@ -151,8 +151,13 @@ let
 
   # Addresses. 11.0.0.0/24 is global (the scraper's netguard and egress refuse
   # private and TEST-NET ranges); 10.0.2.0/24 is the emulated SLIRP net.
+  # The keyed hosts have an address of their own (#444 CnFgv): the guest's
+  # egress is enforced by address (a DNS-fed nft set), and with one address
+  # for every name, a name the contract guest may still resolve
+  # (api.anthropic.com) would open the keyed hosts' address too.
   ip = {
     upstream = "11.0.0.10";
+    keyedUpstream = "11.0.0.11";
     hostSlirp = "10.0.2.2";
     dns = "10.0.2.3";
     agentSlirp = "10.0.2.15";
@@ -404,6 +409,7 @@ pkgs.testers.runNixOSTest {
     networking.interfaces.eth1.ipv4.addresses = lib.mkAfter [
       { address = ip.dns; prefixLength = 24; }
       { address = ip.upstream; prefixLength = 24; }
+      { address = ip.keyedUpstream; prefixLength = 24; }
     ];
     services.dnsmasq = {
       enable = true;
@@ -411,7 +417,7 @@ pkgs.testers.runNixOSTest {
       settings = {
         no-resolv = true;
         no-hosts = true;
-        address = map (n: "/${n}/${ip.upstream}") upstreamNames;
+        address = map (n: "/${n}/${if lib.elem n keyedHosts then ip.keyedUpstream else ip.upstream}") upstreamNames;
         log-queries = true;
       };
     };
@@ -690,7 +696,7 @@ pkgs.testers.runNixOSTest {
       # and so sits in the checkout the agent mounts as /workspace (b10).
       keyValues = map keyValue keyNames;
       inherit keyedHosts;
-      inherit (ip) agentGlobal;
+      inherit (ip) agentGlobal keyedUpstream;
     }}
     # T4k: the eBay keyset before and after the rotation (its own name: one
     # value type, for the driver's type check).

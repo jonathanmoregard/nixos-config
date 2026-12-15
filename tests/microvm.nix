@@ -1256,14 +1256,18 @@ pkgs.testers.runNixOSTest {
     assert boots("research-agent") == 1, "rolled a research VM whose booted == current"
 
     # A guest not running `current`: any change in the state directory
-    # starts the roll, which restarts it once, ready-for-agent.
+    # starts the roll, which restarts it once, ready-for-agent. Ready, not a
+    # give-up (#444 EGURm): every give-up writes the roll's notification, so
+    # it is cleared before (as case 7 does) and must stay absent; and the
+    # one restart is the roll's, booting current.
+    workstation.succeed("rm -f /run/microvm-healthcheck-notify/roll-research-agent")
     workstation.succeed(f"ln -sfn /var/empty {STATE}/booted")
     workstation.succeed(f"ln -sfn $(readlink {STATE}/current) {STATE}/current")
     workstation.wait_until_succeeds("test $(cat /run/fake-vm/boots | wc -l) -eq 2", timeout=120)
     wait_state("research-vm-roll@research-agent.service", "inactive", 120)
     assert workstation.succeed(f"readlink {STATE}/current") == workstation.succeed(f"readlink {STATE}/booted")
-    j = roll_journal("research-agent")
-    assert "ready" in j and "released" in j, j
+    workstation.succeed("test ! -e /run/microvm-healthcheck-notify/roll-research-agent")
+    assert boots("research-agent") == 2, f"the roll restarted the research VM other than once: boots={boots('research-agent')}"
     assert slot_free(0) and slot_free(1)
     # The source the booted research VM mounts, pinned (the runner names it
     # with its store context dropped).
