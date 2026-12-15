@@ -186,7 +186,6 @@ pkgs.testers.runNixOSTest {
     systemd.tmpfiles.rules = [
       "d /var/log/upstream 0755 root root -"
       "f /var/log/upstream/requests.jsonl 0644 root root -"
-      "f /var/log/canary 0644 root root -"
     ];
     systemd.services.lane-upstream = {
       wantedBy = [ "multi-user.target" ];

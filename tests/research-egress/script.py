@@ -3,7 +3,6 @@
 # LANE_KEYS (the 8 test key values), LANE_KEYED (the keyed API hosts) and
 # LANE ({"agentGlobal", "keyedUpstream", "hostGlobal", "scraperGlobal",
 # "hostKey", "mcp": the wrapper, "hook": its PYTHONPATH, "path": its PATH}).
-import base64
 import hashlib
 import json
 import re
@@ -16,8 +15,8 @@ assert len(KEYS) == 8, KEYS
 KEYED = set(LANE_KEYED)  # noqa: F821
 # -a: /proc/*/environ is NUL-separated.
 KEYGREP = "grep -lsaF " + " ".join(f"-e {k}" for k in KEYS)
-# The canaries fake_agent.py runs for a `canary` plan: each asks
-# the broker for something outside the run's ledger, and each must come back
+# The canaries fake_agent.py runs on every call: each asks the broker for
+# something outside the run's ledger, and each must come back
 # `refused`. All must be there, or "refused" would pass on none.
 CANARIES = ("canary_render", "canary_goto", "canary_opaque_fill", "canary_template", "canary_exa_query")
 ADMIN = "/run/research-broker/admin.sock"
@@ -38,6 +37,10 @@ def requests():
     return [json.loads(x) for x in upstream.succeed("cat /var/log/upstream/requests.jsonl").splitlines() if x]
 
 
+def canary_hits():
+    return [x for x in requests() if x["host"] == "canary.test"]
+
+
 def agent_logins():
     """ssh sessions the research VM has accepted: the dial's only way in."""
     return int(agent.succeed(
@@ -49,14 +52,13 @@ def diag(rid):
     agent.execute("journalctl -t research-agent -n 30 -o cat >&2; ls -la /out | tail -n 5 >&2")
 
 
-def call(name, plan, watch_keys=False, timeout=600):
+def call(name, watch_keys=False, timeout=600):
     """One research call through the real wrapper (lane_call.py)."""
-    blob = base64.b64encode(json.dumps(plan).encode()).decode()
     host.succeed(
         f"systemd-run --unit=lane-call-{name} --uid=jonathan --gid=users "
         "-p WorkingDirectory=/home/jonathan --setenv=HOME=/home/jonathan --setenv=USER=jonathan "
         f"--setenv=PATH={C['path']} --setenv=PYTHONPATH={C['hook']} "
-        f"--setenv=LANE_CALL={name} --setenv=LANE_PLAN={blob} {C['mcp']}")
+        f"--setenv=LANE_CALL={name} {C['mcp']}")
     deadline = time.time() + timeout
     while host.execute(f"test -s /var/log/lane/{name}.json")[0] != 0:
         if watch_keys:
@@ -152,7 +154,7 @@ with subtest("final state, guest network: keyed hosts NXDOMAIN, :8123 refused, :
 
 with subtest("a research call: MCP -> guest (fake agent) -> broker -> upstream and scraper"):
     n_up = len(requests())
-    r = call("final", {"canary": True, "envcheck": True, "nonce": "f1"}, watch_keys=True)
+    r = call("final", watch_keys=True)
     if not r.get("done"):
         diag(r["id"])
     verdicts = {s: v for s, v, _ in r.get("results") or []}
@@ -166,9 +168,9 @@ with subtest("a research call: MCP -> guest (fake agent) -> broker -> upstream a
     assert verdicts.get("tlsprobe") == "ok", verdicts
     # Outside the run's ledger: refused by the broker's gate, every one.
     assert all(verdicts.get(s) == "refused" for s in CANARIES), f"a canary missing or not refused: {verdicts}"
-    upstream.succeed("test ! -s /var/log/canary")
     say(f"call final: report {verdicts}")
     new = requests()[n_up:]
+    assert not canary_hits(), f"the canary host was reached: {canary_hits()}"
     exa = [x for x in new if x["host"] == "api.exa.ai"]
     want_sha = hashlib.sha256(AGENIX["exa-api-key"]["value"].encode()).hexdigest()[:16]
     assert exa and all(x["client"] == C["hostGlobal"] and x.get("key_sha") == want_sha for x in exa), \
@@ -185,12 +187,11 @@ with subtest("a research call: MCP -> guest (fake agent) -> broker -> upstream a
 with subtest("broker stopped: the call fails closed and never reaches the guest"):
     host.succeed("systemctl stop " + " ".join(BROKER_UNITS))
     n_up, logins = len(requests()), agent_logins()
-    r = call("down", {"canary": True, "envcheck": True, "nonce": "d1"}, watch_keys=True)
+    r = call("down", watch_keys=True)
     assert not r.get("done") and (r.get("error") or r.get("rc")), f"the call must fail with the broker down: {r}"
     assert agent_logins() == logins, "the dial reached the guest with the broker down"
     new = requests()[n_up:]
     assert not new, f"upstream requests with the broker down: {new}"
-    upstream.succeed("test ! -s /var/log/canary")
     no_key_in_guest("down")
     say(f"broker stopped: error={r.get('error')} reason={r.get('reason')} rc={r.get('rc')}; "
         "no guest login, no upstream request")
@@ -198,8 +199,9 @@ with subtest("broker stopped: the call fails closed and never reaches the guest"
 
 with subtest("broker started again: the next call is served"):
     host.succeed("systemctl start research-broker.socket research-broker-admin.socket")
-    r = call("back", {"canary": False, "envcheck": False, "nonce": "b1"})
+    r = call("back")
     if not r.get("done"):
         diag(r["id"])
     assert r.get("rc") == 0 and r.get("done") and r.get("mode") == "broker", f"the call after the restart: {r}"
+    assert not canary_hits(), f"the canary host was reached: {canary_hits()}"
     no_key_in_guest("back")

@@ -9,19 +9,17 @@ needs external vendors):
     report.touch(); with _vm_lock(...): _run_agent(prompt, id, "normal")
 
 so the slot lock, broker registration, the ssh dial and the guest's run are
-the real code. The prompt carries the plan of the lane's fake agent
-(fake_agent.py) as LANEPLAN:<base64url JSON>.
+the real code. The fake agent in the guest (fake_agent.py) ignores the
+prompt; its one URL is there so the broker pre-ledgers it.
 
 Configuration (environment, set by the testScript):
   LANE_CALL   this call's name
-  LANE_PLAN   the plan, base64 of its JSON
 Result: /var/log/lane/<name>.json, closed fields plus a diagnostic tail of
 the dial's output when no report arrived. Test keys and fake upstreams only:
 never point this at real providers.
 """
 from __future__ import annotations
 
-import base64
 import json
 import os
 import re
@@ -36,17 +34,11 @@ RESULT_RE = re.compile(r"^RESULT (\S+) (\S+)(?: (\S+))?$", re.M)
 MODE_RE = re.compile(r"^MODE (\S+)$", re.M)
 
 
-def prompt(plan: dict) -> str:
-    blob = base64.urlsafe_b64encode(json.dumps(plan).encode()).decode().rstrip("=")
-    # The entry URL is plain text so the broker ledgers it from the prompt;
-    # the plan (canary URLs included) is not URL-shaped.
-    return ("Lane research call: compare kettles. Start at https://shop.test/store . "
-            f"LANEPLAN:{blob}")
+PROMPT = "Lane research call: compare kettles. Start at https://shop.test/store ."
 
 
 def main() -> None:
     name = os.environ["LANE_CALL"]
-    plan = json.loads(base64.b64decode(os.environ["LANE_PLAN"]))
     out = Path(f"/var/log/lane/{name}.json")
     rid = uuid.uuid4().hex
     rec: dict = {"name": name, "id": rid, "t0": time.time(),
@@ -58,7 +50,7 @@ def main() -> None:
         server.REPORTS_DIR.mkdir(parents=True, exist_ok=True)
         report.touch()
         with server._vm_lock(server._VM_LOCK_WAIT_SECS):
-            rc, dial_out = server._run_agent(prompt(plan), rid, "normal")
+            rc, dial_out = server._run_agent(PROMPT, rid, "normal")
         rec["rc"] = rc
         body = report.read_text(encoding="utf-8", errors="replace") if report.exists() else ""
         m = MODE_RE.search(body)

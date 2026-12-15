@@ -4,9 +4,9 @@ One HTTPS listener on :443 (a test-CA leaf with every lane name as a SAN)
 serves stub APIs and pages by Host header:
 
   api.exa.ai          search JSON whose result URLs are shop.test articles
-  shop.test           articles with outlinks, a GET-form store for browse
+  shop.test           articles with outlinks, a store page for browse
                       sessions
-  canary.test         anything; every hit is appended to /var/log/canary
+  canary.test         anything (the lane asserts no request ever reaches it)
   api.anthropic.com   200 for the jail's TLS probe
 
 Every request is logged as one JSON line to /var/log/upstream/requests.jsonl
@@ -23,10 +23,9 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 LOG = "/var/log/upstream/requests.jsonl"
-CANARY = "/var/log/canary"
 _lock = threading.Lock()
 
 
@@ -55,13 +54,7 @@ def exa_results(n: int) -> dict:
     } for i in range(1, max(1, min(n, 5)) + 1)]}
 
 
-STORE = """
-<form action="/store/results" method="get">
-  <input id="q" name="q" aria-label="Search" autocomplete="off">
-  <button id="go" type="submit">Search</button>
-</form>
-<p>Lane test store.</p>
-"""
+STORE = '<input id="q" aria-label="Search"><p>Lane test store.</p>'
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -76,8 +69,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Connection", "close")
         self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(body)
+        self.wfile.write(body)
         self.close_connection = True
 
     def _json(self, obj: dict, status: int = 200) -> None:
@@ -88,8 +80,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self) -> None:
         host = (self.headers.get("Host") or "").split(":")[0].lower()
-        parts = urlsplit(self.path)
-        path, query = parts.path, parse_qs(parts.query)
+        path = urlsplit(self.path).path
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length) if length else b""
         rec = {"ts": time.time(), "client": self.client_address[0], "host": host,
@@ -99,9 +90,6 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get(header):
                 rec[field] = _digest(self.headers[header])
         _append(LOG, rec)
-        if host == "canary.test":
-            _append(CANARY, rec)
-            return self._html("canary", "<p>canary</p>")
         if host == "api.exa.ai" and path == "/search":
             try:
                 n = int(json.loads(raw or b"{}").get("numResults") or 3)
@@ -118,14 +106,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._html("More", "<p>Deeper review.</p>")
             if path == "/store":
                 return self._html("Lane store", STORE)
-            if path == "/store/results":
-                q = (query.get("q") or [""])[0]
-                return self._html(f"Results for {q}", f"<p>3 kettles match {q}.</p>")
         if host == "api.anthropic.com":
             return self._json({"lane": "tls-probe-ok"})
         return self._html("not found", "<p>no such page</p>", 404)
 
-    do_GET = do_POST = do_HEAD = _route
+    do_GET = do_POST = _route
 
 
 def main() -> None:
