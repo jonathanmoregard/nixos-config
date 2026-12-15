@@ -63,6 +63,9 @@
     # crawls. See module header for the trust-boundary rationale.
     ../../modules/nixos/scraper-microvm.nix
     ../../modules/nixos/scraper-microvm-healthcheck.nix
+    # Host-side egress broker: holds the research agent's third-party API
+    # keys and is the research VM's only path to them and to the scraper.
+    ../../modules/nixos/research-broker.nix
     # Weekly CVE + sandbox-score sweep of both microVMs; results reach
     # Claude via /var/lib/unit-failures (modules/nixos/security-batch.nix).
     ../../modules/nixos/security-batch/research-agent.nix
