@@ -31,9 +31,10 @@ stop_jobs() {
 }
 # kill_tree <pid>: the process and every descendant. A job's process group
 # is not enough: a non-interactive shell runs its jobs in ITS group, so
-# `kill -- -<job>` finds none, and a holder `flock F sleep 30 &` is flock(1)
-# with sleep its child, which keeps the inherited lock when only flock dies.
-# Stopped first, so it forks nothing meanwhile.
+# `kill -- -<job>` finds none (a background roll forks stubs and probes).
+# Stopped first, so it forks nothing meanwhile. Lock holders are one
+# process each (`flock -F`: the command runs in flock's place, holding the
+# lock), so killing and reaping a holder's job frees its lock at once.
 kill_tree() {
   local c
   kill -STOP "$1" 2>/dev/null
@@ -111,8 +112,10 @@ staged() {
 #   restart-plan    one word per restart of microvm@ (`systemctl restart` or
 #                   `try-restart` of a running unit): ok | fail | slow
 #                   (activating, no guest yet: the case finishes the start)
-#                   | mute (active, the guest never answers); the last word
-#                   repeats. Every start first points
+#                   | mute (active, the guest never answers) | detached (the
+#                   call returns 1 at once and does not run the job: the
+#                   case's on-restart runs it, booted link included); the
+#                   last word repeats. Every start first points
 #                   `booted` at `current`, as microvm-set-booted@ does.
 #   up              exists once a restart succeeded: the guest answers
 #   health-pre      /health before `up` (while active): `unreachable` or JSON
@@ -187,10 +190,11 @@ case "\$*" in
     done > "$W/at-restart"
     date +%s%N >> "$W/restart-times"
     [ -f "$W/on-restart" ] && bash "$W/on-restart"
-    # microvm-set-booted@, at every start: booted -> what current names.
-    ln -sfn "\$(readlink "$FS/var/lib/microvms/$INST/current")" "$FS/var/lib/microvms/$INST/booted"
     n=\$(grep -cE "^systemctl (try-)?restart microvm@" "$W/calls.log")
     w=\$(sed -n "\${n}p" "$W/restart-plan"); [ -n "\$w" ] || w=\$(tail -n 1 "$W/restart-plan")
+    [ "\$w" = detached ] && exit 1
+    # microvm-set-booted@, at every start: booted -> what current names.
+    ln -sfn "\$(readlink "$FS/var/lib/microvms/$INST/current")" "$FS/var/lib/microvms/$INST/booted"
     if [ "\$w" = ok ]; then echo active > "$W/vmstate"; : > "$W/up"; exit 0; fi
     if [ "\$w" = slow ]; then echo activating > "$W/vmstate"; exit 0; fi
     if [ "\$w" = mute ]; then echo active > "$W/vmstate"; exit 0; fi
@@ -298,9 +302,9 @@ wait_log() {
 # hold_until <lockfile> <flag>: a run holding <lockfile> until <flag> exists
 # (HOLDER is its pid). Fails when the slot cannot be had at once.
 # The holder flags itself (never probed with a lock of our own, which could
-# make its LOCK_NB fail).
+# make its LOCK_NB fail). One process (flock -F): HOLDER holds the lock.
 hold_until() {
-  flock -n -x "$1" bash -c "touch '$2.held'; until [ -e '$2' ]; do '$REALSLEEP' 0.05; done" &
+  flock -F -n -x "$1" bash -c "touch '$2.held'; until [ -e '$2' ]; do '$REALSLEEP' 0.05; done" &
   HOLDER=$!
   for _ in $(seq 100); do
     [ -e "$2.held" ] && return 0

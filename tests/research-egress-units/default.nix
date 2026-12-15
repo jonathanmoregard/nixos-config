@@ -38,12 +38,18 @@
 #     whose ssh hangs is bounded; both watchdogs stand down only while their
 #     own VM's roll runs and holds its VM lock, checked again where they
 #     queue a restart; every roll run pins what `current` mounts; a give-up
-#     waits out the whole readiness ceiling; the scraper's watchdog restarts
-#     a scraper whose /health is down.
+#     waits out the whole readiness ceiling and not much past it; the
+#     scraper's watchdog restarts a scraper whose /health is down, and judges
+#     /health by the roll's own probe (a transfer that fails after an ok
+#     body is down to both). Ready is `booted` naming the approved runner
+#     and its guest answering: with the old guest still answering (a stop
+#     outliving the restart call, a restart job replaced) every slot stays
+#     held. Every agent.lock.N present is drained, not only 0..slots-1.
 #   G3 (g3-harness.sh): the installed research-mcp-protocheck passes only
 #     on a guest answering broker-v1 (ssh stubbed), a broker /admin/health
 #     reporting the scraper broker-capable (g3-fake-broker.py), no pending
-#     roll and every live MCP process marked; each failing alone refuses,
+#     roll (next == current == booted for each VM, a missing booted failing
+#     closed) and every live MCP process marked; each failing alone refuses,
 #     closed, and the guest's answer is never echoed.
 #
 # vm-egress-switchover replays the switchover end to end; this check holds
@@ -150,6 +156,7 @@ let
   scraperHealthcheck = pkgs.writeText "scraper-healthcheck.sh"
     (import ../../lib/script.nix ../../modules/nixos/scraper-healthcheck.sh {
       keyscanTypes = "ed25519";
+      scraperReady = builtins.readFile ../../modules/nixos/scraper-ready.sh;
     });
 in
 assert lib.assertMsg (roll != rollExec && lib.hasSuffix "/bin/research-vm-roll" roll)

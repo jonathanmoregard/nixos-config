@@ -38,6 +38,10 @@ OK_BODY='{"status": "ok", "scraper_capability": "broker"}'
 #             broker listening
 #   BODY      its body ({"status": "ok", "scraper_capability": "broker"})
 #   PENDING   a VM whose `next` differs from its `current`
+#   BEHIND    a VM whose `booted` differs from its `current` (approved, not
+#             yet restarted onto it)
+#   NOBOOT    a VM with no `booted` link (stopped: microvm-set-booted@'s
+#             stop removes it)
 #   SETUP     a function run with $G set before G3 (live MCP processes)
 g3() {
   G=$PWD/g3/$1
@@ -50,6 +54,11 @@ g3() {
       ln -s "$G/$vm-other" "$G/microvms/$vm/next"
     else
       ln -s "$G/$vm-runner" "$G/microvms/$vm/next"
+    fi
+    if [ "${BEHIND:-}" = "$vm" ]; then
+      ln -s "$G/$vm-other" "$G/microvms/$vm/booted"
+    elif [ "${NOBOOT:-}" != "$vm" ]; then
+      ln -s "$G/$vm-runner" "$G/microvms/$vm/booted"
     fi
   done
   printf '%s\n' "${GUEST:-broker-v1}" > "$G/guest"
@@ -71,7 +80,7 @@ g3() {
     RESEARCH_BROKER_ADMIN="$G/admin.sock" "$py" "$G/g3.py" > "$G/out" 2>&1
   RC=$?
   [ -z "$broker" ] || { kill "$broker"; wait "$broker" 2>/dev/null; }
-  unset GUEST STATUS BODY PENDING SETUP
+  unset GUEST STATUS BODY PENDING BEHIND NOBOOT SETUP
 }
 fails() { [ "$RC" = 1 ] && grep -qx "G3 FAIL" "$G/out" && grep -qF "FAIL $1" "$G/out"; }
 only_fail() { [ "$(grep -c '^FAIL ' "$G/out")" = 1 ]; }
@@ -121,6 +130,19 @@ for vm in scraper research-agent; do
   fails "$vm: a roll is pending (current != next)" && only_fail || fail "g3-pending-$vm: rc=$RC, want a refusal naming $vm alone"
 done
 echo "g3-pending: FAIL on either VM's pending roll: ok"
+
+# A roll not done (#444 EGUQ7): `current` == `next`, the VM still booted on
+# the runner before (the roll promoted and has not restarted, or its restart
+# gave up). The roll's own rule (need(): booted != current is a roll
+# needed), so G3 must not pass on it. And a VM with no `booted` at all (not
+# running) cannot be shown to run what the roll approved: fail closed.
+for vm in scraper research-agent; do
+  BEHIND=$vm g3 "behind-$vm"
+  fails "$vm: a roll is pending (booted != current)" && only_fail || fail "g3-behind-$vm: rc=$RC, want a refusal naming $vm alone"
+  NOBOOT=$vm g3 "noboot-$vm"
+  fails "$vm: no booted runner" && only_fail || fail "g3-noboot-$vm: rc=$RC, want a refusal naming $vm alone"
+done
+echo "g3-booted: FAIL on either VM booted off its approved runner, or not booted: ok"
 
 # Check 1: a live MCP process (FAKE, started as the wrapper starts the
 # bootstrap) holds the gate shut until it carries a marker with its own

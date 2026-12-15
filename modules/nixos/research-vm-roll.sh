@@ -96,18 +96,19 @@ open_slot() {
   fi
 }
 
-# wait_slot <i>: block on slot i until DEADLINE; 1 past it.
+# wait_slot <i>: block on FDS[i] (slot SLOT_IDS[i]) until DEADLINE; 1 past
+# it.
 DEADLINE=0
 wait_slot() {
   local i=$1 left
   while :; do
     left=$(( DEADLINE - $(date +%s) ))
     if [ "$left" -le 0 ]; then
-      log "slot $i still held by a run after ${SLOT_WAIT}s"
+      log "slot ${SLOT_IDS[$i]} still held by a run after ${SLOT_WAIT}s"
       return 1
     fi
     flock -x -w "$(( left < 60 ? left : 60 ))" "${FDS[$i]}" && return 0
-    log "still waiting for slot $i"
+    log "still waiting for slot ${SLOT_IDS[$i]}"
   done
 }
 
@@ -116,7 +117,7 @@ wait_slot() {
 # while it waits for the other's: no capacity for calls until a
 # deadline, and a roll deferred. With it, the second roll waits
 # holding no slot until the first has released.
-# Then every slot, probe first: holding slots while a long run finishes
+# Then every slot (slot_ids), probe first: holding slots while a long run finishes
 # would cut the capacity left to queued calls for the whole wait.
 #   1. probe each slot (LOCK_NB); all free: hold them all;
 #   2. one busy: give back what the probe took and block on that one
@@ -128,6 +129,27 @@ wait_slot() {
 # lock and steps 2 and 3. Returns 1 past it (the caller gives the lock
 # and every slot back and defers, DRAIN_WHY saying why), so queued
 # calls never wait behind a long run AND the roll.
+# slot_ids: SLOT_IDS := 0..SLOTS-1 (systemd-tmpfiles creates them; a
+# missing one is a configuration error, open_slot) and every other
+# agent.lock.N present. An MCP started under a larger researchAgent.slots
+# still runs with that RESEARCH_SLOTS and holds those, and tmpfiles leaves
+# their files until reboot: the directory, not this roll's SLOTS, says
+# which slots a live MCP can hold.
+SLOT_IDS=()
+slot_ids() {
+  local f n extra=()
+  SLOT_IDS=()
+  for ((n = 0; n < SLOTS; n++)); do SLOT_IDS+=("$n"); done
+  for f in "$LOCK_DIR"/agent.lock.*; do
+    n=${f##*/agent.lock.}
+    [[ "$n" =~ ^(0|[1-9][0-9]*)$ ]] && [ "$n" -ge "$SLOTS" ] && extra+=("$n")
+  done
+  if [ "${#extra[@]}" -gt 0 ]; then
+    mapfile -t extra < <(printf '%s\n' "${extra[@]}" | sort -n)
+    log "slot files ${extra[*]} beyond this configuration's $SLOTS (an MCP started under more slots may hold them): draining them too"
+    SLOT_IDS+=("${extra[@]}")
+  fi
+}
 DRAIN_WHY=""
 acquire_all() {
   local i busy="" left released
@@ -163,29 +185,31 @@ acquire_all() {
       if [ "$(date +%s)" -ge "$DEADLINE" ]; then DRAIN_WHY="the roll lock and the handoff took ${SLOT_WAIT}s"; return 1; fi; sleep 1
     done
   fi
-  for ((i = 0; i < SLOTS; i++)); do
+  slot_ids
+  for i in "${SLOT_IDS[@]}"; do
     open_slot "$LOCK_DIR/agent.lock.$i"
     FDS+=("$SLOT_FD")
   done
-  for ((i = 0; i < SLOTS; i++)); do
+  # i indexes FDS and SLOT_IDS alike; logs name the slot (SLOT_IDS[i]).
+  for ((i = 0; i < ${#FDS[@]}; i++)); do
     if ! flock -n -x "${FDS[$i]}"; then busy=$i; break; fi
   done
   if [ -n "$busy" ]; then
     for ((i = 0; i < busy; i++)); do flock -u "${FDS[$i]}"; done
-    log "waiting for slot $busy (a run holds it; holding no slot meanwhile, the others keep serving)"
+    log "waiting for slot ${SLOT_IDS[$busy]} (a run holds it; holding no slot meanwhile, the others keep serving)"
     wait_slot "$busy" || return 1
-    log "holding slot $busy"
-    for ((i = 0; i < SLOTS; i++)); do
+    log "holding slot ${SLOT_IDS[$busy]}"
+    for ((i = 0; i < ${#FDS[@]}; i++)); do
       [ "$i" -eq "$busy" ] && continue
       if ! flock -n -x "${FDS[$i]}"; then
-        log "waiting for slot $i (a run holds it; keeping the slots won)"
+        log "waiting for slot ${SLOT_IDS[$i]} (a run holds it; keeping the slots won)"
         wait_slot "$i" || return 1
       fi
-      log "holding slot $i"
+      log "holding slot ${SLOT_IDS[$i]}"
     done
     return 0
   fi
-  for ((i = 0; i < SLOTS; i++)); do log "holding slot $i"; done
+  for i in "${SLOT_IDS[@]}"; do log "holding slot $i"; done
 }
 
 # ---- state probes
@@ -193,6 +217,7 @@ vm_state() { systemctl show -P ActiveState "microvm@$inst.service"; }
 vm_substate() { systemctl show -P SubState "microvm@$inst.service"; }
 link() { readlink "$STATE/$1" 2>/dev/null || echo none; }
 health() { curl -fsS -m 5 http://127.0.0.1:8123/health 2>/dev/null; }
+@scraperReady@
 
 # The store path a runner's guest mounts as /workspace (the scraper's
 # share is <src>/scraper), or nothing when it names none.
@@ -349,6 +374,11 @@ scraper_idle() {
   done
 }
 
+# ready <T>: the guest booted on T answers. `booted` first: every start
+# points it at `current` (microvm-set-booted@, once the stop before has
+# finished), so while it names another runner a guest that answers is
+# the OLD one (a stop that hangs past the restart's timeout, a restart
+# job replaced before it ran).
 # Every command bounded whole (READY_PROBE_S, then SIGKILL 2 s on):
 # ssh's ConnectTimeout covers the connection and key exchange only, so
 # a guest that accepts and then hangs in authentication or the session
@@ -356,10 +386,7 @@ scraper_idle() {
 # three commands, 51 s: inside the minute the assertion below keeps
 # for the last probe and the restart job.
 ready() {
-  local h
-  # While the restart job still runs (a stop that hangs past the
-  # restart's timeout) the guest answering is the OLD one.
-  [ "$(vm_state)" = active ] || return 1
+  [ "$(link booted)" = "$1" ] || return 1
   if [ "$inst" = research-agent ]; then
     timeout -k 2 "$READY_PROBE_S" ssh-keyscan -t ed25519 -p 2223 -T 10 127.0.0.1 2>/dev/null \
       | grep -q ' ssh-ed25519 ' || return 1
@@ -374,8 +401,7 @@ ready() {
       -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$kh" \
       agent@127.0.0.1 true </dev/null >/dev/null 2>&1
   else
-    h=$(health) || return 1
-    jq -e '.status == "ok"' <<<"$h" >/dev/null 2>&1 || return 1
+    scraper_ready 5
   fi
 }
 
@@ -401,12 +427,12 @@ give_up() {
 roll() {
   local t=$1 deadline st
   promote "$t"
-  log "all $SLOTS slots held; restarting microvm@$inst ($REASON)"
+  log "all ${#FDS[@]} slots held; restarting microvm@$inst ($REASON)"
   deadline=$(( $(date +%s) + READY_TIMEOUT ))
   # try-restart: a unit stopped since need() stays stopped.
   timeout "$READY_TIMEOUT" systemctl try-restart "microvm@$inst.service" \
     || log "restart job did not finish cleanly; waiting for readiness anyway"
-  until ready; do
+  until ready "$t"; do
     st=$(vm_state || true)
     case "$st" in
       inactive)
@@ -421,9 +447,6 @@ roll() {
     fi
     sleep 5
   done
-  if [ "$(link booted)" != "$t" ]; then
-    give_up "microvm@$inst booted $(link booted), not the approved $t; released every slot"
-  fi
   log "ready"
   pin_booted_src
   release_all

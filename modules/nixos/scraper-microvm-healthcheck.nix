@@ -91,6 +91,7 @@ in
     path = [ pkgs.openssh pkgs.systemd pkgs.coreutils pkgs.curl pkgs.jq pkgs.util-linux ];
     script = import ../../lib/script.nix ./scraper-healthcheck.sh {
       keyscanTypes = keyscanTypes;
+      scraperReady = builtins.readFile ./scraper-ready.sh;
     };
   };
 

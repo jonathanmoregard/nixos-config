@@ -29,20 +29,6 @@ promoted() { ln -sfn "$FS/store-a" "$FS/var/lib/microvms/$INST/current"; }
 timer_arms() { calls "restart --no-block research-vm-roll-retry-$INST.timer"; }
 retry_arms() { calls "restart research-vm-roll-retry-$INST.timer"; }
 
-# ---- The harness's own clean-up ---------------------------------------------
-# A failed case's stop_jobs must free every slot: a holder `flock F sleep 30 &`
-# is flock(1) with sleep its child, holding the same lock.
-CASE=stop-jobs-holder
-if want "$CASE"; then
-  ws "$CASE" research-agent
-  flock "$FS/lock/agent.lock.1" "$REALSLEEP" 30 &
-  for _ in $(seq 100); do held 1 && break; "$REALSLEEP" 0.05; done
-  held 1 || fail "$CASE: precondition: the holder did not take slot 1"
-  stop_jobs
-  held 1 && fail "$CASE: slot 1 still locked after stop_jobs (the holder's child kept it)"
-  echo "$CASE: slot 1 free after stop_jobs: ok"
-fi
-
 # ---- Only the roll moves `current`, and boots what it read -----------------
 # A switch re-links `next` while the roll waits for its guest (#444 tVbH). The
 # restart boots the runner the roll read with every slot held, T (store-a),
@@ -367,4 +353,120 @@ if want "$CASE"; then
   [ "$(readlink "$FS/gcroots/research-vm-research-agent-current-src" 2>/dev/null)" = "$OLD" ] \
     || fail "$CASE: no GC root for the source current mounts ($OLD): [$(ls "$FS/gcroots" | tr '\n' ' ')]"
   echo "$CASE: current's source pinned with the VM stopped: ok"
+fi
+
+# ---- Ready is the approved runner's guest answering (#444 EGUR0) -----------
+# `booted` is what the running guest booted: microvm-set-booted@ points it at
+# `current` at every start, once the stop before it has finished. So a guest
+# answering while `booted` still names another runner is the OLD guest, and
+# the slots stay held until booted flips to T and T's guest answers.
+#
+# detached_restart <state>: the roll's restart call returns at once (exit 1,
+# "did not finish cleanly") and the job runs on without it: the unit is
+# <state>, the old guest answers and `booted` names the old runner, until
+# flip_booted.
+detached_restart() {
+  echo detached > "$W/restart-plan"
+  : > "$W/up"
+  printf 'echo %s > %q\n' "$1" "$W/vmstate" > "$W/on-restart"
+}
+# flip_booted: 2 s after the roll's restart call, the job's start:
+# booted -> current (T), the unit active, T's guest up. Who holds each slot
+# just before is recorded in $W/at-flip (the roll is the only holder here;
+# probed from the harness, which holds none of the roll's descriptors).
+flip_booted() {
+  for _ in $(seq 200); do [ "$(starts)" -ge 1 ] && break; "$REALSLEEP" 0.05; done
+  [ "$(starts)" -ge 1 ] || fail "$CASE: precondition: the roll never restarted the VM"
+  "$REALSLEEP" 2
+  for l in 0 1; do if held "$l"; then echo "$l held"; else echo "$l free"; fi; done > "$W/at-flip"
+  ln -sfn "$(link current)" "$FS/var/lib/microvms/$INST/booted"
+  echo active > "$W/vmstate"
+}
+# held_until_flip: the roll ended ready on T with every slot held up to the
+# flip, and nothing notified.
+held_until_flip() {
+  wait "$ROLL"; RC=$?
+  grep -qx "0 held" "$W/at-flip" && grep -qx "1 held" "$W/at-flip" \
+    || fail "$CASE: a slot was free before booted named the approved runner (at the flip: $(tr '\n' ' ' < "$W/at-flip")); rc=$RC"
+  [ "$RC" = 0 ] || fail "$CASE: rc=$RC: the roll gave up instead of waiting for the runner it approved"
+  [ "$(link booted)" = "$FS/store-a" ] || fail "$CASE: booted $(link booted), want store-a"
+  [ ! -e "$FS/run/notify/roll-research-agent" ] || fail "$CASE: the roll notified a give-up"
+  [ "$(starts)" = 1 ] || fail "$CASE: the roll restarted the VM $(starts) times"
+  vm_locked && fail "$CASE: VM lock still held"
+  held 0 || held 1 && fail "$CASE: a slot is still held"
+}
+
+# The restart job replaced by another restart: the unit stays active and the
+# old guest answers until the replacing job runs it.
+CASE=restart-replaced
+if want "$CASE"; then
+  ws "$CASE" research-agent
+  set_var "$W/roll" READY_TIMEOUT 8
+  detached_restart active
+  bg_roll
+  flip_booted
+  held_until_flip
+  echo "$CASE: every slot held until booted named the approved runner, then ready: ok"
+fi
+
+# A stop that outlives the restart call: the unit deactivating, the old guest
+# still answering.
+CASE=ready-old-guest
+if want "$CASE"; then
+  ws "$CASE" research-agent
+  set_var "$W/roll" READY_TIMEOUT 8
+  detached_restart deactivating
+  bg_roll
+  flip_booted
+  held_until_flip
+  echo "$CASE: not ready on the old guest; every slot held until booted flipped: ok"
+fi
+
+# ---- Every slot file is drained, not only 0..SLOTS-1 (#444 EGURH) -----------
+# A switch lowered researchAgent.slots (2 -> 1). The roll it brings has
+# SLOTS=1; an MCP started before it still runs with RESEARCH_SLOTS=2, and its
+# call holds slot 1 (systemd-tmpfiles leaves agent.lock.1 until reboot). The
+# roll must wait for that call and restart holding slot 1 too.
+CASE=slot-shrink
+if want "$CASE"; then
+  ws "$CASE" research-agent
+  set_var "$W/roll" SLOTS 1
+  set_var "$W/roll" SLOT_WAIT 20
+  hold_until "$FS/lock/agent.lock.1" "$W/release-1"
+  bg_roll
+  "$REALSLEEP" 1
+  touch "$W/release-1"; wait "$HOLDER"
+  wait "$ROLL"; RC=$?
+  [ "$RC" = 0 ] || fail "$CASE: rc=$RC"
+  [ "$(starts)" = 1 ] || fail "$CASE: expected one restart, got $(starts)"
+  at_restart "0 held" && at_restart "1 held" \
+    || fail "$CASE: restarted with slot 1 not the roll's (a live MCP's call could run on it): $(tr '\n' ' ' < "$W/at-restart" 2>/dev/null)"
+  held 0 || held 1 && fail "$CASE: a slot is still held"
+  echo "$CASE: drained agent.lock.1 with SLOTS=1: ok"
+fi
+
+# ---- One scraper readiness probe: the roll's and its watchdog's (#444 CnFgg) -
+# /health sends a whole status-ok body and then its transfer fails (curl exit
+# 28: the timeout). Not healthy for the roll's ready(), and not for the
+# watchdog either, whose strike the roll's give-up hands the VM to.
+CASE=health-timeout
+if want "$CASE"; then
+  ws "$CASE" scraper
+  cat > "$W/stubs/curl" <<STUB
+#!$BASH_BIN
+echo "curl \$*" >> "$W/calls.log"
+echo '{"status":"ok","open_sessions":0,"pending_artifacts":0}'
+exit 28
+STUB
+  : > "$W/up"
+  echo inactive > "$W/rollstate"
+  echo 0 > "$FS/run/hc/fail-count"; echo 0 > "$FS/run/hc/last-restart-epoch"
+  hc
+  grep -q '^ssh-keyscan' "$W/calls.log" && grep -q '^curl' "$W/calls.log" \
+    || fail "$CASE: precondition: the watchdog did not probe sshd and /health"
+  [ "$(cat "$FS/run/hc/fail-count")" = 1 ] \
+    || fail "$CASE: a /health that timed out (curl rc 28) after an ok body cleared the watchdog's strikes: fail-count $(cat "$FS/run/hc/fail-count")"
+  run_roll
+  [ "$RC" = 1 ] || fail "$CASE: the roll took a /health that timed out as ready (rc=$RC)"
+  echo "$CASE: curl rc 28 is unhealthy to the watchdog and unready to the roll: ok"
 fi

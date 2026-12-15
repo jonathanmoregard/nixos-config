@@ -12,7 +12,10 @@ Passes (exit 0) only when
   3. the broker reads the scraper it serves as broker-capable: its
      GET /admin/health reports `scraper_capability` "broker". A
      pre-broker scraper has a 64 KiB body cap and no nav gate,
-  4. no roll is pending: each VM's `current` is its `next`.
+  4. no roll is pending: each VM's `next`, `current` and `booted` name the
+     same runner (the roll's own rule, research-vm-roll.sh need()). A VM
+     with no `booted` (not running) fails closed: nothing shows it runs
+     what the roll approved.
 Checks 2 and 3 ask the live components now, so they hold whatever any log
 kept. Unreachable or unreadable state fails closed. Run as jonathan.
 """
@@ -136,8 +139,17 @@ if cap == "broker":
 else:
     failures.append(f"scraper capability: {cap}, from {admin} /admin/health (broker-only would meet a pre-broker scraper)")
 
-# ---- 4. nothing staged that a roll has not approved
-failures += [f"{vm}: a roll is pending (current != next); run G3 again once it is done" for vm in ("scraper", "research-agent") if os.path.realpath(f"/var/lib/microvms/{vm}/current") != os.path.realpath(f"/var/lib/microvms/{vm}/next")]
+# ---- 4. every VM runs what the last roll approved, and nothing is staged
+# that a roll has not approved: next == current == booted, as need() asks.
+for vm in ("scraper", "research-agent"):
+    state = f"/var/lib/microvms/{vm}"
+    nxt, cur = (os.path.realpath(f"{state}/{w}") for w in ("next", "current"))
+    if nxt != cur:
+        failures.append(f"{vm}: a roll is pending (current != next); run G3 again once it is done")
+    elif not os.path.lexists(f"{state}/booted"):
+        failures.append(f"{vm}: no booted runner (microvm@{vm} not running); start it, let its roll finish, run G3 again")
+    elif os.path.realpath(f"{state}/booted") != cur:
+        failures.append(f"{vm}: a roll is pending (booted != current); run G3 again once it is done")
 
 for p in passed:
     print(f"ok   pid {p}: protocol marker present")

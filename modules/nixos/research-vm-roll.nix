@@ -50,7 +50,8 @@
 #   2. drain:   flock the roll lock (one roll at a time); within 5 s of
 #               the last roll's release, let the calls queued behind it
 #               take their slots first; then every
-#               research slot, probe first: all free, hold
+#               research slot (0..slots-1, and any other agent.lock.N an
+#               MCP started under more slots may hold), probe first: all free, hold
 #               them; one busy, wait for it holding none (the others keep
 #               serving), then keep it and take the rest in order
 #               (research() callers poll their slot for up to 1800 s, so held
@@ -74,9 +75,11 @@
 #   5. restart: one `systemctl try-restart microvm@<vm>` (its own graceful
 #               ExecStop). try-restart leaves a stopped unit stopped, so an
 #               operator's stop at any point is final;
-#   6. ready:   the unit active again (the restart job done) and `booted`
-#               == T, then research VM: sshd answers for `agent`; scraper:
-#               /health ok. Stopped meanwhile: release, exit 0. Failed (a
+#   6. ready:   `booted` == T (microvm-set-booted@ links it at the start,
+#               once the old guest's stop has finished: a guest answering
+#               before is the old one), then research VM: sshd answers for
+#               `agent`; scraper: /health ok, by the probe its watchdog
+#               uses (scraper-ready.sh). Stopped meanwhile: release, exit 0. Failed (a
 #               start that failed for good): release, notify, exit 1: the
 #               watchdog owns recovery (Restart=always retries a start
 #               before that); the scraper's watchdog probes /health as well
@@ -110,6 +113,7 @@ let
       readyTimeoutSeconds = toString cfg.roll.readyTimeoutSeconds;
       slotWaitSeconds = toString cfg.roll.slotWaitSeconds;
       hostKey = config.age.secrets.research-agent-host-key.path;
+      scraperReady = builtins.readFile ./scraper-ready.sh;
     };
   };
 

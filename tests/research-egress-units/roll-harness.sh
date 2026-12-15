@@ -32,8 +32,13 @@ gave_up=$(date +%s%N)
 # from just before the restart, so it gives up 7 s after it at the earliest;
 # 6.5 s leaves the restart stub's own latency room. A roll giving up at
 # half the ceiling (4-5 s) fails here.
+# And not past it (#444 CnFhF): the ceiling plus this harness's probe
+# budget, 2 s (its stubbed probes answer at once: the roll's last pass
+# before it gives up, its 0.02 s sleep, the shell's own latency). A roll
+# that gives up at 1.5x the ceiling (12 s) fails here.
 held_ms=$(( (gave_up - $(head -n 1 "$W/restart-times")) / 1000000 ))
 [ "$held_ms" -ge 6500 ] || fail "f6-mute: gave up ${held_ms} ms after the restart, before its 8 s ceiling"
+[ "$held_ms" -le 10000 ] || fail "f6-mute: gave up ${held_ms} ms after the restart, past its 8 s ceiling and the 2 s probe budget"
 vm_locked && fail "f6-mute: VM lock still held after the roll gave up"
 held 0 || held 1 && fail "f6-mute: a slot is still held after the roll gave up"
 logs "released every slot" || fail "f6-mute: no give-up notice"
@@ -175,7 +180,7 @@ echo "f7-busy-then-bad: deferred: ok"
 # A run holds slot 1 past SLOT_WAIT: slot 0 is not kept behind it; the roll
 # gives it back and defers, for either VM.
 ws slot-wait research-agent
-flock "$FS/lock/agent.lock.1" "$REALSLEEP" 30 &
+flock -F "$FS/lock/agent.lock.1" "$REALSLEEP" 30 &
 holder=$!
 for _ in $(seq 100); do held 1 && break; "$REALSLEEP" 0.05; done
 run_roll
@@ -257,12 +262,12 @@ CASE=probe-deadline
 ws "$CASE" research-agent
 set_var "$W/roll" SLOT_WAIT 6
 [ "$(grep -c '^ *DEADLINE=\$(( \$(date +%s) + SLOT_WAIT ))$' "$W/roll")" = 1 ] || fail "$CASE: the roll's budget start changed shape"
-[ "$(grep -c '^ *log "slot \$i still held by a run after' "$W/roll")" = 1 ] || fail "$CASE: the roll's budget end changed shape"
+[ "$(grep -c '^ *log "slot \${SLOT_IDS\[\$i\]} still held by a run after' "$W/roll")" = 1 ] || fail "$CASE: the roll's budget end changed shape"
 stamp="date +%s%N > '$W/budget-start'"
 sed -i 's|^ *DEADLINE=\$(( \$(date +%s) + SLOT_WAIT ))$|&; '"$stamp"'|' "$W/roll"
 stamp="date +%s%N > '$W/budget-end';"
-sed -i 's|^\( *\)\(log "slot \$i still held by a run after\)|\1'"$stamp"' \2|' "$W/roll"
-flock -x "$FS/lock/agent.lock.1" bash -c "until [ -e '$W/budget-start' ]; do '$REALSLEEP' 0.02; done; '$REALSLEEP' 4; date +%s%N > '$W/slot1-freed'" &
+sed -i 's|^\( *\)\(log "slot \${SLOT_IDS\[\$i\]} still held by a run after\)|\1'"$stamp"' \2|' "$W/roll"
+flock -F -x "$FS/lock/agent.lock.1" bash -c "until [ -e '$W/budget-start' ]; do '$REALSLEEP' 0.02; done; '$REALSLEEP' 4; date +%s%N > '$W/slot1-freed'" &
 h1=$!
 for _ in $(seq 100); do held 1 && break; "$REALSLEEP" 0.05; done
 bg_roll
@@ -505,7 +510,7 @@ bg_roll
 wait_vm_locked
 # The queued call: polls slot 0 every 1 s, runs 0.3 s once it has it.
 cat > "$W/caller.sh" <<STUB
-until flock -n -x "$FS/lock/agent.lock.0" bash -c 'date +%s%N > "$W/admitted"; "$REALSLEEP" 0.3'; do
+until flock -F -n -x "$FS/lock/agent.lock.0" bash -c 'date +%s%N > "$W/admitted"; "$REALSLEEP" 0.3'; do
   : > "$W/queued"
   "$REALSLEEP" 1
 done
@@ -534,7 +539,7 @@ set_var "$W/roll" SLOT_WAIT 3
 set_var "$W/roll" HANDOFF_S 5
 # The last roll: holds the roll lock, and gives the slots back (`released`)
 # just before it lets the lock go, as release_all does.
-flock -x "$FS/var/lib/research-vm-roll/roll.lock" bash -c "touch '$W/release-lock.held'; until [ -e '$W/release-lock' ]; do '$REALSLEEP' 0.05; done; date +%s > '$FS/var/lib/research-vm-roll/released'" &
+flock -F -x "$FS/var/lib/research-vm-roll/roll.lock" bash -c "touch '$W/release-lock.held'; until [ -e '$W/release-lock' ]; do '$REALSLEEP' 0.05; done; date +%s > '$FS/var/lib/research-vm-roll/released'" &
 h=$!
 for _ in $(seq 100); do [ -e "$W/release-lock.held" ] && break; "$REALSLEEP" 0.05; done
 [ -e "$W/release-lock.held" ] || fail "$CASE: precondition: could not hold the roll lock"
@@ -595,20 +600,3 @@ logs "not needed: microvm@research-agent is inactive" || fail "$CASE: no notice 
 vm_locked && fail "$CASE: VM lock still held"
 held 0 || held 1 && fail "$CASE: a slot is still held"
 echo "$CASE: left stopped, slots and VM lock released: ok"
-
-# ---- Readiness is the new guest's only once the restart job is done --------
-#
-# A stop that hangs past the restart's timeout: the unit is still
-# deactivating and the OLD guest still answers. That is not ready.
-CASE=ready-old-guest
-ws "$CASE" research-agent
-cat > "$W/on-restart" <<STUB
-echo deactivating > "$W/vmstate"
-: > "$W/up"
-exec "$REALSLEEP" 30 >/dev/null 2>&1
-STUB
-run_roll 40
-[ "$RC" = 1 ] || fail "$CASE: the old guest answering during a hung restart was taken as ready (rc=$RC)"
-logs ": ready" && fail "$CASE: logged ready while the restart job still ran"
-held 0 || held 1 && fail "$CASE: a slot is still held"
-echo "$CASE: gave up at the ceiling, not ready on the old guest: ok"
