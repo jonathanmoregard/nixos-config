@@ -172,7 +172,7 @@
     # Source-only MCP servers built by overlays/source-mcp-servers.nix. Same
     # bump rule as aggregator-src: edit the rev, then `nix flake lock`.
     research-agent-src = {
-      url = "github:jonathanmoregard/research-agent/9904d672daf42b621a0b3c6f04216c77cb2368e0";
+      url = "github:jonathanmoregard/research-agent/80ed64530eec3aea08a0b29a1cbae799a0e747b4";
       flake = false;
     };
     # github-mux's server.py and its PEP 723 lock. The served checkout keeps
