@@ -387,6 +387,10 @@
         vm-claude-pane  = mkLane ./tests/claude-pane.nix;
         vm-autodoro     = mkLane ./tests/autodoro.nix;
         vm-microvm      = mkLane ./tests/microvm.nix;
+        # research-agent egress broker, final state: one call MCP -> guest ->
+        # broker -> upstream and scraper, a guest with no key, a broker outage
+        # failing closed. In ci.yml's vm-minimal matrix.
+        vm-research-egress = mkLane ./tests/research-egress.nix;
         vm-listen-tools = mkLane ./tests/listen-tools.nix;
         vm-android-dev  = mkLane ./tests/android-dev.nix;
         vm-claude-egress = mkLane ./tests/claude-egress.nix;
