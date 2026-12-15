@@ -178,12 +178,30 @@ let
     ln -s ${meetilyLauncher}/bin/meetily $out/bin/meetily
   '';
 
+  # The hook's meeting framing: OBS shows the meeting's window (or the whole
+  # screen) before it records; see meetily-actuallyfree/obs-meeting-window.py.
+  # The build runs its tests, the window search on Xvfb included.
+  meetilyObsWindowPython = prev.python3.withPackages (ps: [ ps.obsws-python ps.xlib ]);
+  meetily-obs-window = prev.writeTextFile {
+    name = "meetily-obs-window";
+    destination = "/bin/meetily-obs-window";
+    executable = true;
+    text = "#!${meetilyObsWindowPython.interpreter} -I\n"
+      + builtins.readFile ./meetily-actuallyfree/obs-meeting-window.py;
+    checkPhase = ''
+      ${lib.getExe prev.xvfb-run} -a ${meetilyObsWindowPython.interpreter} -I \
+        ${./meetily-actuallyfree/obs-meeting-window-test.py} "$target"
+    '';
+    meta.mainProgram = "meetily-obs-window";
+  };
+
   # Video next to the audio: OBS records while Meetily records. A Meetily
   # lifecycle hook (start|stop), declared in home/meetily.nix; see
   # meetily-actuallyfree/obs-hook.sh. OBS comes from here, not from PATH.
   meetily-obs-hook = prev.writeShellApplication {
     name = "meetily-obs-hook";
     runtimeInputs = [
+      meetily-obs-window
       prev.obs-studio
       prev.obs-cmd
       prev.jq
@@ -207,6 +225,9 @@ let
       prev.obs-cmd
       prev.xvfb-run
       prev.dbus
+      prev.xterm
+      prev.xprop
+      prev.xwininfo
       prev.jq
       prev.procps
       prev.findutils

@@ -3,8 +3,11 @@
 # unparseable or the user's own WebSocket config, an unclean OBS shutdown, an
 # idle OBS of the user's, Custom Output (FFmpeg), a dead Meetily's leftover
 # recording, a meeting folder discarded while start waits, a password
-# obs-cmd cannot send, a paused meeting recording, no OBS, no meeting
-# folder. Packaged by overlays/meetily-actuallyfree.nix, which prepends
+# obs-cmd cannot send, a paused meeting recording, a Google Meet window
+# framed in the Meetily meeting scene (the whole screen without one), no
+# OBS, no meeting folder. Before case P, OBS has no window capture (Xvfb runs
+# no window manager), so the hook warns about the scene and records what OBS
+# shows. Packaged by overlays/meetily-actuallyfree.nix, which prepends
 # OBS_HOOK (meetily-obs-hook) and OBS (the obs the hook launches) to this
 # file.
 #
@@ -243,6 +246,49 @@ if [[ "${1:-}" == __display ]]; then
   t "O OBS stopped recording" inactive O
   t "O video file in meeting/video" test -n "$(find "$R/O/meeting/video" -type f -size +0 2>/dev/null)"
   stop_obs O
+
+  echo "== P: a Google Meet window: OBS records it in the Meetily meeting scene; with none, the screen"
+  setup P
+  xterm -T "Meet - abc-defg-hij" -e sleep 600 &
+  xtP=$!
+  widP=
+  for _ in $(seq 40); do
+    widP=$(xwininfo -name "Meet - abc-defg-hij" 2>/dev/null | sed -n 's/.*Window id: \(0x[0-9a-f]*\).*/\1/p')
+    [[ -n "$widP" ]] && break
+    sleep 0.25
+  done
+  t "P setup: the Meet window is up" test -n "$widP"
+  # What a window manager sets (Xvfb runs none): OBS's window capture loads
+  # only with _NET_SUPPORTING_WM_CHECK, and lists windows from _NET_CLIENT_LIST.
+  xprop -id "$widP" -f _NET_SUPPORTING_WM_CHECK 32c -set _NET_SUPPORTING_WM_CHECK "$((widP))"
+  xprop -root -f _NET_SUPPORTING_WM_CHECK 32c -set _NET_SUPPORTING_WM_CHECK "$((widP))"
+  xprop -root -f _NET_CLIENT_LIST 32c -set _NET_CLIENT_LIST "$((widP))"
+  collP() { find "$R/P/config/obs-studio/basic/scenes" -name '*.json' | head -1; }
+  itemP() { # itemP SOURCE JQ-TEST: on the item in "Meetily meeting" of the collection OBS saved on quit
+    jq -e --arg s "$1" ".sources[] | select(.name == \"Meetily meeting\") | .settings.items[] | select(.name == \$s) | $2" "$(collP)" >/dev/null
+  }
+  t "P start exits 0" hook P start
+  t "P start names the meeting window" grep -q "OBS records the meeting window $((widP))" "$R/P/start.out"
+  t "P OBS's program scene is Meetily meeting" test "$(OBS_WEBSOCKET_URL=$(url P) obs-cmd scene current)" = "Current scene: Meetily meeting"
+  t "P OBS is recording" active P
+  sleep 2
+  t "P stop exits 0" hook P stop
+  t "P video file in meeting/video" test -n "$(find "$R/P/meeting/video" -type f -size +0 2>/dev/null)"
+  stop_obs P
+  t "P capture_window: the window's decimal id, no title or class" \
+    test "$(jq -c '.sources[] | select(.name == "Meetily meeting window") | .settings.capture_window' "$(collP)")" = "\"$((widP))\\r\\n\\r\\n\""
+  t "P the window item is shown, fitted to the canvas (OBS_BOUNDS_SCALE_INNER)" itemP "Meetily meeting window" '.visible == true and .bounds_type == 2 and .bounds.x > 0'
+  t "P the screen item is hidden" itemP "Meetily screen" '.visible == false'
+  xprop -root -remove _NET_CLIENT_LIST
+  mkdir -p "$R/P/m2"
+  t "P no meeting window: start exits 0" hook P start "$R/P/m2"
+  t "P no meeting window: start says it records the whole screen" grep -q "whole screen" "$R/P/start.out"
+  sleep 2
+  t "P no meeting window: stop exits 0" hook P stop "$R/P/m2"
+  stop_obs P
+  t "P no meeting window: the screen item is shown, fitted" itemP "Meetily screen" '.visible == true and .bounds_type == 2'
+  t "P no meeting window: the window item is hidden" itemP "Meetily meeting window" '.visible == false'
+  kill "$xtP"
 
   echo "== F: stop with no OBS running"
   setup F

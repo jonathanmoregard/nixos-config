@@ -25,6 +25,11 @@
 #   meeting: OBS's own recordings go to the last meeting's video/ folder
 #   until the user picks another (Settings > Output), and the next meeting
 #   stops such a recording as an earlier meeting's.
+#   Before the recording starts, meetily-obs-window (obs-meeting-window.py)
+#   switches OBS to its "Meetily meeting" scene showing the meeting's window
+#   (Google Meet, Zoom), or the whole screen when it finds none; the scene
+#   stays selected afterwards. If that fails, the hook says so in one line and
+#   records whatever OBS shows: a meeting's video matters more than its framing.
 # stop: stops OBS's recording if it is recording into this meeting's folder.
 #
 # Errors exit non-zero with one line on stderr; Meetily logs it and notifies.
@@ -167,6 +172,12 @@ case "${1:-}" in
     folder=$(record_directory)
     if [[ "$folder" != "$video_dir" ]]; then
       die "OBS records into a folder of its own (Settings > Output > Recording, Type: Custom Output (FFmpeg)); this meeting gets no video. Use the Standard type."
+    fi
+    # It reads OBS's address and password from OBS_WEBSOCKET_URL, as obs-cmd does.
+    if scene=$(meetily-obs-window 2>&1); then
+      echo "$scene"
+    else
+      echo "Warning: ${scene//$'\n'/ } Recording what OBS shows."
     fi
     obs-cmd recording start >/dev/null || die "OBS did not start recording."
     wait_recording true ||
