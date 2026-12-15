@@ -19,6 +19,27 @@
 
   config.home.packages = [ config.meetily.package ];
 
+  # Video next to the audio: OBS records into the meeting folder's video/
+  # while Meetily records (launched minimised if it isn't running). Meetily's
+  # lifecycle hooks read hooks.json from its data folder, next to
+  # meeting_detection.json, on every event. Start may wait up to 30 s for a
+  # launched OBS; see overlays/meetily-actuallyfree/obs-hook.sh. The file is
+  # pkgs.meetily-obs-hooks-json, the one the smoke test runs the app on.
+  # `nix run .#meetily-obs-hook-test` checks the hook itself against a real
+  # OBS (the user's own recording left alone, a dead Meetily's leftover
+  # recording stopped, ...).
+  #
+  # One-time setup: open OBS once and finish or skip its setup wizard. Until
+  # then the start hook fails loudly (the wizard holds recording back). No
+  # source to add: the hook records its own "Meetily meeting" scene, the
+  # meeting's window or the whole screen (obs-meeting-window.py).
+  #
+  # The hook leaves OBS's recording folder set to the meeting's video/: OBS's
+  # own recordings go to the last meeting's video/ folder until you pick
+  # another in OBS (Settings > Output), and the next meeting's start stops
+  # such a recording as one an earlier Meetily left running.
+  config.xdg.dataFile."Meetily/hooks.json".source = pkgs.meetily-obs-hooks-json;
+
   config.systemd.user.services.meetily = {
     Unit = {
       Description = "Meetily meeting transcription";

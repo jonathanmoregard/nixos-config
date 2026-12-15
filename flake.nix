@@ -798,7 +798,9 @@
       inherit (pkgsLinux) mcp-server-reddit ha-mcp-unwrapped github-mux;
       # `nix run .#meetily-actuallyfree-smoke` — Meetily end-to-end check
       # (detection → consent prompt → recording) in a throwaway profile.
-      inherit (pkgsLinux) meetily-actuallyfree meetily-actuallyfree-smoke;
+      # `nix run .#meetily-obs-hook-test` — the OBS video hook, case by case,
+      # against a real OBS in throwaway profiles.
+      inherit (pkgsLinux) meetily-actuallyfree meetily-actuallyfree-smoke meetily-obs-hook-test;
       # `nix run .#security-static [-- --self-test]` — fast offline security
       # scanners, pinned via flake.lock. CI job `security-static`.
       security-static = pkgsLinux.writeShellApplication {
