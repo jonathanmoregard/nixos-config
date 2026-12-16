@@ -379,7 +379,9 @@ let
 
   # Unattended scheduled jobs: systemd user timers, formerly the declared
   # user crontab. Times are Europe/Stockholm wall clock (the crontab's
-  # CRON_TZ); Persistent catches a tick missed while suspended. Every job is
+  # CRON_TZ). Unlike cron, a missed tick runs late instead of not at all: one
+  # missed while suspended runs on resume (systemd.timer(5)), and Persistent
+  # does the same for one missed while powered off. Every job is
   # unattended, so any `claude` it spawns is a machine session that
   # session-reflect skips: CLAUDE_PIPELINE_INTERNAL=1 is set on all of them.
   #
