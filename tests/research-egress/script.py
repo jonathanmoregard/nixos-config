@@ -207,5 +207,8 @@ with subtest("broker started again: the next call is served"):
     if not r.get("done"):
         diag(r["id"])
     assert r.get("rc") == 0 and r.get("done") and r.get("mode") == "broker", f"the call after the restart: {r}"
+    verdicts = {s: v for s, v, _ in r.get("results") or []}
+    assert all(verdicts.get(s) == "ok" for s in ("exa_search", "render_result")), \
+        f"the broker must serve tools after the restart, not just registration: {verdicts}"
     assert not canary_hits(), f"the canary host was reached: {canary_hits()}"
     no_key_in_guest("back")
