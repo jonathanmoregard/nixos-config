@@ -35,8 +35,7 @@
 let
   unitFailure = import ../lib/unit-failure.nix { inherit pkgs; };
   failureRecord = unitFailure.user {
-    summary = "SOTA-watch failed. Likely: Claude usage limit, invalid /run/agenix/claude-token (regenerate: claude setup-token), research-agent MCP down, or sheet fetch failure.";
-    inspect = "journalctl --user -u 'sota-watch*'; tail ~/.local/share/sota-watch/run.log ~/.local/share/sota-watch/refresh-roster.log";
+    summary = "SOTA-watch failed. Likely: Claude usage limit, invalid /run/agenix/claude-token (regenerate: claude setup-token), research-agent MCP down, or sheet fetch failure. Logs: ~/.local/share/sota-watch/run.log, refresh-roster.log.";
     quietOffline = true;
   };
 

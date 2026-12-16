@@ -252,7 +252,6 @@ in
       ExecStopPost = [
         (unitFailure.user {
           summary = "aggregator all-sources ingest failed. Likely: GitHub App host token missing or stale (systemctl --user start gh-token.service), no usable CA bundle, or a run that ended with errors (exit 3).";
-          inspect = "journalctl --user -u aggregator-ingest.service -n 200";
           quietOffline = true;
         })
       ];

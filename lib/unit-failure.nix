@@ -20,7 +20,11 @@
 # summary        one line for the record and the toast: what failed, likely why.
 # summaryCommand argv printing the summary instead, run as root for system
 #                units, after the run (security-batch: the run's own verdict).
-# inspect        where to look; defaults to the unit's journal.
+# inspect        system units: where to look; defaults to the unit's journal.
+#                User units take no inspect: their record is user-writable, so
+#                the SessionStart hook (unit-failure-health.py) never shows a
+#                user record's inspect and points at the unit's journal itself.
+#                Name a user unit's own log or outcome file in its summary.
 # toast          user units: false when the unit raises its own toast.
 { pkgs }:
 let
@@ -30,13 +34,15 @@ let
 
   bin = pkgs.writeShellApplication {
     name = "unit-failure";
-    runtimeInputs = [ pkgs.coreutils pkgs.jq pkgs.libnotify networkOnline ];
+    runtimeInputs = [ pkgs.coreutils pkgs.inotify-tools pkgs.jq pkgs.libnotify networkOnline ];
     text = import ./script.nix ./unit-failure.sh { inherit systemDir; };
   };
 
   exec = mode: { summary ? null, summaryCommand ? null, inspect ? null, toast ? true, quietOffline ? false }:
     assert lib.assertMsg ((summary == null) != (summaryCommand == null))
       "unit-failure: give exactly one of summary and summaryCommand";
+    assert lib.assertMsg (mode == "system" || inspect == null)
+      "unit-failure: a user record's inspect never reaches Claude; name the unit's log or outcome file in its summary";
     let
       spec = pkgs.writeText "unit-failure-spec.json" (builtins.toJSON (
         lib.filterAttrs (_: v: v != null) { inherit summary summaryCommand inspect toast quietOffline; }

@@ -3,11 +3,16 @@
 #
 #   unit-failure record system|user NAME SPEC
 #       ExecStopPost=+ of unit NAME. SERVICE_RESULT/EXIT_STATUS/INVOCATION_ID
-#       come from systemd. A run that exited 0 clears the record; a skip
-#       (SuccessExitStatus) or a stop mid-run proves nothing and leaves it;
-#       anything else writes it.
-#   unit-failure toast-new
-#       User session: toast each system record not toasted yet.
+#       come from systemd. A run that exited 0 clears the record. A run that
+#       proves nothing leaves it as it was: a skip (SuccessExitStatus,
+#       ExecCondition) or a stop mid-run (shutdown, logout, deploy restart),
+#       seen as the run ending on one of systemd's clean-exit signals
+#       (systemd.exec(5): HUP INT TERM PIPE), raw or as a shell's 128+n.
+#       Anything else, a TimeoutStartSec kill (result=timeout) included,
+#       writes it.
+#   unit-failure toast-watch
+#       User session: toast each system record not toasted yet, now and
+#       after every later change to the record directory.
 #
 # Record (read by ~/.claude/hooks/unit-failure-health.py at SessionStart):
 # unit, result, exit_status, invocation_id, failed_at, summary, inspect.
@@ -34,12 +39,13 @@ record() {
   local unit="$name.service" rec="$dir/$name.json"
   local result="${SERVICE_RESULT:-unknown}" status="${EXIT_STATUS:-unknown}"
 
-  if [ "$result" = success ]; then
-    if [ "$status" = 0 ]; then
-      rm -f -- "$rec"
-    fi
-    return 0
-  fi
+  case "$result:$status" in
+    success:0) rm -f -- "$rec"; return 0 ;;
+    success:* | exec-condition:*) return 0 ;;
+    signal:HUP | signal:INT | signal:TERM | signal:PIPE | exit-code:129 | exit-code:130 | exit-code:141 | exit-code:143)
+      echo "$unit stopped mid-run (result=$result status=$status); record left as it was"
+      return 0 ;;
+  esac
 
   local summary inspect
   if [ "$(jq -r 'has("summaryCommand")' "$spec")" = true ]; then
@@ -100,8 +106,22 @@ toast_new() {
   done
 }
 
+# One watch held across every scan, not a path unit: a path unit drops its
+# watch while the service it started runs, so a record renamed in during a
+# scan was never toasted, and a burst of changes hit the service's start
+# limit, which stopped the path unit for the rest of the session. The kernel
+# queues what lands during a scan; the first scan runs once the watch is up.
+toast_watch() {
+  local line
+  while IFS= read -r line; do
+    [ "$line" = "Setting up watches." ] || toast_new
+  done < <(inotifywait -m -e moved_to -e close_write --format %f @systemDir@ 2>&1)
+  echo "unit-failure: watch on @systemDir@ ended"
+  return 1
+}
+
 case "${1:-}" in
   record) shift; [ "$#" -eq 3 ] || { echo "usage: unit-failure record system|user NAME SPEC" >&2; exit 64; }; record "$@" ;;
-  toast-new) toast_new ;;
-  *) echo "usage: unit-failure record system|user NAME SPEC | toast-new" >&2; exit 64 ;;
+  toast-watch) toast_watch ;;
+  *) echo "usage: unit-failure record system|user NAME SPEC | toast-watch" >&2; exit 64 ;;
 esac

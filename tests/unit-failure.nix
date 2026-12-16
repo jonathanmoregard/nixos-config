@@ -5,12 +5,17 @@
 #   system unit exits non-zero  → /var/lib/unit-failures/<unit>.json, root-owned
 #                                 0644 in a 0755 dir, this run's invocation id,
 #                                 the helper's summary, no temp file left
-#   SuccessExitStatus           → record left as it was (proves nothing)
-#   stopped while activating    → recorded (systemd fails the oneshot with
-#                                 result=signal, as OnFailure= saw it too)
+#   SuccessExitStatus,          → record left as it was (proves nothing)
+#     ExecCondition skip
+#   stopped while activating    → record left as it was: systemd fails the
+#     (SIGTERM, or trapped and    oneshot with result=signal, but a shutdown,
+#     exit 143)                   logout or deploy restart is no verdict
+#   TimeoutStartSec kill        → recorded (result=timeout)
 #   system unit exits 0         → record cleared
 #   system record written       → the user session toasts it once, not again
-#                                 on a later directory change
+#                                 on a later directory change, and not lost
+#                                 when it lands while the toaster is busy or
+#                                 down (toasted on its next start)
 #   user unit exits non-zero    → ~/.local/state/claude-unit-failures/<unit>.json,
 #     (sandboxed home)            0600 in a 0700 dir, in the REAL home; offline
 #                                 toast suppressed when the helper asks for it
@@ -33,6 +38,7 @@ in
         serviceConfig = {
           Type = "oneshot";
           User = "jonathan";
+          ExecCondition = "/bin/sh -c 'test ! -e /run/uf-skip'";
           ExecStart = "/etc/uf-probe";
           SuccessExitStatus = [ 75 ];
           ExecStopPost = [ (unitFailure.system { summary = "Probe failed; likely: the test told it to."; }) ];
@@ -47,7 +53,6 @@ in
           ExecStopPost = [
             (unitFailure.user {
               summary = "User probe failed.";
-              inspect = "journalctl --user -u uf-user-probe.service";
               quietOffline = true;
             })
           ];
@@ -83,7 +88,7 @@ in
 
     m.wait_for_unit("multi-user.target")
     m.wait_for_unit("default.target", "jonathan")
-    m.wait_until_succeeds(as_user("systemctl --user is-active unit-failure-toast.path"))
+    m.wait_until_succeeds(as_user("systemctl --user is-active unit-failure-toast.service"))
 
     # ── system: a clean run records nothing ──
     probe("exit 0")
@@ -121,12 +126,35 @@ in
     m.succeed("systemctl start uf-probe.service")
     assert json.loads(m.succeed(f"cat {record}"))["invocation_id"] == invocation
 
+    # ── system: an ExecCondition skip leaves it ──
+    m.succeed("touch /run/uf-skip")
+    m.execute("systemctl start uf-probe.service")
+    m.succeed("rm /run/uf-skip")
+    print("[diag] skip: " + m.succeed("journalctl -u uf-probe.service --no-pager | tail -3"))
+    assert json.loads(m.succeed(f"cat {record}"))["invocation_id"] == invocation
+
+    # ── system: a stop mid-run (shutdown, logout, deploy restart) leaves it,
+    #    whether the run dies of the SIGTERM or traps it and exits 143 ──
+    for body in ["exec sleep 600", "trap \"exit 143\" TERM; sleep 600 & wait"]:
+        probe(body)
+        m.succeed("systemctl start --no-block uf-probe.service")
+        # Running its body: the sleep exists only once any trap is set.
+        m.wait_until_succeeds("pgrep -x sleep")
+        m.succeed("systemctl stop uf-probe.service")
+        print("[diag] stop: " + m.succeed("journalctl -u uf-probe.service --no-pager | tail -3"))
+        assert json.loads(m.succeed(f"cat {record}"))["invocation_id"] == invocation, body
+
+    # ── system: a TimeoutStartSec kill is a failure ──
+    m.succeed(
+        "mkdir -p /run/systemd/system/uf-probe.service.d"
+        " && printf '[Service]\\nTimeoutStartSec=2\\n' > /run/systemd/system/uf-probe.service.d/timeout.conf"
+        " && systemctl daemon-reload"
+    )
     probe("exec sleep 600")
-    m.succeed("systemctl start --no-block uf-probe.service")
-    m.wait_until_succeeds("systemctl show -P ActiveState uf-probe.service | grep -qx activating")
-    m.succeed("systemctl stop uf-probe.service")
+    m.fail("systemctl start uf-probe.service")
+    m.succeed("rm -r /run/systemd/system/uf-probe.service.d && systemctl daemon-reload")
     rec = json.loads(m.succeed(f"cat {record}"))
-    assert rec["result"] == "signal" and rec["invocation_id"] != invocation, rec
+    assert rec["result"] == "timeout" and rec["invocation_id"] != invocation, rec
     wait_toasts(2)
 
     # The directory changed again (no new record): no further toast.
@@ -144,6 +172,30 @@ in
     m.fail("systemctl start uf-probe.service")
     m.succeed(f"test -e {record}")
     wait_toasts(3)
+
+    # ── a record that lands while the toaster is busy is toasted too ──
+    # A FIFO renamed in as a record holds the toaster in its read until the
+    # test writes to the FIFO through its other name, which changes nothing
+    # in the record directory.
+    hold, held = "/var/lib/uf-hold", "/var/lib/unit-failures/zz-hold.json"
+    m.succeed(f"mkfifo -m 0644 {hold} && ln {hold} {hold}.json && mv {hold}.json {held}")
+    m.wait_until_succeeds("pgrep -u jonathan -f zz-hold", timeout=30)
+    probe("exit 4")
+    m.fail("systemctl start uf-probe.service")
+    m.succeed(f"echo x > {hold}")
+    wait_toasts(4)
+    m.succeed(f"rm {held} && timeout 5 sh -c 'exec 3<>{hold}; echo x >&3; sleep 1'; rm {hold}")
+
+    # ── the toaster's first scan: a record written while it was down toasts
+    #    once when it starts; one already toasted does not toast again ──
+    m.succeed(as_user("systemctl --user stop unit-failure-toast.service"))
+    probe("exit 5")
+    m.fail("systemctl start uf-probe.service")
+    m.succeed(as_user("systemctl --user start unit-failure-toast.service"))
+    wait_toasts(5)
+    m.succeed(as_user("systemctl --user restart unit-failure-toast.service"))
+    m.sleep(3)
+    assert toasts() == 5, toasts()
 
     # ── a record write that fails leaves no temp file and no record ──
     m.succeed(f"rm -f {record}")

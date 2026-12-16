@@ -39,8 +39,8 @@
 #      skipped run without a human relaying it. A file left with
 #      `finished_at: null` means the wrapper died mid-run (killed by
 #      TimeoutStartSec, OOM, reboot) — also a signal.
-#   2. The shared failure record (lib/unit-failure.nix), naming the unit,
-#      log and outcome file to inspect (tests/base.nix asserts it).
+#   2. The shared failure record (lib/unit-failure.nix), whose summary
+#      names the log and outcome file (tests/base.nix asserts it).
 #   3. `notify-send -u critical`, best-effort — no notification daemon
 #      (VM, bare TTY) must not turn the recorder red, but the fallback is
 #      logged so it is diagnosable.
@@ -95,8 +95,7 @@ in
       TimeoutStartSec = "15min";
       ExecStopPost = [
         (unitFailure.user {
-          summary = "ai-router ranking updater failed.";
-          inspect = "journalctl --user -u ai-router-ranking; tail ~/.local/share/ai-router/ranking.log; cat ~/.local/state/ai-router/ranking.last-run.json";
+          summary = "ai-router ranking updater failed. Log: ~/.local/share/ai-router/ranking.log; outcome: ~/.local/state/ai-router/ranking.last-run.json.";
         })
       ];
     };

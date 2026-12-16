@@ -311,7 +311,6 @@ in
       ExecStopPost = [
         (unitFailure.user {
           summary = "aggregator recall detector failed or found recall unhealthy; its verdict is in the unit journal.";
-          inspect = "journalctl --user -u aggregator-schema-health.service -n 100";
           toast = false;
         })
       ];

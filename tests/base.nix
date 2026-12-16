@@ -2837,6 +2837,8 @@ in
     sota_record = user_failure_record("sota-watch")
     assert sota_record["exit_status"] == "1", sota_record
     assert "Likely: Claude usage limit" in sota_record["summary"], sota_record
+    # A user record's inspect never reaches Claude; the summary carries the logs.
+    assert "~/.local/share/sota-watch/run.log" in sota_record["summary"], sota_record
     # Leave the VM state clean for any later lane: drop the fake runner
     # (as root — jonathan can't write under /home/jonathan/Repos here)
     # and clear the deliberately-failed unit.
@@ -2935,6 +2937,7 @@ in
         f"forced failure must still record finished_at: {outcome}"
     ranking_record = user_failure_record("ai-router-ranking")
     assert "ai-router ranking updater failed" in ranking_record["summary"], ranking_record
+    assert "~/.local/state/ai-router/ranking.last-run.json" in ranking_record["summary"], ranking_record
     # Leave the VM clean for later lanes: drop the planted updater and
     # clear the deliberately-failed unit.
     workstation.succeed("rm -rf /home/jonathan/.claude/tools/ai-router")
@@ -2990,6 +2993,7 @@ in
         f"drain PATH lacks the user's launcher dirs:\n{backfill_log}"
     backfill_record = user_failure_record("session-reflect-backfill")
     assert "Reflection backfill drain failed" in backfill_record["summary"], backfill_record
+    assert "~/.claude/reflections/backfill/last-run.json" in backfill_record["summary"], backfill_record
     # Remove the PARENT too, not just the planted script's directory: the
     # claude-runtime-mounts block far below asserts the projection takes
     # ~/.claude/skills over, and an empty directory left here blocks it exactly

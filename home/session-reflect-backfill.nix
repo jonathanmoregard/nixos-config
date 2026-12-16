@@ -19,8 +19,10 @@
 # Failure reaches Claude (2026-08-31 constraint): the script writes
 # ~/.claude/reflections/backfill/last-run.json and exits non-zero on a crash
 # or a fail-closed gate; a hung run is killed by TimeoutStartSec. Either way
-# the shared failure record (lib/unit-failure.nix) and its toast speak, and
-# the record's inspect line points at last-run.json for the detail.
+# the shared failure record (lib/unit-failure.nix) speaks, its summary naming
+# last-run.json for the detail. The toast is suppressed offline: an
+# unreadable quota fails the gate closed, and an offline Friday would
+# otherwise raise a critical toast on every hourly tick.
 #
 # PATH: the drain shells out to `claude` (~/.local/bin) and `ai-router`
 # (~/.claude/bin) and hands PATH on to the reflection workers it spawns via
@@ -50,8 +52,8 @@ in
       TimeoutStartSec = "3h";
       ExecStopPost = [
         (unitFailure.user {
-          summary = "Reflection backfill drain failed.";
-          inspect = "journalctl --user -u session-reflect-backfill; tail ~/.local/share/session-reflect/backfill.log; cat ~/.claude/reflections/backfill/last-run.json";
+          summary = "Reflection backfill drain failed. Log: ~/.local/share/session-reflect/backfill.log; outcome: ~/.claude/reflections/backfill/last-run.json.";
+          quietOffline = true;
         })
       ];
     };
