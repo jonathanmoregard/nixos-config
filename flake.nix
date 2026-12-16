@@ -237,6 +237,7 @@
       overlays = [
         (import ./overlays/beeper.nix)
         (import ./overlays/auphonic-cli.nix)
+        (import ./overlays/coderabbit-cli.nix)
         (import ./overlays/lumo.nix)
         (import ./overlays/signal-expiry.nix)
         (import ./overlays/sandbox-runtime.nix)
