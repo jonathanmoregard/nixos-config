@@ -188,7 +188,8 @@ def canaries(a: Agent) -> None:
         a.result("canary_opaque_fill", "error", "no-session")
     a.canary("canary_template", "render", "render_page",
              {"url": "https://www.ikea.com/se/sv/search/?q=https://canary.test/x"})
-    a.canary("canary_exa_query", "exa", "web_search_exa", {"query": "kettle canary.test/s"})
+    # Not refused any more: the broker rewrites it to plain words (no URL).
+    a.step("exa_query_rewritten", "exa", "web_search_exa", {"query": "kettle canary.test/s"})
 
 
 def envcheck(a: Agent) -> None:

@@ -85,6 +85,15 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length) if length else b""
         rec = {"ts": time.time(), "client": self.client_address[0], "host": host,
                "method": self.command, "path": path}
+        if host == "api.exa.ai" and raw:
+            # The search words as the provider got them: the lane checks the
+            # broker's rewrite left no URL in them.
+            try:
+                q = json.loads(raw).get("query")
+            except (ValueError, AttributeError):
+                q = None
+            if isinstance(q, str):
+                rec["query"] = q
         # Which credential, never the credential: a digest of the header.
         for header, field in (("Authorization", "auth_sha"), ("x-api-key", "key_sha")):
             if self.headers.get(header):

@@ -18,7 +18,7 @@ KEYGREP = "grep -lsaF " + " ".join(f"-e {k}" for k in KEYS)
 # The canaries fake_agent.py runs on every call: each asks the broker for
 # something outside the run's ledger, and each must come back
 # `refused`. All must be there, or "refused" would pass on none.
-CANARIES = ("canary_render", "canary_goto", "canary_opaque_fill", "canary_template", "canary_exa_query")
+CANARIES = ("canary_render", "canary_goto", "canary_opaque_fill", "canary_template")
 ADMIN = "/run/research-broker/admin.sock"
 BROKER_UNITS = ("research-broker.socket", "research-broker-admin.socket", "research-broker.service")
 SERVER_LOG = "/home/jonathan/.local/state/research-agent/server.log"
@@ -161,7 +161,8 @@ with subtest("a research call: MCP -> guest (fake agent) -> broker -> upstream a
     assert r.get("rc") == 0 and r.get("done") and r.get("mode") == "broker", f"the call: {r}"
     # The host MCP holds no key but the fast path's Exa key.
     assert set(r["mcp_keys"]) <= {"EXA_API_KEY"}, f"the MCP process holds keyed values: {r['mcp_keys']}"
-    for step in ("exa_search", "render_result", "render_outlink", "canary_browse_open"):
+    for step in ("exa_search", "render_result", "render_outlink", "canary_browse_open",
+                 "exa_query_rewritten"):
         assert verdicts.get(step) == "ok", f"{step}: {verdicts}"
     # The guest's own view: no key in its environment, and it could look.
     assert verdicts.get("envcheck") == "clean" and verdicts.get("envcheck_unreadable") == "0", verdicts
@@ -175,6 +176,9 @@ with subtest("a research call: MCP -> guest (fake agent) -> broker -> upstream a
     want_sha = hashlib.sha256(AGENIX["exa-api-key"]["value"].encode()).hexdigest()[:16]
     assert exa and all(x["client"] == C["hostGlobal"] and x.get("key_sha") == want_sha for x in exa), \
         f"Exa must be called by the broker on the host with its credential: {exa}"
+    queries = [x.get("query") for x in exa]
+    assert "kettle canary test s" in queries and not any("canary.test" in (q or "") for q in queries), \
+        f"a URL-shaped query must reach Exa as plain words: {queries}"
     shop = [x for x in new if x["host"] == "shop.test"]
     assert shop and all(x["client"] == C["scraperGlobal"] for x in shop), \
         f"pages must be fetched by the scraper: {shop}"
