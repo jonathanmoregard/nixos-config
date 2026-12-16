@@ -48,6 +48,9 @@ in
       klaffat-app-runner = served "klaffat-app-runner" 1900000;
       agent_e2e_broker = served "agent-e2e-broker" 3900000;
       jobs_broker = served "jobs-broker" 600000;
+      # The ARTL close-out review: git read in a bwrap jail, then the advisor
+      # claude run, outside the Bash sandbox (claude-config PR 153).
+      artl_broker = served "artl-broker" 2700000;
       # Opens long text (commands, message drafts) in Xed as an unsaved
       # document. TypeScript run directly: needs node >= 22.18.
       xed_draft = {
@@ -60,12 +63,6 @@ in
       flash_broker = {
         command = "${pkgs.nodejs_22}/bin/node";
         args = [ "${runtime}/mcps/flash-broker/server.mts" ];
-      };
-      # Asks CodeRabbit to review a PR head. The relay holds nothing: the
-      # broker runs as `coderabbit` behind a socket (modules/nixos/coderabbit-broker).
-      coderabbit_broker = lib.mkIf config.services.coderabbitBroker.serving {
-        command = "${import ./coderabbit-broker/relay.nix { inherit pkgs; }}/bin/coderabbit-broker-mcp";
-        timeout = 180000;
       };
     };
 
