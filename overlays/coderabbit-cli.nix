@@ -22,8 +22,10 @@ in
       hash = "sha256-w613sEVx50rnZkm72GH7X3SgFn9Wc2Xzn/E/ffCcDi0="; # pragma: allowlist secret
     };
 
-    nativeBuildInputs = [ prev.unzip prev.autoPatchelfHook ];
-    buildInputs = [ prev.libsecret ];
+    # autoPatchelf only sets the interpreter: this binary needs nothing else.
+    # libsecret-1.so.0 is dlopen'd, and rewriting RUNPATH corrupts the Bun
+    # payload appended to the ELF (segfault), so it comes from the wrapper.
+    nativeBuildInputs = [ prev.unzip prev.autoPatchelfHook prev.makeWrapper ];
 
     unpackPhase = "unzip $src";
     # Stripping corrupts the Bun runtime's embedded payload.
@@ -31,9 +33,19 @@ in
 
     installPhase = ''
       runHook preInstall
-      install -Dm755 coderabbit $out/bin/coderabbit
+      install -Dm755 coderabbit $out/libexec/coderabbit
+      makeWrapper $out/libexec/coderabbit $out/bin/coderabbit \
+        --prefix LD_LIBRARY_PATH : ${prev.lib.makeLibraryPath [ prev.libsecret ]}
       ln -s $out/bin/coderabbit $out/bin/cr
       runHook postInstall
+    '';
+
+    doInstallCheck = true;
+    installCheckPhase = ''
+      runHook preInstallCheck
+      HOME=$TMPDIR $out/bin/coderabbit --version | grep -qx '${version}'
+      grep -q '${prev.libsecret}/lib' $out/bin/coderabbit
+      runHook postInstallCheck
     '';
 
     meta = with prev.lib; {
