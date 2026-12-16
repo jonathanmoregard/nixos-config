@@ -59,9 +59,6 @@ in
     nodejs_22
     pnpm
     gitleaks
-    # Credential pass of the permission-ledger aggregator and the proposal
-    # intake gate (~/.claude); both fail open ("unavailable") without it.
-    detect-secrets
     # `gh` here is the App-token wrapper (home/gh-host-token.nix), not pkgs.gh:
     # it shadows /run/current-system/sw/bin/gh and fails closed without a
     # fresh host token.
