@@ -17,10 +17,10 @@
 # dellan until the ~/.claude PR merges — log "skipping", exit 0.
 #
 # Failure reaches Claude (2026-08-31 constraint): the script writes
-# ~/.claude/reflections/backfill/last-run.json and the ~/.claude SessionStart
-# hook `reflect-backfill-health.py` speaks on a crash, a fail-closed gate or a
-# hung run. This unit adds the shared failure record (lib/unit-failure.nix)
-# and a best-effort toast.
+# ~/.claude/reflections/backfill/last-run.json and exits non-zero on a crash
+# or a fail-closed gate; a hung run is killed by TimeoutStartSec. Either way
+# the shared failure record (lib/unit-failure.nix) and its toast speak, and
+# the record's inspect line points at last-run.json for the detail.
 #
 # PATH: the drain shells out to `claude` (~/.local/bin) and `ai-router`
 # (~/.claude/bin) and hands PATH on to the reflection workers it spawns via
@@ -46,8 +46,7 @@ in
       # memory; these keep its own processes behind interactive work.
       Nice = 19;
       IOSchedulingClass = "idle";
-      # Backstop for a hang. The script records a crash itself; a kill here
-      # leaves last-run.json at `started`, which the health hook reports.
+      # Backstop for a hang: the kill fails the unit, which writes the record.
       TimeoutStartSec = "3h";
       ExecStopPost = [
         (unitFailure.user {
