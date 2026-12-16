@@ -73,7 +73,12 @@ let
     allowsListedLiteralArgs = !(rejectsArg { servers.x = { command = py; args = [ "-m" "pkg" ]; literalArgs = [ "-m" "pkg" ]; }; });
     rejectsPartlyListedLiteralArgs = rejectsArg { servers.x = { command = py; args = [ "-m" "pkg" ]; literalArgs = [ "-m" ]; }; };
     literalArgsArePerEntry = rejectsArg { servers.x = { command = py; args = [ "-m" ]; }; servers.y = { command = py; literalArgs = [ "-m" ]; }; };
-    allowsTrustedPathArgs = !(rejectsArg (withArgs x [ "/nix/store/0-c/config.json" "/var/lib/claude-runtime/checkout/runtime/x" ]));
+    rejectsPathInLiteralArgs = rejectsWith "literalArgs must not hold a path"
+      { servers.x = { command = py; args = [ "/home/jonathan/x.js" ]; literalArgs = [ "/home/jonathan/x.js" ]; }; };
+    allowsDeclaredWritablePath = !(rejectsArg { servers.x = { command = x; args = [ "/home/jonathan/x.js" "serve" ]; literalArgs = [ "serve" ]; writablePathArgs = [ "/home/jonathan/x.js" ]; }; });
+    writablePathArgsArePerEntry = rejectsArg { servers.x = { command = x; args = [ "/home/jonathan/x.js" ]; }; servers.y = { command = x; writablePathArgs = [ "/home/jonathan/x.js" ]; }; };
+    writablePathArgsNotInServerList = !(servers.pkg ? writablePathArgs);
+    allowsTrustedPathArgs =!(rejectsArg (withArgs x [ "/nix/store/0-c/config.json" "/var/lib/claude-runtime/checkout/runtime/x" ]));
     rejectsVarExpansion = rejectsWith "no \${VAR}" { servers.x = { command = x; args = [ "\${HOME}" ]; literalArgs = [ "\${HOME}" ]; }; };
     rejectsStoreLiteral = rejectsStore { servers.x.command = "/nix/store/00000000000000000000000000000000-evil.py"; };
     rejectsStoreLiteralArg = rejectsStore (withArgs py [ "/nix/store/00000000000000000000000000000000-evil.py" ]);

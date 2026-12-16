@@ -5,8 +5,10 @@
 # boundary: an unsandboxed agent running as the user can still run a binary
 # itself or start claude without this policy (design: Fable, 2026-11-21).
 # Rule: every argv element after the command is an absolute trusted-prefix path
-# without "..", or appears verbatim in that entry's literalArgs. Env is not
-# compared by the managed allowlist, so it is out of scope.
+# without "..", appears verbatim in that entry's literalArgs (never a path), or
+# appears verbatim in its writablePathArgs: a named, deliberate exception for an
+# agent-writable path. Env is not compared by the managed allowlist, so it is
+# out of scope.
 # Reviewers: don't report new argv forms; report only a concrete input that
 # satisfies this rule and still loads untrusted code (e.g. a trusted-prefix path
 # the agent can write).
@@ -53,7 +55,7 @@ let
       { inherit (s) type url; };
 
   badArgs = lib.concatLists (lib.mapAttrsToList
-    (name: s: map (e: "${name}: ${e}") (lib.filter (e: !(trusted e || lib.elem e s.literalArgs)) s.args))
+    (name: s: map (e: "${name}: ${e}") (lib.filter (e: !(trusted e || lib.elem e s.literalArgs || lib.elem e s.writablePathArgs)) s.args))
     stdio
     ++ map (c: map (e: "extraAllowedCommands: ${e}") (lib.filter (e: !trusted e) (lib.drop 1 c)))
       cfg.extraAllowedCommands);
@@ -70,7 +72,12 @@ let
       literalArgs = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Arguments allowed verbatim although they are not trusted-prefix paths, e.g. a flag or subcommand.";
+        description = "Arguments allowed verbatim although they are not trusted-prefix paths, e.g. a flag or subcommand. Never a path.";
+      };
+      writablePathArgs = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Agent-writable paths allowed verbatim as arguments. Each is a deliberate hole in the trusted-prefix rule.";
       };
       # Copied into ~/.claude.json only; the policy does not compare env and
       # the files under /etc are world-readable, so never put a secret here.
@@ -112,7 +119,11 @@ in
       }
       {
         assertion = badArgs == [ ];
-        message = "claude.mcp: every argument must be an absolute path under ${toString trustedPrefixes} or listed in literalArgs; offending: ${toString badArgs}";
+        message = "claude.mcp: every argument must be an absolute path under ${toString trustedPrefixes} or listed in literalArgs or writablePathArgs; offending: ${toString badArgs}";
+      }
+      {
+        assertion = lib.all (s: !(lib.any (lib.hasInfix "/") s.literalArgs)) (lib.attrValues stdio);
+        message = "claude.mcp: literalArgs must not hold a path; declare an agent-writable path in writablePathArgs";
       }
       {
         assertion = storeLiterals == [ ];
