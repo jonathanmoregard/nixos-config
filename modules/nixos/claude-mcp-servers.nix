@@ -55,12 +55,6 @@ in
         command = "${pkgs.nodejs_22}/bin/node";
         args = [ "${runtime}/mcps/flash-broker/server.mts" ];
       };
-      # Asks CodeRabbit to review a PR head. The relay holds nothing: the
-      # broker runs as `coderabbit` behind a socket (modules/nixos/coderabbit-broker).
-      coderabbit_broker = lib.mkIf config.services.coderabbitBroker.serving {
-        command = "${import ./coderabbit-broker/relay.nix { inherit pkgs; }}/bin/coderabbit-broker-mcp";
-        timeout = 180000;
-      };
     };
 
     extraAllowedCommands = [
