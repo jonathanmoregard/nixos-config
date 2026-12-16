@@ -152,6 +152,7 @@ in
     )
     probe("exec sleep 600")
     m.fail("systemctl start uf-probe.service")
+    # arftl-allow: destructive-rm — inside the test VM; removes only the drop-in made just above.
     m.succeed("rm -r /run/systemd/system/uf-probe.service.d && systemctl daemon-reload")
     rec = json.loads(m.succeed(f"cat {record}"))
     assert rec["result"] == "timeout" and rec["invocation_id"] != invocation, rec
