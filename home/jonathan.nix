@@ -84,9 +84,8 @@ in
     # Dev toolchains
     rustc
     cargo
-    # graphql-core: claude-config's coderabbit-* e2e gh stub parses GraphQL
-    # with it, and the agent-e2e broker's runs take this python3 off PATH.
-    (python3.withPackages (ps: [ ps.graphql-core ]))
+    # The agent-e2e broker's runs take this python3 off PATH.
+    python3
     uv
     # Editor: see home/vscodium.nix (package, extensions, settings, keys).
     # Intentionally NOT included (drift-scan 2026-04-19):
