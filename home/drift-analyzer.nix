@@ -31,33 +31,19 @@ let
     };
   };
 
-  failureNotifyScript = pkgs.writeShellApplication {
-    name = "nixos-drift-analyzer-failure-notify";
-    runtimeInputs = [ pkgs.libnotify ];
-    text = builtins.readFile ./nixos-drift-analyzer-failure-notify.sh;
-  };
+  unitFailure = import ../lib/unit-failure.nix { inherit pkgs; };
 in
 {
   home.packages = [ analyzerScript ];
 
   systemd.user.services = {
     nixos-drift-analyzer = {
-      Unit = {
-        Description = "Detect undeclared NixOS state drift";
-        OnFailure = [ "nixos-drift-analyzer-failure-notify.service" ];
-      };
+      Unit.Description = "Detect undeclared NixOS state drift";
       Service = {
         Type = "oneshot";
         ExecStart = "${analyzerScript}/bin/nixos-drift-analyzer";
         TimeoutStartSec = 120;
-      };
-    };
-
-    nixos-drift-analyzer-failure-notify = {
-      Unit.Description = "Notify when NixOS drift analysis fails";
-      Service = {
-        Type = "oneshot";
-        ExecStart = "${failureNotifyScript}/bin/nixos-drift-analyzer-failure-notify";
+        ExecStopPost = [ (unitFailure.user { summary = "NixOS drift analyzer failed; the last good report was kept."; }) ];
       };
     };
   };

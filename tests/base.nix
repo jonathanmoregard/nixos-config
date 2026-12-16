@@ -1406,7 +1406,22 @@ in
         f"cmp {fetch_success} {fetch_fixture}/success-before"
     )
 
-    # Prove rendered systemd failure edge, not only unit text.
+    # Prove the rendered failure record (lib/unit-failure.nix), not only
+    # unit text. A failing user unit writes it from its own ExecStopPost,
+    # before `systemctl --user start` returns, into the file the next Claude
+    # session reads.
+    import json as _uf_json
+
+    def user_failure_record(unit):
+        return _uf_json.loads(workstation.succeed(
+            f"cat /home/jonathan/.local/state/claude-unit-failures/{unit}.json"
+        ))
+
+    def no_user_failure_record(unit):
+        workstation.fail(
+            f"test -e /home/jonathan/.local/state/claude-unit-failures/{unit}.json"
+        )
+
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u); "
         "export XDG_RUNTIME_DIR; "
@@ -1417,12 +1432,9 @@ in
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user start nixos-config-fetch.service; true'"
     )
-    workstation.wait_until_succeeds(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "journalctl --user -u nixos-config-fetch-failure-notify.service --no-pager' "
-        "| grep -q 'NixOS config fetch failed'",
-        timeout=60,
-    )
+    fetch_record = user_failure_record("nixos-config-fetch")
+    assert fetch_record["unit"] == "nixos-config-fetch.service", fetch_record
+    assert "NixOS config fetch failed" in fetch_record["summary"], fetch_record
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u); "
         "export XDG_RUNTIME_DIR; "
@@ -1848,7 +1860,8 @@ in
     assert workstation.succeed(f"cat {drift_latest}") == "last-good\n"
     workstation.succeed(f"cmp {drift_success} {drift_fixture}/success-before")
 
-    # The real systemd edge must fire, not merely exist in rendered text.
+    # The real failure record must be written, not merely exist in rendered
+    # text, and the next clean run must clear it.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         f"systemctl --user set-environment NIXOS_DRIFT_NIX_ENV_BIN={drift_fixture}/nix-env-fail'"
@@ -1857,12 +1870,8 @@ in
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user start nixos-drift-analyzer.service; true'"
     )
-    workstation.wait_until_succeeds(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "journalctl --user -u nixos-drift-analyzer-failure-notify.service --no-pager' "
-        "| grep -q 'NixOS drift analyzer failed'",
-        timeout=60,
-    )
+    drift_record = user_failure_record("nixos-drift-analyzer")
+    assert "NixOS drift analyzer failed" in drift_record["summary"], drift_record
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u); "
         "export XDG_RUNTIME_DIR; "
@@ -1899,7 +1908,7 @@ in
     # Stopping the timer removes future triggers; stopping the service blocks
     # until an in-flight oneshot exits, so the fixture write below cannot be
     # overwritten afterwards. The service is deliberately NOT masked: the
-    # preceding block starts it on purpose to prove the OnFailure edge fires.
+    # preceding block starts it on purpose to prove the failure is recorded.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user stop nixos-drift-analyzer.timer "
@@ -2857,26 +2866,16 @@ in
         f"zram swap device missing from /proc/swaps:\n{swaps}"
 
     # Negative control BEFORE the failure lane: a clean guard-path run
-    # must NOT have tripped the OnFailure notify unit. Without this, the
-    # failure lane's journal grep below could pass vacuously if OnFailure
-    # were mis-wired to fire on every run.
-    notify_log = workstation.succeed(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "journalctl --user -u sota-watch-failure-notify.service --no-pager' "
-        "|| true"
-    )
-    assert "SOTA-watch runner failed" not in notify_log, (
-        "notify marker present after a SUCCESSFUL guard-path run — "
-        f"OnFailure is mis-wired:\n{notify_log}"
-    )
+    # must NOT have left a failure record. Without this, the failure lane
+    # below could pass vacuously if the recorder wrote on every run.
+    no_user_failure_record("sota-watch")
 
-    # sota-watch OnFailure chain — a failing runner must trigger the
-    # sota-watch-failure-notify user unit (the 2026-07 incident: expired
-    # OAuth made the runner exit 1 daily for 11 days with zero signal).
-    # Plant a fake runner that exits 1, start the service (expected to
-    # fail), and assert the notify unit's guaranteed journal marker.
-    # The desktop notify-send itself is best-effort (headless VM has no
-    # notification daemon) — the marker line is the testable contract.
+    # sota-watch failure record — a failing runner must leave the record a
+    # Claude session reads (the 2026-07 incident: expired OAuth made the
+    # runner exit 1 daily for 11 days with zero signal). Plant a fake runner
+    # that exits 1, start the service (expected to fail), and assert the
+    # record. The desktop toast is best-effort (headless VM has no
+    # notification daemon) — the record is the testable contract.
     # Created as ROOT with absolute paths. This used to be forced:
     # /home/jonathan/Repos was pre-created root-owned by the microvm
     # share plumbing, so jonathan could not mkdir under it (verified via
@@ -2903,14 +2902,9 @@ in
         "fake failing runner should leave sota-watch.service failed; "
         f"got is-failed={state!r}"
     )
-    # OnFailure dispatch is asynchronous; poll the notify unit's journal
-    # for the marker instead of asserting instantly.
-    workstation.wait_until_succeeds(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "journalctl --user -u sota-watch-failure-notify.service --no-pager' "
-        "| grep -q 'SOTA-watch runner failed'",
-        timeout=60,
-    )
+    sota_record = user_failure_record("sota-watch")
+    assert sota_record["exit_status"] == "1", sota_record
+    assert "Likely: Claude usage limit" in sota_record["summary"], sota_record
     # Leave the VM state clean for any later lane: drop the fake runner
     # (as root — jonathan can't write under /home/jonathan/Repos here)
     # and clear the deliberately-failed unit.
@@ -2969,22 +2963,14 @@ in
         f"~/.local/state/ai-router must be 0700, got {state_mode!r}"
 
     # Negative control BEFORE the failure lane: a clean guard-path run
-    # must NOT have tripped the notifier (same vacuous-pass hazard as
+    # must NOT have left a failure record (same vacuous-pass hazard as
     # the sota-watch block above).
-    notify_log = workstation.succeed(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "journalctl --user -u ai-router-ranking-failure-notify.service "
-        "--no-pager' || true"
-    )
-    assert "ai-router ranking updater failed" not in notify_log, (
-        "notify marker present after a SUCCESSFUL guard-path run — "
-        f"OnFailure is mis-wired:\n{notify_log}"
-    )
+    no_user_failure_record("ai-router-ranking")
 
     # Failure lane: plant an updater that exits 1 at the guarded path,
     # start the service (expected to fail), and assert (a) the outcome
     # file records the non-zero exit with skipped=false — the channel a
-    # Claude session reads — and (b) the notifier's journal marker. Root
+    # Claude session reads — and (b) the unit's failure record. Root
     # creates the dir as jonathan (install -d -o) so cleanup below is
     # exact; the file itself may stay root-owned 0644 — the wrapper only
     # needs it readable.
@@ -3015,13 +3001,8 @@ in
         f"forced failure must record skipped=false, exit_code=1: {outcome}"
     assert outcome["finished_at"], \
         f"forced failure must still record finished_at: {outcome}"
-    # OnFailure dispatch is asynchronous; poll the notifier's journal.
-    workstation.wait_until_succeeds(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "journalctl --user -u ai-router-ranking-failure-notify.service "
-        "--no-pager' | grep -q 'ai-router ranking updater failed'",
-        timeout=60,
-    )
+    ranking_record = user_failure_record("ai-router-ranking")
+    assert "ai-router ranking updater failed" in ranking_record["summary"], ranking_record
     # Leave the VM clean for later lanes: drop the planted updater and
     # clear the deliberately-failed unit.
     workstation.succeed("rm -rf /home/jonathan/.claude/tools/ai-router")
@@ -3033,8 +3014,8 @@ in
     # ── session-reflect backfill drain (home/session-reflect-backfill.nix) ──
     # Friday timer running ~/.claude/skills/session-reflect/backfill.sh. The
     # ~/.claude repo is not cloned here, so the clean run is the guard path
-    # (missing script -> "skipping", unit NOT failed, notifier silent); a
-    # planted failing script must turn the unit red and fire the notifier.
+    # (missing script -> "skipping", unit NOT failed, no record); a planted
+    # failing script must turn the unit red and leave a failure record.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user start session-reflect-backfill.service'"
@@ -3050,15 +3031,7 @@ in
     )
     assert "skipping" in backfill_log, \
         f"guard-path 'skipping' marker missing from backfill.log:\n{backfill_log}"
-    notify_log = workstation.succeed(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "journalctl --user -u session-reflect-backfill-failure-notify.service "
-        "--no-pager' || true"
-    )
-    assert "session-reflect backfill drain failed" not in notify_log, (
-        "notify marker present after a SUCCESSFUL guard-path run — "
-        f"OnFailure is mis-wired:\n{notify_log}"
-    )
+    no_user_failure_record("session-reflect-backfill")
     # The drain must see the user's own launchers (claude, ai-router); the
     # planted script records its PATH, then fails.
     workstation.succeed(
@@ -3083,12 +3056,8 @@ in
     assert "/home/jonathan/.local/bin" in backfill_log and \
         "/home/jonathan/.claude/bin" in backfill_log, \
         f"drain PATH lacks the user's launcher dirs:\n{backfill_log}"
-    workstation.wait_until_succeeds(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "journalctl --user -u session-reflect-backfill-failure-notify.service "
-        "--no-pager' | grep -q 'session-reflect backfill drain failed'",
-        timeout=60,
-    )
+    backfill_record = user_failure_record("session-reflect-backfill")
+    assert "Reflection backfill drain failed" in backfill_record["summary"], backfill_record
     # Remove the PARENT too, not just the planted script's directory: the
     # claude-runtime-mounts block far below asserts the projection takes
     # ~/.claude/skills over, and an empty directory left here blocks it exactly
@@ -3301,19 +3270,6 @@ in
         "the packaged aggregator degraded to regex-only PII scrubbing — "
         "en_core_web_lg is missing from the closure, and a degraded scrub "
         f"is indistinguishable from a healthy one downstream:\n{agg_cli_out}"
-    )
-
-    # The notifier must be reachable ONLY through OnFailure. `static` means
-    # the unit has no [Install] section, so nothing can pull it in on its
-    # own — the race-free half of the "does not fire spuriously" control
-    # (the behavioural half is the exit-0 run below).
-    agg_notify_enabled = workstation.succeed(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "systemctl --user is-enabled aggregator-ingest-failure-notify.service'"
-    ).strip()
-    assert agg_notify_enabled == "static", (
-        "the failure notifier must be OnFailure-only (no [Install]); "
-        f"is-enabled={agg_notify_enabled!r}"
     )
 
     # ── aggregator schema-skew detector (modules/nixos/aggregator-schema-health.nix) ──
@@ -3629,6 +3585,10 @@ in
         "own summary — i.e. the unit never ran the packaged probe and took "
         f"the missing-probe branch instead:\n{health_log}"
     )
+    # The run left the shared failure record a Claude session reads, carrying
+    # the probe's own code.
+    health_record = user_failure_record("aggregator-schema-health")
+    assert health_record["exit_status"] == "30", health_record
     # The OnFailure edge fired, and its notifier recognised that the check
     # had already announced this very run (the invocation-id marker), so it
     # journals the suppression instead of raising a second toast. Async, so
@@ -3852,7 +3812,7 @@ in
     # detector that only runs when someone remembers to run it is not a
     # detector — and its two services are deliberately NOT here: the check
     # service is started by its timer and the failure-notify service is
-    # OnFailure-only, both asserted `static` above.
+    # OnFailure-only, asserted `static` above.
     agg_all_units = sorted(set(workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user list-unit-files --no-legend \"aggregator-*\"' "
@@ -3905,55 +3865,26 @@ in
         "systemctl --user set-environment AGGREGATOR_NETWORK_WAIT_SEC=4'"
     )
 
-    AGG_MARKER = "aggregator ingest run FAILED"
-
-    def agg_notify_count():
-        out = workstation.succeed(
+    # Each failing run rewrites the shared failure record for THAT run
+    # (lib/unit-failure.nix, the unit's own ExecStopPost — done before
+    # `systemctl --user start` returns), so "this run was recorded" is the
+    # record's invocation id equalling the unit's.
+    def agg_assert_recorded(what):
+        invocation = workstation.succeed(
             "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-            "journalctl --user -u aggregator-ingest-failure-notify.service "
-            "--no-pager' || true"
-        )
-        return out.count(AGG_MARKER)
-
-    def wait_agg_notify(baseline, what):
-        # OnFailure dispatch is asynchronous, so poll rather than assert
-        # instantly. Compares against a baseline instead of grepping for
-        # presence: this lane trips the notifier more than once and a
-        # presence check would pass on a previous run's line.
-        import time as _time
-        for _ in range(30):
-            if agg_notify_count() > baseline:
-                return
-            _time.sleep(2)
-        # A marker count alone cannot tell "the notifier never ran" from "it
-        # ran, logged the marker, and this query did not return it" — the
-        # second is what a chatty sibling user unit flooding the shared user
-        # journal produces, and the old wording asserted the first outright,
-        # sending the reader after the wrong bug. The unit's own accounting
-        # discriminates: an empty ExecMainStartTimestamp means it never
-        # executed; a populated one with no marker in its journal means it
-        # ran and answered wrongly.
-        state = workstation.succeed(
-            "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-            "systemctl --user show aggregator-ingest-failure-notify.service "
-            "-p ActiveState -p Result -p NRestarts -p InvocationID "
-            "-p ExecMainStartTimestamp' || true"
+            "systemctl --user show -P InvocationID aggregator-ingest.service'"
         ).strip()
-        notify_journal = workstation.succeed(
-            "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-            "journalctl --user -u aggregator-ingest-failure-notify.service "
-            "-n 50 --no-pager' || true"
+        rec = user_failure_record("aggregator-ingest")
+        assert rec["invocation_id"] == invocation, (
+            f"no failure record for {what}: record {rec}, unit invocation {invocation}"
         )
-        raise AssertionError(
-            f"aggregator OnFailure notifier recorded no new marker for {what} "
-            f"within 60s; count {agg_notify_count()} (baseline {baseline}).\n"
-            f"notifier unit state (empty ExecMainStartTimestamp = never ran, "
-            f"populated = it ran and the marker is missing or unreadable):\n"
-            f"{state}\n"
-            f"notifier journal (last 50):\n{notify_journal}"
-        )
+        assert "Likely: GitHub App host token" in rec["summary"], rec
 
-    agg_baseline = agg_notify_count()
+    def agg_journal():
+        return workstation.succeed(
+            "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
+            "journalctl --user -u aggregator-ingest.service --no-pager' || true"
+        )
 
     # (1) The real generated wrapper, invoked directly with no GitHub App
     # host token (the VM mints none) and no gh keyring either. Supply the
@@ -3993,7 +3924,7 @@ in
     )
 
     # (2) The real unit, unmodified, taking that same no-token path: a
-    # non-zero ExecStart must fail the unit and fire the notifier.
+    # non-zero ExecStart must fail the unit and be recorded.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user start aggregator-ingest.service; true'"
@@ -4006,8 +3937,7 @@ in
         f"aggregator-ingest.service should be failed without gh auth; "
         f"got is-failed={agg_state!r}"
     )
-    wait_agg_notify(agg_baseline, "the real wrapper's no-token failure")
-    agg_baseline = agg_notify_count()
+    agg_assert_recorded("the real wrapper's no-token failure")
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user reset-failed aggregator-ingest.service'"
@@ -4015,59 +3945,24 @@ in
 
     # Offline gate (home/network-online-script.nix). The VM has no internet,
     # so an offline run must not raise a desktop toast from either channel:
-    # the wrapper drops the in-process notifier, and the OnFailure notifier
-    # logs its marker but suppresses notify-send.
+    # the wrapper drops the in-process notifier, and the failure recorder
+    # writes its record but suppresses notify-send.
     assert "offline run — in-process desktop notifier disabled" in agg_auth_failure, (
         "wrapper kept the in-process notifier on an offline run:\n"
         f"{agg_auth_failure}"
     )
     SUPPRESSED = "network offline — desktop notification suppressed"
-
-    def agg_notify_journal():
-        return workstation.succeed(
-            "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-            "journalctl --user -u aggregator-ingest-failure-notify.service "
-            "--no-pager' || true"
-        )
-
-    offline_journal = agg_notify_journal()
+    TOASTED = "unit-failure: toast aggregator-ingest.service"
+    offline_journal = agg_journal()
     assert SUPPRESSED in offline_journal, (
-        "OnFailure notifier did not suppress its toast while offline:\n"
+        "failure recorder did not suppress its toast while offline:\n"
         f"{offline_journal}"
     )
-
-    # Online branch: point the probe at a local listener. The notifier must
-    # log its marker again and must NOT add another suppression line, i.e.
-    # it went on to notify-send. Without this the gate could be stuck on
-    # "offline" and silence every real failure.
-    suppressed_before = offline_journal.count(SUPPRESSED)
-    workstation.succeed(
-        "systemd-run --unit=probe-listener "
-        "${pkgs.python3}/bin/python3 -m http.server 18765 --bind 127.0.0.1"
-    )
-    workstation.wait_for_open_port(18765)
-    workstation.succeed(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u); "
-        "export XDG_RUNTIME_DIR; "
-        "systemctl --user set-environment NETWORK_ONLINE_PROBE=127.0.0.1:18765; "
-        "systemctl --user start aggregator-ingest-failure-notify.service; true'"
-    )
-    wait_agg_notify(agg_baseline, "a direct notifier start with the probe online")
-    agg_baseline = agg_notify_count()
-    online_journal = agg_notify_journal()
-    assert online_journal.count(SUPPRESSED) == suppressed_before, (
-        "notifier suppressed its toast although the probe target was reachable:\n"
-        f"{online_journal}"
-    )
-    workstation.succeed(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "systemctl --user unset-environment NETWORK_ONLINE_PROBE'"
-    )
-    workstation.succeed("systemctl stop probe-listener")
+    assert TOASTED not in offline_journal, offline_journal
 
     # (3) and (4) inject exact exit codes by overriding ONLY ExecStart. The
-    # [Unit] section — and with it the OnFailure edge under test — stays
-    # exactly the production one.
+    # rest of the unit — and with it the ExecStopPost recorder under test —
+    # stays exactly the production one.
     def agg_dropin(exit_code):
         workstation.succeed(
             f"printf '#!/bin/sh\\nexit {exit_code}\\n' > /run/agg-exit && "
@@ -4092,8 +3987,8 @@ in
         ).strip()
 
     # (3) Behavioural negative control: a CLEAN run (exit 0) must leave the
-    # unit healthy and must NOT wake the notifier. Without this, (2) and (4)
-    # would both pass on an OnFailure wired to fire unconditionally.
+    # unit healthy and must CLEAR the record. Without this, (2) and (4)
+    # would both pass on a recorder that wrote unconditionally.
     agg_status = agg_dropin(0)
     assert agg_status == "0", f"exit-0 run reported ExecMainStatus={agg_status!r}"
     agg_state = workstation.succeed(
@@ -4103,17 +3998,12 @@ in
     assert agg_state != "failed", (
         f"a clean run must not fail the unit; is-failed={agg_state!r}"
     )
-    workstation.sleep(6)
-    assert agg_notify_count() == agg_baseline, (
-        "the failure notifier fired on a CLEAN run — OnFailure is mis-wired "
-        f"(marker count {agg_notify_count()}, expected {agg_baseline})"
-    )
+    no_user_failure_record("aggregator-ingest")
 
     # (4) The exit-3 contract. `aggregator ingest --all` exits 3 when the
     # run COMPLETED but ended with a non-empty errors list — a partially
     # successful run, which must still be loud. systemd has to treat 3 as a
-    # failure (no SuccessExitStatus= may creep in) and route it to the
-    # notifier.
+    # failure (no SuccessExitStatus= may creep in) and record it.
     agg_status = agg_dropin(3)
     assert agg_status == "3", (
         f"expected the injected exit 3 to reach systemd verbatim; "
@@ -4127,7 +4017,36 @@ in
         "exit 3 (completed with errors) must fail the unit, not be absorbed "
         f"as success; got is-failed={agg_state!r}"
     )
-    wait_agg_notify(agg_baseline, "an exit-3 run")
+    agg_assert_recorded("an exit-3 run")
+
+    # Online branch: point the probe at a local listener. The next failing
+    # run must not add a suppression line and must go on to notify-send.
+    # Without this the gate could be stuck on "offline" and silence every
+    # real failure.
+    suppressed_before = agg_journal().count(SUPPRESSED)
+    workstation.succeed(
+        "systemd-run --unit=probe-listener "
+        "${pkgs.python3}/bin/python3 -m http.server 18765 --bind 127.0.0.1"
+    )
+    workstation.wait_for_open_port(18765)
+    workstation.succeed(
+        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u); "
+        "export XDG_RUNTIME_DIR; "
+        "systemctl --user set-environment NETWORK_ONLINE_PROBE=127.0.0.1:18765'"
+    )
+    agg_dropin(3)
+    agg_assert_recorded("an exit-3 run with the probe online")
+    online_journal = agg_journal()
+    assert online_journal.count(SUPPRESSED) == suppressed_before, (
+        "recorder suppressed its toast although the probe target was reachable:\n"
+        f"{online_journal}"
+    )
+    assert TOASTED in online_journal, online_journal
+    workstation.succeed(
+        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
+        "systemctl --user unset-environment NETWORK_ONLINE_PROBE'"
+    )
+    workstation.succeed("systemctl stop probe-listener")
 
     # Leave the VM clean for later assertions in this lane.
     workstation.succeed(
@@ -4160,7 +4079,7 @@ in
     # the [Service] Environment= block under test is the production one and
     # the probe observes what the real ingest run would observe. The rest of
     # the unit is untouched, so an exit-1 from the probe also re-proves the
-    # OnFailure edge — but this run must exit 0.
+    # failure record — but this run must exit 0.
     workstation.succeed(
         "mkdir -p /home/jonathan/.config/systemd/user/aggregator-ingest.service.d && "
         "printf '[Service]\\nExecStart=\\nExecStart=%s %s\\n' "
@@ -5612,9 +5531,9 @@ in
     # the research runner. Same guard-path shape as sota-watch: missing
     # refresh-roster.sh must produce a "skipping" log and exit 0 so a
     # fresh checkout or a VM without the userspace repo does not turn
-    # the unit red. Same OnFailure notifier is reused; the failure lane
+    # the unit red. Same failure record helper is reused; the failure lane
     # is exercised once (above) for the main service — asserting again
-    # for the refresh unit would only test systemd's OnFailure wiring
+    # for the refresh unit would only test the same ExecStopPost wiring
     # a second time, so we cover only the loaded-and-guard-clean path
     # here to keep the lane fast.
     workstation.succeed(

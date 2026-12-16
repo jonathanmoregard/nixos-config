@@ -19,7 +19,8 @@
 # Failure reaches Claude (2026-08-31 constraint): the script writes
 # ~/.claude/reflections/backfill/last-run.json and the ~/.claude SessionStart
 # hook `reflect-backfill-health.py` speaks on a crash, a fail-closed gate or a
-# hung run. This unit adds the journal line and a best-effort toast.
+# hung run. This unit adds the shared failure record (lib/unit-failure.nix)
+# and a best-effort toast.
 #
 # PATH: the drain shells out to `claude` (~/.local/bin) and `ai-router`
 # (~/.claude/bin) and hands PATH on to the reflection workers it spawns via
@@ -33,18 +34,11 @@ let
     text = builtins.readFile ./session-reflect-backfill-run.sh;
   };
 
-  failureNotify = pkgs.writeShellApplication {
-    name = "session-reflect-backfill-failure-notify";
-    runtimeInputs = [ pkgs.coreutils pkgs.libnotify ];
-    text = builtins.readFile ./session-reflect-backfill-failure-notify.sh;
-  };
+  unitFailure = import ../lib/unit-failure.nix { inherit pkgs; };
 in
 {
   systemd.user.services.session-reflect-backfill = {
-    Unit = {
-      Description = "Drain quota-dropped session reflections (Fridays, budget-gated)";
-      OnFailure = [ "session-reflect-backfill-failure-notify.service" ];
-    };
+    Unit.Description = "Drain quota-dropped session reflections (Fridays, budget-gated)";
     Service = {
       Type = "oneshot";
       ExecStart = "${runner}/bin/session-reflect-backfill-run";
@@ -55,15 +49,12 @@ in
       # Backstop for a hang. The script records a crash itself; a kill here
       # leaves last-run.json at `started`, which the health hook reports.
       TimeoutStartSec = "3h";
-    };
-  };
-
-  # Activated only via OnFailure — no Install section on purpose.
-  systemd.user.services.session-reflect-backfill-failure-notify = {
-    Unit.Description = "Notification: session-reflect backfill drain failed";
-    Service = {
-      Type = "oneshot";
-      ExecStart = "${failureNotify}/bin/session-reflect-backfill-failure-notify";
+      ExecStopPost = [
+        (unitFailure.user {
+          summary = "Reflection backfill drain failed.";
+          inspect = "journalctl --user -u session-reflect-backfill; tail ~/.local/share/session-reflect/backfill.log; cat ~/.claude/reflections/backfill/last-run.json";
+        })
+      ];
     };
   };
 

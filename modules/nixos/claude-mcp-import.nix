@@ -13,8 +13,7 @@ let
 
   hasList = config.environment.etc ? "claude-code/mcp-servers.json";
 
-  failuresDir = "/var/lib/unit-failures";
-  record = "${failuresDir}/claude-mcp-import.json";
+  unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
   import' = pkgs.runCommand "claude-mcp-import" {
     nativeBuildInputs = [ pkgs.python3 ];
@@ -23,30 +22,16 @@ let
     python3 = pkgs.python3;
     test_import_py = ../../tests/claude-mcp-import/test_import.py;
   });
-
-  failureNotify = pkgs.writeShellApplication {
-    name = "claude-mcp-import-failure-notify";
-    runtimeInputs = [ pkgs.jq pkgs.coreutils ];
-    text = import ../../lib/script.nix ./claude-mcp-import-failure-notify.sh {
-      live = live;
-      failuresDir = failuresDir;
-      record = record;
-    };
-  };
-
-  clearRecord = pkgs.writeShellScript "claude-mcp-import-clear" (import ../../lib/script.nix ./claude-mcp-import-clear.sh {
-    coreutils = pkgs.coreutils;
-    record = record;
-  });
 in
 {
+  imports = [ ./unit-failures.nix ];
+
   systemd.services.claude-mcp-import = {
     description = "Mirror the managed mcp-servers.json into ~/.claude.json";
     after = [ "claude-runtime-deploy.service" ];
     wantedBy = lib.optional hasList "multi-user.target";
     restartTriggers = lib.optional hasList config.environment.etc."claude-code/mcp-servers.json".source;
     unitConfig = {
-      OnFailure = "claude-mcp-import-failure-notify.service";
       StartLimitIntervalSec = 0;
     };
     serviceConfig = {
@@ -59,7 +44,12 @@ in
         "--live" live
         "--marker" marker
       ];
-      ExecStopPost = "+${clearRecord}";
+      ExecStopPost = [
+        (unitFailure.system {
+          summary = "Managed mcp-servers.json changes are not reaching ~/.claude.json; the live MCP server list is stale.";
+          inspect = "journalctl -u claude-mcp-import.service -n 50";
+        })
+      ];
       Nice = 10;
       TimeoutStartSec = 90;
       NoNewPrivileges = true;
@@ -70,12 +60,4 @@ in
   };
 
   systemd.services.claude-runtime-deploy.unitConfig.OnSuccess = [ "claude-mcp-import.service" ];
-
-  systemd.services.claude-mcp-import-failure-notify = {
-    description = "Record a failed claude-mcp-import run for the SessionStart report";
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = lib.getExe failureNotify;
-    };
-  };
 }

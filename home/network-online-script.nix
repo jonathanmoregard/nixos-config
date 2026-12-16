@@ -1,5 +1,5 @@
 # `network-online` — shared "is this host online right now?" probe for the
-# OnFailure desktop notifiers.
+# failure toasts (lib/unit-failure.nix, `quietOffline`).
 #
 # Why it exists: every background sync on this laptop talks to GitHub, so a
 # flaky Wi-Fi hour turned into a stream of CRITICAL toasts —
@@ -8,8 +8,8 @@
 # `Could not resolve host: github.com`. A toast for "you are offline" is a
 # toast the operator learns to ignore, which then hides the real failures.
 #
-# Contract for callers (the failure notifiers): ALWAYS write the journal
-# marker first, THEN ask this probe; offline → log that the toast was
+# Contract for callers (the failure recorder): ALWAYS write the record and
+# journal marker first, THEN ask this probe; offline → log that the toast was
 # suppressed and exit 0. The unit that failed stays failed in systemd and the
 # journal, so nothing is lost — only the desktop interruption is. A genuine
 # fault (bad credentials, broken repo, code bug) keeps failing once the

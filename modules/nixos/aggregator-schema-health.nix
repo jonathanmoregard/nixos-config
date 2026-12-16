@@ -27,10 +27,9 @@
 # aggregator-ingest-timer.nix has two failure channels and this incident
 # defeats BOTH, which is the whole reason a third thing has to exist:
 #
-#   1. `OnFailure=aggregator-ingest-failure-notify.service` fires when the
-#      UNIT fails. The unit did not fail. It succeeded, on time, ~every 30
+#   1. The ingest unit's failure record fires when the UNIT fails. The unit did not fail. It succeeded, on time, ~every 30
 #      minutes, for three days, while destroying the thing it was maintaining.
-#      OnFailure cannot see a successful run and never will.
+#      A failure record cannot see a successful run and never will.
 #   2. `AGGREGATOR_NOTIFY_COMMAND`, the aggregator's own in-process notifier,
 #      fires on a run that exits 0 but has something to say. This run had
 #      nothing to say — by its own lights it ingested 797 new observations
@@ -275,6 +274,8 @@ let
   # Now that an unhealthy VERDICT also fails the unit, this script runs in two
   # situations that want opposite treatment, and telling them apart is its main
   # job. See the header's OnFailure-siren section.
+  unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
+
   healthFailureNotifyScript =
     pkgs.writeShellScript "aggregator-schema-health-failure-notify" (import ../../lib/script.nix ./aggregator-schema-health-failure-notify.sh {
       coreutils = pkgs.coreutils;
@@ -305,6 +306,15 @@ in
       # scheduled. The probe answers in ~0.2s against a 1.5 GB cache; 2
       # minutes is a runaway bound, not an expected cost.
       TimeoutStartSec = "2min";
+      # The shared record reaches Claude sessions; the toast stays with the
+      # verdict-aware, debounced OnFailure notifier below.
+      ExecStopPost = [
+        (unitFailure.user {
+          summary = "aggregator recall detector failed or found recall unhealthy; its verdict is in the unit journal.";
+          inspect = "journalctl --user -u aggregator-schema-health.service -n 100";
+          toast = false;
+        })
+      ];
       StandardOutput = "journal";
       StandardError = "journal";
     };

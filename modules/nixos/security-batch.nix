@@ -34,11 +34,12 @@
 # ── What the module guarantees ──
 #
 # Units: security-batch-<name>.service + .timer (Persistent, 1h jitter, AC power
-# only), OnFailure → security-batch-notify@<name>.service, a root oneshot that
-# writes /var/lib/unit-failures/security-batch-<name>.json — the record
+# only), and lib/unit-failure.nix's record at
+# /var/lib/unit-failures/security-batch-<name>.json — the record
 # ~/.claude/hooks/unit-failure-health.py shows at every SessionStart (2026-08-31
-# constraint: failures must reach Claude) — plus a critical desktop toast. Only a
-# run that exits 0 deletes the record; an offline skip leaves it in place.
+# constraint: failures must reach Claude) — plus a critical desktop toast. Its
+# summary is the run's own verdict (security-batch-summary.sh). Only a run that
+# exits 0 deletes the record; an offline skip leaves it in place.
 #
 # Verdict = exit status. A failing run never becomes `previous`, so a finding
 # keeps failing every week until it is fixed or listed in accepted.txt — it does
@@ -63,9 +64,8 @@ let
   runners = config.services.securityBatch;
 
   stateRoot = "/var/lib/security-batch";
-  failuresDir = "/var/lib/unit-failures";
   userOf = name: "secbatch-${name}";
-  recordOf = name: "${failuresDir}/security-batch-${name}.json";
+  unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
   # Exit code reserved for "offline, nothing ran"; listed in SuccessExitStatus
   # so it is not a failure, and distinguished from 0 so it clears nothing.
@@ -119,22 +119,10 @@ let
     '';
   };
 
-  # Per-runner acceptHint for the template below, as `case` arms.
-  acceptHints = lib.concatStrings (lib.mapAttrsToList
-    (name: r: "${name}) hint=${lib.escapeShellArg r.acceptHint} ;;\n") runners);
-
-  # OnFailure target, one template for every runner. Root (the record dir is
-  # root-owned and trusted as such by the hook), but the runner-written summary
-  # is read with the runner's own uid so a planted symlink cannot make root
-  # disclose a file, and only a fixed character set survives.
-  notify = pkgs.writeShellApplication {
-    name = "security-batch-notify";
-    runtimeInputs = [ pkgs.coreutils pkgs.jq pkgs.util-linux ];
-    text = import ../../lib/script.nix ./security-batch-notify.sh {
-      stateRoot = stateRoot;
-      acceptHints = acceptHints;
-      failuresDir = failuresDir;
-    };
+  summary = pkgs.writeShellApplication {
+    name = "security-batch-summary";
+    runtimeInputs = [ pkgs.coreutils pkgs.util-linux ];
+    text = import ../../lib/script.nix ./security-batch-summary.sh { inherit stateRoot; };
   };
 
   runnerOpts = { name, ... }: {
@@ -183,6 +171,8 @@ in
     description = "Scheduled security batch runners; see the header of this file.";
   };
 
+  imports = [ ./unit-failures.nix ];
+
   config = lib.mkIf (runners != { }) {
     assertions = lib.mapAttrsToList (name: _: {
       assertion = builtins.match "[a-z][a-z0-9-]{0,22}" name != null;
@@ -195,31 +185,21 @@ in
       description = "security-batch runner ${name}";
     }) runners;
 
-    systemd.services = {
-      "security-batch-notify@" = {
-        description = "Record a failed security batch run (%i) for Claude sessions";
-        serviceConfig = {
-          Type = "oneshot";
-          ExecStart = "${lib.getExe notify} %i";
-          TimeoutStartSec = "2min";
-        };
-      };
-    } // lib.mapAttrs' (name: r: lib.nameValuePair "security-batch-${name}" {
+    systemd.services = lib.mapAttrs' (name: r: lib.nameValuePair "security-batch-${name}" {
       description = "Security batch runner ${name}";
-      unitConfig = {
-        OnFailure = "security-batch-notify@${name}.service";
-        ConditionACPower = true;
-      };
+      unitConfig.ConditionACPower = true;
       # A deploy must not kill a sweep halfway.
       restartIfChanged = false;
       serviceConfig = {
         Type = "oneshot";
         ExecStart = lib.getExe (wrapper name r);
-        # Root, only to delete the record after a clean run (exit 0; a skip is 75).
-        ExecStopPost = "+${pkgs.writeShellScript "security-batch-${name}-clear" (import ../../lib/script.nix ./security-batch-clear.sh {
-          coreutils = pkgs.coreutils;
-          recordOf = recordOf name;
-        })}";
+        # A skip (75) is a success that clears nothing.
+        ExecStopPost = [
+          (unitFailure.system {
+            summaryCommand = [ (lib.getExe summary) name r.acceptHint ];
+            inspect = "ls ${stateRoot}/${name}/latest/; journalctl -u security-batch-${name}.service -n 200";
+          })
+        ];
         SuccessExitStatus = [ skipCode ];
         TimeoutStartSec = r.timeout;
         User = userOf name;
@@ -255,26 +235,6 @@ in
         OnCalendar = r.schedule;
         Persistent = true;
         RandomizedDelaySec = "1h";
-      };
-    }) runners;
-
-    # Toast beside the record (the nix-gc pattern: root writes the file, the
-    # user manager owns the session bus).
-    systemd.user.paths = lib.mapAttrs' (name: _: lib.nameValuePair "security-batch-${name}-toast" {
-      wantedBy = [ "default.target" ];
-      pathConfig.PathChanged = recordOf name;
-    }) runners;
-    systemd.user.services = lib.mapAttrs' (name: _: lib.nameValuePair "security-batch-${name}-toast" {
-      description = "Desktop notification: security batch ${name} failed";
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = pkgs.writeShellScript "security-batch-${name}-toast" (import ../../lib/script.nix ./security-batch-toast.sh {
-          recordOf = recordOf name;
-          libnotify = pkgs.libnotify;
-          name = name;
-          jq = pkgs.jq;
-          coreutils = pkgs.coreutils;
-        });
       };
     }) runners;
   };

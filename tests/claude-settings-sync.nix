@@ -158,9 +158,7 @@ in
     publish("{ truncated", "unparseable")
     assert tick() == "exit-code"
     assert workstation.succeed(f"sha256sum {live}").split()[0] == before
-    # OnFailure's notifier is a separate unit, so the record is not there the
-    # moment the sync unit is "failed". wait_for_unit cannot be used: the
-    # notifier is a oneshot without RemainAfterExit, never observably active.
+    # Written by the unit's own ExecStopPost (lib/unit-failure.nix).
     workstation.wait_for_file(record)
     rec = json.loads(workstation.succeed(f"cat {record}"))
     assert rec["unit"] == "claude-settings-sync.service", rec
