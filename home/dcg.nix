@@ -141,9 +141,8 @@
 # `installPackages`, `dconfSettings`, `ensureClaudeLogsDir`,
 # `installCalibrePlugins`, `installCrontab`, `kittyReloadConfig`,
 # `onFilesChange` and `reloadSystemd`. Its `exit 1` killed all eight —
-# including the crontab reinstall whose entire reason for existing is that
-# skipping it leaves the live crontab silently stale (see the comment above
-# `installCrontab` in home/jonathan-linux.nix), and including
+# including the crontab reinstall (the crontab has since become systemd
+# user timers), and including
 # `reloadSystemd`, which is how changed user units reach systemd at all.
 #
 # A guard whose firing breaks unrelated machinery is a guard the operator
@@ -167,9 +166,8 @@
 #
 #   1. the stderr banner            → the record, for whoever reads the log
 #   2. a desktop notification       → the human, at the moment it happens
-#      (critical urgency, same channel ~/.claude/hooks/harness-tripwire.py
-#      uses; best-effort — a headless or pre-login activation has no bus,
-#      and that must never fail the rebuild)
+#      (critical urgency; best-effort — a headless or pre-login activation
+#      has no bus, and that must never fail the rebuild)
 #   3. a marker FILE                → the agent, at every session start
 #
 # Channel 3 is the durable one, and it is a cross-repo contract. Written

@@ -14,15 +14,12 @@ config_file="$HOME/.claude/recursive-self-improvement/config/config.json"
 # reason. RSI's parts are switched individually from config.json
 # (components.daily_review / auto_research / permission_ledger), so
 # pausing the nightly reviewer is a one-key JSON edit rather than a
-# crontab PR — which is the whole reason the cron line below is live
-# again after the 2026-08-02 usage-cap disable.
+# PR — which is the whole reason the scheduled job is live again after
+# the 2026-08-02 usage-cap disable.
 #
 # Absent config, absent key or unparseable JSON all read as OFF here.
 # This run is a headless Opus pass over the whole transcript corpus and
 # its cost has never been measured; a config fault must not start it.
-# The permission-ledger evaluator defaults the opposite way (absent =
-# on) because it is cheap and it is the only stage that surfaces the
-# permission ledger to a human. Expensive fails off, cheap fails on.
 #
 # The identity test lives INSIDE jq, and jq's exit status is the gate.
 # It must not be a shell string comparison against a `jq -r` render:

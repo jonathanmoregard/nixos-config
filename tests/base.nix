@@ -1232,97 +1232,64 @@ in
     for unit, user in capped:
         assert _memory_high(unit, user) == _configured_high(unit, user) // 4096 * 4096, unit
 
-    # Assert on the home.file source rather than `crontab -l`: the live
-    # crontab is installed by an activation hook whose timing relative to
-    # /run/wrappers/bin/crontab in this VM image isn't load-bearing for
-    # production (real hardware activates after setuid-wrappers).
-    crontab_src = workstation.succeed(
-        "cat /home/jonathan/.config/crontab"
-    )
-    # Comments may describe removed commands, so only executable halves of
-    # non-comment lines count. Split on `#` after stripping so inline
-    # trailing comments are dropped too.
-    def _cron_command(line):
-        s = line.strip()
-        if not s or s.startswith("#"):
-            return ""
-        return s.split("#", 1)[0]
+    # Unattended scheduled jobs (home/jonathan-linux.nix scheduledJobs):
+    # systemd user timers, formerly the declared user crontab.
+    import re as _re_jobs
 
-    active_commands = [_cron_command(l) for l in crontab_src.splitlines()]
-    live_crontab = workstation.succeed("su - jonathan -c 'crontab -l'")
-    live_active_commands = [
-        _cron_command(line) for line in live_crontab.splitlines()
+    def _as_jonathan(cmd):
+        return workstation.succeed(
+            f"su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) {cmd}'"
+        )
+
+    scheduled_jobs = [
+        "claude-date-check",
+        "claude-update-submodules",
+        "wellbeing-habit-tracker",
+        "wellbeing-sunset-walk-tracker",
+        "claude-upstream-drift",
+        "rsi-daily-review",
+        "research-agent-pull",
     ]
-    # Every cron job is unattended, so any `claude` it spawns is a machine
-    # session that session-reflect must skip. The sentinel is a crontab
-    # environment line; cron applies one only to entries BELOW it, so it
-    # must precede every job, in the source and in the installed table.
-    import re as _re_cron
-    _re_env = _re_cron.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
-    def _sentinel_covers_every_job(table):
-        covered = False
-        for line in table.splitlines():
-            s = line.strip()
-            if s == "CLAUDE_PIPELINE_INTERNAL=1":
-                covered = True
-            elif _cron_command(line) and not _re_env.match(s):
-                if not covered:
-                    return False
-        return covered
-    assert _sentinel_covers_every_job(crontab_src), (
-        "a cron job runs without CLAUDE_PIPELINE_INTERNAL=1:\n"
-        f"{crontab_src}"
+    for job in scheduled_jobs:
+        # Every job is unattended, so any `claude` it spawns is a machine
+        # session that session-reflect must skip.
+        job_env = _as_jonathan(f"systemctl --user show -P Environment {job}.service")
+        assert "CLAUDE_PIPELINE_INTERNAL=1" in job_env.split(), (job, job_env)
+        job_timer = _as_jonathan(f"systemctl --user cat {job}.timer")
+        assert "Europe/Stockholm" in job_timer and "Persistent=true" in job_timer, job_timer
+        for prop, expected in [("is-enabled", "enabled"), ("is-active", "active")]:
+            got = _as_jonathan(f"systemctl --user {prop} {job}.timer").strip()
+            assert got == expected, (job, prop, got)
+    job_execs = "\n".join(
+        _as_jonathan(f"systemctl --user show -P ExecStart {job}.service")
+        for job in scheduled_jobs
     )
-    assert _sentinel_covers_every_job(live_crontab), (
-        "installed crontab runs a job without CLAUDE_PIPELINE_INTERNAL=1:\n"
-        f"{live_crontab}"
+
+    # No cron left behind: the daemon is gone, so a stale spool from the old
+    # crontab cannot keep running jobs twice beside their timers.
+    workstation.fail("systemctl is-active cron.service")
+    workstation.fail("su - jonathan -c 'command -v crontab'")
+
+    # What the crontab must never schedule again, asserted across EVERY user
+    # unit, not only the scheduled jobs.
+    all_user_execs = workstation.succeed(
+        "cat /etc/systemd/user/*.service /home/jonathan/.config/systemd/user/*.service "
+        "2>/dev/null | grep '^Exec' || true"
     )
-    assert not any("mint-drift-agent.sh" in c for c in active_commands), (
-        "obsolete Mint drift job must not remain scheduled:\n"
-        f"{crontab_src}"
-    )
-    assert not any("mint-drift-agent.sh" in c for c in live_active_commands), (
-        "obsolete Mint drift job remains in installed crontab:\n"
-        f"{live_crontab}"
-    )
-    assert not any(
-        "nixos-config-worktrees/main pull" in c for c in active_commands
-    ), (
-        "unattended sync must not move shared local main through a worktree:\n"
-        f"{crontab_src}"
-    )
-    assert not any("fetch origin main:main" in c for c in active_commands), (
-        "the bare-repo fetch form cannot move a ref a worktree has checked out; "
-        f"it must not come back as a live entry:\n{crontab_src}"
-    )
-    assert not any(
-        "nixos-config-worktrees/main pull" in c
-        or "fetch origin main:main" in c
-        for c in live_active_commands
-    ), f"unsafe NixOS sync remains in installed crontab:\n{live_crontab}"
-    # Read the activation home-manager actually runs, not a source file: the
-    # installCrontab body may live in a .nix string or a .sh beside it.
-    # ExecStart is `hm-setup-env <home-manager-generation>`.
-    hm_exec_start = workstation.succeed(
-        "systemctl show -P ExecStart home-manager-jonathan.service"
-    )
-    hm_generation = _re_cron.search(
-        r"/nix/store/[^ ;]+-home-manager-generation", hm_exec_start
-    )
-    assert hm_generation, (
-        f"no home-manager generation in the unit's ExecStart: {hm_exec_start}"
-    )
-    crontab_activation_source = workstation.succeed(
-        f"cat {hm_generation.group(0)}/activate"
-    )
-    assert (
-        '/run/wrappers/bin/crontab "$HOME/.config/crontab"'
-        in crontab_activation_source
-    ), "installCrontab is missing from the deployed home-manager activation"
-    assert (
-        '/run/wrappers/bin/crontab "$HOME/.config/crontab" || true'
-        not in crontab_activation_source
-    ), "crontab activation must fail deployment when installation fails"
+    for forbidden, why in [
+        ("mint-drift-agent.sh", "obsolete Mint drift job"),
+        ("nixos-config-worktrees/main pull", "unattended sync must not move shared local main"),
+        ("fetch origin main:main", "bare-repo fetch cannot move a ref a worktree has checked out"),
+    ]:
+        assert forbidden not in all_user_execs, f"{why}:\n{all_user_execs}"
+
+    # The log redirection is real: a job's stdout AND stderr append to its
+    # ~/.claude/logs file, as `>> log 2>&1` did. The VM's research-agent
+    # path is a stub, not a git checkout, so git fails and says so on stderr.
+    _as_jonathan("systemctl --user start research-agent-pull.service; true")
+    pull_log = workstation.succeed("cat /home/jonathan/.claude/logs/research-agent-pull.log")
+    assert "fatal" in pull_log, pull_log
+    _as_jonathan("systemctl --user reset-failed research-agent-pull.service")
 
     # NixOS config refresh updates only origin/main. Moving local main is
     # unsafe because all worktrees attached to refs/heads/main share that ref
@@ -1609,12 +1576,9 @@ in
         "mkdir -p $root/home/.local/bin $root/data $root/state; "
         "printf \"#!/bin/sh\\nprintf imperative-demo\\n\" > $root/nix-env-ok; "
         "printf \"#!/bin/sh\\nexit 23\\n\" > $root/nix-env-fail; "
-        "printf \"#!/bin/sh\\ncat $root/installed-crontab\\n\" > $root/crontab; "
         "printf \"#!/bin/sh\\nexit 0\\n\" > $root/home/.local/bin/manual-tool; "
-        "chmod +x $root/nix-env-ok $root/nix-env-fail $root/crontab "
+        "chmod +x $root/nix-env-ok $root/nix-env-fail "
         "$root/home/.local/bin/manual-tool; "
-        "printf \"0 1 * * * declared-command\\n\" > $root/declared-crontab; "
-        "printf \"0 2 * * * installed-command\\n\" > $root/installed-crontab; "
         "git init -q $root/deployed; "
         "git -C $root/deployed config user.name vm-base; "
         "git -C $root/deployed config user.email vm-base@example.invalid; "
@@ -1693,8 +1657,6 @@ in
         f"XDG_STATE_HOME={drift_fixture}/state "
         f"NIXOS_DRIFT_NIX_ENV_BIN={drift_fixture}/nix-env-ok "
         f"NIXOS_DRIFT_DEPLOYED_CONFIG={drift_fixture}/deployed "
-        f"NIXOS_DRIFT_DECLARED_CRONTAB={drift_fixture}/declared-crontab "
-        f"NIXOS_DRIFT_CRONTAB_BIN={drift_fixture}/crontab "
         f"NIXOS_DRIFT_ANCHOR={drift_fixture}/anchor "
     )
     workstation.succeed(
@@ -1710,7 +1672,6 @@ in
         "manual-tool",
         "Deployed NixOS checkout has changes",
         "config.nix",
-        "Installed crontab differs from declaration",
         "Multiple worktrees share refs/heads/main",
         # Both sides of the one deliberately-writable declared file: the
         # promotion queue, and the silent revert.
@@ -1956,13 +1917,6 @@ in
         f"login output: {finding_login!r}"
     )
 
-    # RSI daily-reviewer cron. The plugin's install.sh keys idempotency on
-    # the tag comment, so the declarative line must keep it or a reinstall
-    # duplicates the entry.
-    assert (
-        "# recursive-self-improvement-analysis" in crontab_src
-    ), f"the RSI cron line should keep its tag comment (install.sh keys idempotency on it):\n{crontab_src}"
-
     # The gate itself, exercised rather than grepped. The VM has no
     # ~/.claude/recursive-self-improvement/config/config.json (that tree
     # is user runtime state, not flake content), which is precisely the
@@ -1972,9 +1926,7 @@ in
     # the VM happens to have (claude resolves on PATH here, the prompt
     # file does not), so assert on leaving the gate rather than on the
     # specific downstream complaint.
-    rsi_bin = workstation.succeed(
-        "grep -o '/nix/store/[^ ]*/bin/rsi-daily-review' /home/jonathan/.config/crontab | head -1"
-    ).strip()
+    rsi_bin = _re_jobs.search(r"/nix/store/[^ ;]*/bin/rsi-daily-review", job_execs).group(0)
     rsi_cfg_dir = "/home/jonathan/.claude/recursive-self-improvement/config"
 
     # WHERE the reviewer writes. ~/.claude is the live config repo the
@@ -2447,16 +2399,12 @@ in
     # headless mode, and ~/.claude is behind Claude Code's built-in
     # sensitive-path gate which --print short-circuits into a deny
     # (both probed 2026-08-01). Any --allowedTools Write/Bash grant in
-    # a cron line is therefore a silent no-op that misleads readers —
+    # a scheduled job is therefore a silent no-op that misleads readers —
     # headless writers must go through a trusted sink instead (see
     # rsiProposalSink in home/jonathan-linux.nix). Also refuse the
-    # opposite over-correction: permission-bypass flags on a cron
+    # opposite over-correction: permission-bypass flags on a scheduled
     # agent that reads untrusted transcript content.
-    # Comment lines are exempt so prose ABOUT the pattern can't trip it.
-    for cron_line in crontab_src.splitlines():
-        cron_line = cron_line.strip()
-        if not cron_line or cron_line.startswith("#"):
-            continue
+    for cron_line in job_execs.splitlines():
         assert (
             "--dangerously-skip-permissions" not in cron_line
         ), f"cron line bypasses permissions: {cron_line}"
@@ -2479,25 +2427,9 @@ in
     #
     # Asserted as an ABSENCE on purpose: a re-add would silently restore an
     # unattended writer to the config the harness reads live.
-    assert not any(
-        "/home/jonathan/.claude/sync-agent.sh" in _cron_command(line)
-        for line in crontab_src.splitlines()
-    ), (
-        "~/.claude must have no auto-commit cron entry — it is read-only, "
-        f"written only by claude-pull:\n{crontab_src}"
-    )
-
-    # superpowers is a PUBLIC fork of obra/superpowers and gitignores
-    # sync-agent.sh so local automation cannot leak upstream. The in-repo
-    # path therefore does not exist: pointing cron at it logged
-    # `No such file or directory` on every run and synced nothing. It must
-    # be driven through the canonical script via the SYNC_REPO override.
-    assert not any(
-        "/home/jonathan/Repos/superpowers/sync-agent.sh" in c
-        for c in [_cron_command(l) for l in crontab_src.splitlines()]
-    ), (
-        "superpowers gitignores sync-agent.sh (public fork), so this path "
-        f"cannot exist; it must not come back as a live entry:\n{crontab_src}"
+    assert "sync-agent.sh" not in all_user_execs, (
+        "~/.claude must have no auto-commit job — it is read-only, "
+        f"written only by claude-pull:\n{all_user_execs}"
     )
 
     # modules/nixos/kindle.nix installs a udev rule that stops
@@ -5678,8 +5610,8 @@ in
     #       entry, which hm.dag sorted ahead of installPackages,
     #       dconfSettings, installCrontab, kittyReloadConfig and
     #       reloadSystemd — so a malformed dcg.toml silently skipped eight
-    #       unrelated steps, including the crontab reinstall whose whole
-    #       purpose is to stop cron going stale. A guard that breaks
+    #       unrelated steps, including the crontab reinstall (since
+    #       replaced by user timers) and the systemd reload. A guard that breaks
     #       unrelated machinery when it fires is a guard that gets
     #       commented out.
     #   (h) dcg must not EDIT the operator's permission surface. Its
@@ -6540,10 +6472,9 @@ in
     # ahead of installPackages, dconfSettings, ensureClaudeLogsDir,
     # installCalibrePlugins, installCrontab, kittyReloadConfig,
     # onFilesChange and reloadSystemd. So a typo in dcg.toml silently
-    # skipped the crontab reinstall, which is the exact stale-crontab drift
-    # the comment above `installCrontab` in home/jonathan-linux.nix was
-    # written about, plus the systemd reload that makes changed user units
-    # take effect at all. The fix splits the check in two and makes the
+    # skipped the crontab reinstall (the crontab has since become user
+    # timers), plus the systemd reload that makes changed user units — those
+    # timers included — take effect at all. The fix splits the check in two and makes the
     # verdict entry depend on every other entry, so it sorts last: the
     # generation applies everything it can and then refuses to report
     # success. Read from the SAME failed run as the banner above, using the
@@ -6556,16 +6487,14 @@ in
     assert "dcgConfigState" in dcg_steps, (
         f"the dcg seed/marker step did not run at all: {dcg_steps}"
     )
-    # installCrontab specifically, because the stale-crontab drift is the
-    # documented incident this would re-create (see the comment above
-    # `installCrontab` in home/jonathan-linux.nix); reloadSystemd because
-    # skipping it is how changed user units quietly fail to take effect.
+    # reloadSystemd because skipping it is how changed user units (the
+    # scheduled jobs included) quietly fail to take effect.
     dcg_after_state = dcg_steps[dcg_steps.index("dcgConfigState") + 1:]
-    for dcg_late_step in ["installCrontab", "reloadSystemd"]:
+    for dcg_late_step in ["reloadSystemd"]:
         assert dcg_late_step in dcg_after_state, (
             f"activation never reached {dcg_late_step!r} on a run that "
             "failed only because dcg.toml was malformed. A guard whose "
-            "firing breaks the crontab reinstall and the systemd reload is "
+            "firing breaks the systemd reload is "
             "a guard that gets commented out, which turns one loud failure "
             f"into a permanent silent one. Order was: {dcg_steps}"
         )
