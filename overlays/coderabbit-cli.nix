@@ -11,6 +11,7 @@
 final: prev:
 let
   version = "0.9.9";
+  libPath = prev.lib.makeLibraryPath [ prev.libsecret ];
 in
 {
   coderabbit-cli = prev.stdenv.mkDerivation {
@@ -35,7 +36,7 @@ in
       runHook preInstall
       install -Dm755 coderabbit $out/libexec/coderabbit
       makeWrapper $out/libexec/coderabbit $out/bin/coderabbit \
-        --prefix LD_LIBRARY_PATH : ${prev.lib.makeLibraryPath [ prev.libsecret ]}
+        --prefix LD_LIBRARY_PATH : ${libPath}
       ln -s $out/bin/coderabbit $out/bin/cr
       runHook postInstall
     '';
@@ -44,7 +45,10 @@ in
     installCheckPhase = ''
       runHook preInstallCheck
       HOME=$TMPDIR $out/bin/coderabbit --version | grep -qx '${version}'
-      grep -q '${prev.libsecret}/lib' $out/bin/coderabbit
+      # The soname the binary dlopens, in the directory the wrapper adds.
+      grep -aq 'libsecret-1.so.0' $out/libexec/coderabbit
+      test -e ${libPath}/libsecret-1.so.0
+      grep -q '${libPath}' $out/bin/coderabbit
       runHook postInstallCheck
     '';
 
