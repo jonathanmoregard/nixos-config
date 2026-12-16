@@ -7,15 +7,19 @@
 #                                 the helper's summary, no temp file left
 #   SuccessExitStatus,          → record left as it was (proves nothing)
 #     ExecCondition skip
-#   stopped while activating    → record left as it was: systemd fails the
-#     (SIGTERM, or trapped and    oneshot with result=signal, but a shutdown,
-#     exit 143)                   logout or deploy restart is no verdict
+#   stopped or restarted        → record left as it was: systemd fails the
+#     while activating (SIGTERM,  oneshot with result=signal, but a shutdown,
+#     or trapped and exit 143)    logout or deploy restart is no verdict
+#   exit 141, no stop requested → recorded (a pipefail SIGPIPE is a failure)
 #   TimeoutStartSec kill        → recorded (result=timeout)
 #   system unit exits 0         → record cleared
-#   system record written       → the user session toasts it once, not again
-#                                 on a later directory change, and not lost
-#                                 when it lands while the toaster is busy or
-#                                 down (toasted on its next start)
+#   system record written       → the graphical session toasts it once, not
+#                                 again on a later directory change, and not
+#                                 lost when it lands before the session, while
+#                                 the toaster is busy or down, or while no
+#                                 notification daemon answers (retried).
+#                                 Counted where the toast lands: a stand-in
+#                                 daemon (unit-failure-notifyd.py) logs each.
 #   user unit exits non-zero    → ~/.local/state/claude-unit-failures/<unit>.json,
 #     (sandboxed home)            0600 in a 0700 dir, in the REAL home; offline
 #                                 toast suppressed when the helper asks for it
@@ -26,6 +30,7 @@
 { pkgs, inputs }:
 let
   unitFailure = import ../lib/unit-failure.nix { inherit pkgs; };
+  notifyd = pkgs.python3.withPackages (p: [ p.dbus-fast ]);
 in
 (import ./lib/common.nix { inherit pkgs inputs; }).mkMinimalTest {
   name = "vm-unit-failure";
@@ -43,6 +48,18 @@ in
           SuccessExitStatus = [ 75 ];
           ExecStopPost = [ (unitFailure.system { summary = "Probe failed; likely: the test told it to."; }) ];
         };
+      };
+
+      # What a desktop login does: pull in graphical-session.target, which
+      # refuses a manual start (NixOS's fake-graphical-session pattern).
+      systemd.user.targets.uf-session = {
+        bindsTo = [ "graphical-session.target" ];
+        before = [ "graphical-session.target" ];
+      };
+      systemd.user.services.uf-notifyd.serviceConfig = {
+        Type = "dbus";
+        BusName = "org.freedesktop.Notifications";
+        ExecStart = "${notifyd}/bin/python3 ${./unit-failure-notifyd.py} /tmp/uf-toasts";
       };
 
       systemd.user.services.uf-user-probe = {
@@ -74,21 +91,32 @@ in
         return f"su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) {cmd}'"
 
     def toasts():
-        return m.succeed(
-            as_user("journalctl --user -u unit-failure-toast.service --no-pager") + " || true"
-        ).count("unit-failure: toast uf-probe.service")
+        return m.succeed("cat /tmp/uf-toasts 2>/dev/null || true").count("uf-probe.service FAILED")
 
     def wait_toasts(n):
-        # Path-triggered, so asynchronous to the failing unit.
-        m.wait_until_succeeds(
-            as_user("journalctl --user -u unit-failure-toast.service --no-pager")
-            + f" | grep -c 'unit-failure: toast uf-probe.service' | grep -qx {n}",
-            timeout=60,
-        )
+        # Watcher-driven, so asynchronous to the failing unit.
+        m.wait_until_succeeds(f"test \"$(grep -c 'uf-probe.service FAILED' /tmp/uf-toasts)\" = {n}", timeout=60)
 
     m.wait_for_unit("multi-user.target")
     m.wait_for_unit("default.target", "jonathan")
-    m.wait_until_succeeds(as_user("systemctl --user is-active unit-failure-toast.service"))
+
+    # ── system: exit 141 with no stop requested (a pipefail SIGPIPE) is a
+    #    failure, recorded at boot before any desktop session exists ──
+    probe("exit 141")
+    m.fail("systemctl start uf-probe.service")
+    rec = json.loads(m.succeed(f"cat {record}"))
+    assert rec["result"] == "exit-code" and rec["exit_status"] == "141", rec
+
+    # ── the session appears with no notification daemon yet: the toast does
+    #    not land and is retried until one answers, then lands once ──
+    m.fail(as_user("systemctl --user is-active unit-failure-toast.service"))
+    m.succeed(as_user("systemctl --user start uf-session.target"))
+    m.wait_until_succeeds(
+        as_user("journalctl --user -u unit-failure-toast.service --no-pager") + " | grep -q 'notify-send failed'"
+    )
+    assert toasts() == 0, toasts()
+    m.succeed(as_user("systemctl --user start uf-notifyd.service"))
+    wait_toasts(1)
 
     # ── system: a clean run records nothing ──
     probe("exit 0")
@@ -118,8 +146,8 @@ in
     log = m.succeed("journalctl -u uf-probe.service --no-pager")
     assert "uf-probe.service FAILED (result=exit-code status=1)" in log, log
 
-    # The user session raises the toast once for that record.
-    wait_toasts(1)
+    # The session raises the toast once for that record.
+    wait_toasts(2)
 
     # ── system: a skip (SuccessExitStatus) leaves it ──
     probe("exit 75")
@@ -144,6 +172,18 @@ in
         print("[diag] stop: " + m.succeed("journalctl -u uf-probe.service --no-pager | tail -3"))
         assert json.loads(m.succeed(f"cat {record}"))["invocation_id"] == invocation, body
 
+    # A deploy restarts the unit: the run the restart stops is no verdict either.
+    probe("exec sleep 600")
+    m.succeed("systemctl start --no-block uf-probe.service")
+    m.wait_until_succeeds("pgrep -x sleep")
+    first = m.succeed("systemctl show -P InvocationID uf-probe.service").strip()
+    m.succeed("systemctl restart --no-block uf-probe.service")
+    m.wait_until_succeeds(f"systemctl show -P InvocationID uf-probe.service | grep -vqx {first}")
+    m.wait_until_succeeds("pgrep -x sleep")
+    m.succeed("systemctl stop uf-probe.service")
+    print("[diag] restart: " + m.succeed("journalctl -u uf-probe.service --no-pager | tail -6"))
+    assert json.loads(m.succeed(f"cat {record}"))["invocation_id"] == invocation
+
     # ── system: a TimeoutStartSec kill is a failure ──
     m.succeed(
         "mkdir -p /run/systemd/system/uf-probe.service.d"
@@ -156,12 +196,12 @@ in
     m.succeed("rm -r /run/systemd/system/uf-probe.service.d && systemctl daemon-reload")
     rec = json.loads(m.succeed(f"cat {record}"))
     assert rec["result"] == "timeout" and rec["invocation_id"] != invocation, rec
-    wait_toasts(2)
+    wait_toasts(3)
 
     # The directory changed again (no new record): no further toast.
     m.succeed("touch /var/lib/unit-failures/.unrelated && rm /var/lib/unit-failures/.unrelated")
     m.sleep(3)
-    assert toasts() == 2, toasts()
+    assert toasts() == 3, toasts()
 
     # ── system: the next clean run clears it ──
     probe("exit 0")
@@ -172,7 +212,7 @@ in
     probe("exit 2")
     m.fail("systemctl start uf-probe.service")
     m.succeed(f"test -e {record}")
-    wait_toasts(3)
+    wait_toasts(4)
 
     # ── a record that lands while the toaster is busy is toasted too ──
     # A FIFO renamed in as a record holds the toaster in its read until the
@@ -184,7 +224,7 @@ in
     probe("exit 4")
     m.fail("systemctl start uf-probe.service")
     m.succeed(f"echo x > {hold}")
-    wait_toasts(4)
+    wait_toasts(5)
     m.succeed(f"rm {held} && timeout 5 sh -c 'exec 3<>{hold}; echo x >&3; sleep 1'; rm {hold}")
 
     # ── the toaster's first scan: a record written while it was down toasts
@@ -193,10 +233,10 @@ in
     probe("exit 5")
     m.fail("systemctl start uf-probe.service")
     m.succeed(as_user("systemctl --user start unit-failure-toast.service"))
-    wait_toasts(5)
+    wait_toasts(6)
     m.succeed(as_user("systemctl --user restart unit-failure-toast.service"))
     m.sleep(3)
-    assert toasts() == 5, toasts()
+    assert toasts() == 6, toasts()
 
     # ── a record write that fails leaves no temp file and no record ──
     m.succeed(f"rm -f {record}")

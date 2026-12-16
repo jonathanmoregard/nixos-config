@@ -3888,13 +3888,14 @@ in
         f"{agg_auth_failure}"
     )
     SUPPRESSED = "network offline — desktop notification suppressed"
-    TOASTED = "unit-failure: toast aggregator-ingest.service"
     offline_journal = agg_journal()
     assert SUPPRESSED in offline_journal, (
         "failure recorder did not suppress its toast while offline:\n"
         f"{offline_journal}"
     )
-    assert TOASTED not in offline_journal, offline_journal
+    # A toast attempt logs one of these, whether or not a daemon took it.
+    TOAST_ATTEMPTS = ["unit-failure: toasted aggregator-ingest.service", "notify-send failed (no notification daemon"]
+    assert not any(t in offline_journal for t in TOAST_ATTEMPTS), offline_journal
 
     # (3) and (4) inject exact exit codes by overriding ONLY ExecStart. The
     # rest of the unit — and with it the ExecStopPost recorder under test —
@@ -3977,7 +3978,7 @@ in
         "recorder suppressed its toast although the probe target was reachable:\n"
         f"{online_journal}"
     )
-    assert TOASTED in online_journal, online_journal
+    assert any(t in online_journal for t in TOAST_ATTEMPTS), online_journal
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user unset-environment NETWORK_ONLINE_PROBE'"

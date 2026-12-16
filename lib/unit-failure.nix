@@ -34,7 +34,7 @@ let
 
   bin = pkgs.writeShellApplication {
     name = "unit-failure";
-    runtimeInputs = [ pkgs.coreutils pkgs.inotify-tools pkgs.jq pkgs.libnotify networkOnline ];
+    runtimeInputs = [ pkgs.coreutils pkgs.gawk pkgs.inotify-tools pkgs.jq pkgs.libnotify pkgs.systemd networkOnline ];
     text = import ./script.nix ./unit-failure.sh { inherit systemDir; };
   };
 

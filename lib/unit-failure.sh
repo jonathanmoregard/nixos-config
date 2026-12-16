@@ -5,14 +5,13 @@
 #       ExecStopPost=+ of unit NAME. SERVICE_RESULT/EXIT_STATUS/INVOCATION_ID
 #       come from systemd. A run that exited 0 clears the record. A run that
 #       proves nothing leaves it as it was: a skip (SuccessExitStatus,
-#       ExecCondition) or a stop mid-run (shutdown, logout, deploy restart),
-#       seen as the run ending on one of systemd's clean-exit signals
-#       (systemd.exec(5): HUP INT TERM PIPE), raw or as a shell's 128+n.
-#       Anything else, a TimeoutStartSec kill (result=timeout) included,
-#       writes it.
+#       ExecCondition) or a run systemd was asked to stop (shutdown, logout,
+#       deploy restart). Anything else, a TimeoutStartSec kill and an exit
+#       that merely looks like a signal (141, 143) included, writes it.
 #   unit-failure toast-watch
-#       User session: toast each system record not toasted yet, now and
-#       after every later change to the record directory.
+#       Graphical session: toast each system record not toasted yet, now and
+#       after every later change to the record directory; a toast no
+#       notification daemon took is retried until one does.
 #
 # Record (read by ~/.claude/hooks/unit-failure-health.py at SessionStart):
 # unit, result, exit_status, invocation_id, failed_at, summary, inspect.
@@ -23,17 +22,30 @@ toast() {
   unit=$(jq -r .unit "$rec")
   summary=$(jq -r .summary "$rec" | head -c 300)
   inspect=$(jq -r .inspect "$rec")
-  echo "unit-failure: toast $unit"
   if ! notify-send -u critical -a unit-failure "$unit FAILED" "$summary Inspect: $inspect"; then
     echo "notify-send failed (no notification daemon on the session bus?); $rec still reaches Claude"
+    return 1
   fi
+  echo "unit-failure: toasted $unit"
+}
+
+# A stop or restart job queued for the unit is systemd's own word that this
+# run was stopped, not that it failed. systemctl reaches the manager over its
+# private socket, which outlives the D-Bus broker during shutdown; list-jobs
+# has no JSON mode, its columns are ID UNIT TYPE STATE.
+stop_requested() {
+  local unit=$1 type
+  shift
+  type=$(systemctl "$@" list-jobs --no-legend --plain -- "$unit" | awk -v unit="$unit" '$2 == unit { print $3 }') || return 1
+  [ "$type" = stop ] || [ "$type" = restart ]
 }
 
 record() {
   local mode=$1 name=$2 spec=$3 dir dir_mode file_mode scope
+  local -a manager=()
   case "$mode" in
     system) dir=@systemDir@ dir_mode=0755 file_mode=0644 scope="" ;;
-    user) dir="$HOME/.local/state/claude-unit-failures" dir_mode=0700 file_mode=0600 scope="--user " ;;
+    user) dir="$HOME/.local/state/claude-unit-failures" dir_mode=0700 file_mode=0600 scope="--user " manager=(--user) ;;
     *) echo "unit-failure: bad mode $mode" >&2; exit 64 ;;
   esac
   local unit="$name.service" rec="$dir/$name.json"
@@ -42,10 +54,11 @@ record() {
   case "$result:$status" in
     success:0) rm -f -- "$rec"; return 0 ;;
     success:* | exec-condition:*) return 0 ;;
-    signal:HUP | signal:INT | signal:TERM | signal:PIPE | exit-code:129 | exit-code:130 | exit-code:141 | exit-code:143)
-      echo "$unit stopped mid-run (result=$result status=$status); record left as it was"
-      return 0 ;;
   esac
+  if stop_requested "$unit" "${manager[@]}"; then
+    echo "$unit stopped mid-run (result=$result status=$status); record left as it was"
+    return 0
+  fi
 
   local summary inspect
   if [ "$(jq -r 'has("summaryCommand")' "$spec")" = true ]; then
@@ -81,16 +94,19 @@ record() {
     if [ "$(jq -r .quietOffline "$spec")" = true ] && ! network-online; then
       echo "network offline — desktop notification suppressed"
     else
-      toast "$rec"
+      toast "$rec" || true
     fi
   fi
 }
 
 # Seen = this record's failed_at + invocation id, so a rewrite of the same
-# record never toasts twice and a new failure always does.
+# record never toasts twice and a new failure always does. A record is marked
+# seen only once a daemon took its toast; `unsent` asks the watch to retry.
+unsent=0
 toast_new() {
   local seen="${XDG_STATE_HOME:-$HOME/.local/state}/unit-failure-toast" rec name key
   mkdir -p -- "$seen"
+  unsent=0
   for rec in @systemDir@/*.json; do
     [ -e "$rec" ] || continue
     name=$(basename "$rec" .json)
@@ -101,8 +117,11 @@ toast_new() {
     if [ "$(cat "$seen/$name" 2>/dev/null)" = "$key" ]; then
       continue
     fi
-    toast "$rec"
-    printf '%s\n' "$key" > "$seen/$name"
+    if toast "$rec"; then
+      printf '%s\n' "$key" > "$seen/$name"
+    else
+      unsent=1
+    fi
   done
 }
 
@@ -111,11 +130,23 @@ toast_new() {
 # scan was never toasted, and a burst of changes hit the service's start
 # limit, which stopped the path unit for the rest of the session. The kernel
 # queues what lands during a scan; the first scan runs once the watch is up.
+# While a toast is unsent, 30 quiet seconds rescan too.
 toast_watch() {
-  local line
-  while IFS= read -r line; do
+  local line rc
+  local -a retry
+  exec 3< <(inotifywait -m -e moved_to -e close_write --format %f @systemDir@ 2>&1)
+  while :; do
+    retry=()
+    [ "$unsent" = 0 ] || retry=(-t 30)
+    rc=0
+    IFS= read -r "${retry[@]}" line <&3 || rc=$?
+    if [ "$rc" -gt 128 ]; then
+      line=retry
+    elif [ "$rc" -ne 0 ]; then
+      break
+    fi
     [ "$line" = "Setting up watches." ] || toast_new
-  done < <(inotifywait -m -e moved_to -e close_write --format %f @systemDir@ 2>&1)
+  done
   echo "unit-failure: watch on @systemDir@ ended"
   return 1
 }
