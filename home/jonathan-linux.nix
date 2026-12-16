@@ -395,6 +395,12 @@ let
   #     what that replaced. Work reaches master through worktrees and PRs.
   #   - permission-ledger nightly evaluator (2026-12): deleted from
   #     claude-config.
+  # Exit 0 when the Stockholm wall-clock hour is in [$1, $2).
+  withinHours = pkgs.writeShellScript "within-hours" ''
+    h=$(TZ=Europe/Stockholm ${pkgs.coreutils}/bin/date +%H)
+    [ $((10#$h)) -ge "$1" ] && [ $((10#$h)) -lt "$2" ]
+  '';
+
   scheduledJobs = {
     claude-date-check = {
       description = "Weekly date-checker";
@@ -434,9 +440,14 @@ let
     # before spending anything unless it is exactly true, so pausing it is a
     # JSON edit, not a rebuild. The model runs read-only and emits stdout
     # proposal blocks a trusted sink persists; see rsiDailyReview above.
+    # A tick missed while suspended is skipped, as under cron, rather than
+    # spending an hour of Opus at morning resume: the run is allowed only
+    # between 03:00 and 05:00. A manual `systemctl --user start` outside that
+    # window is skipped too; run the binary directly instead.
     rsi-daily-review = {
       description = "Recursive Self-Improvement daily reviewer";
       onCalendar = "*-*-* 03:20:00";
+      hours = { from = 3; until = 5; };
       exec = "${rsiDailyReview}/bin/rsi-daily-review";
       log = "review-agent.log";
     };
@@ -521,6 +532,9 @@ in
       Type = "oneshot";
       ExecStart = job.exec;
       Environment = [ "PATH=${jobPath}" "CLAUDE_PIPELINE_INTERNAL=1" ];
+    } // lib.optionalAttrs (job ? hours) {
+      # Outside the window the run is a condition skip, not a failure.
+      ExecCondition = "${withinHours} ${toString job.hours.from} ${toString job.hours.until}";
     } // lib.optionalAttrs (job ? log) {
       # stderr inherits stdout, as the crontab's `>> log 2>&1` did.
       StandardOutput = "append:${config.home.homeDirectory}/.claude/logs/${job.log}";
