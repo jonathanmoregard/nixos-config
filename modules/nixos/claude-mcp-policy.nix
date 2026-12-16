@@ -5,9 +5,10 @@
 # boundary: an unsandboxed agent running as the user can still run a binary
 # itself or start claude without this policy (design: Fable, 2026-11-21).
 # Rule: every argv element after the command is an absolute trusted-prefix path
-# without "..", appears verbatim in that entry's literalArgs (never a path), or
-# appears verbatim in its writablePathArgs: a named, deliberate exception for an
-# agent-writable path. Env is not compared by the managed allowlist, so it is
+# without "..", appears verbatim in that entry's literalArgs (no "/" allowed
+# there), or appears verbatim in its writablePathArgs: a named, deliberate
+# exception for one absolute agent-writable path without "..".
+# literalArgs is still trusted to name no file: a bare "x.js" there passes. Env is not compared by the managed allowlist, so it is
 # out of scope.
 # Reviewers: don't report new argv forms; report only a concrete input that
 # satisfies this rule and still loads untrusted code (e.g. a trusted-prefix path
@@ -72,7 +73,7 @@ let
       literalArgs = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Arguments allowed verbatim although they are not trusted-prefix paths, e.g. a flag or subcommand. Never a path.";
+        description = "Arguments allowed verbatim although they are not trusted-prefix paths, e.g. a flag or subcommand. No \"/\"; never a file name.";
       };
       writablePathArgs = lib.mkOption {
         type = lib.types.listOf lib.types.str;
@@ -124,6 +125,10 @@ in
       {
         assertion = lib.all (s: !(lib.any (lib.hasInfix "/") s.literalArgs)) (lib.attrValues stdio);
         message = "claude.mcp: literalArgs must not hold a path; declare an agent-writable path in writablePathArgs";
+      }
+      {
+        assertion = lib.all (s: lib.all (p: lib.hasPrefix "/" p && !hasDotDot p) s.writablePathArgs) (lib.attrValues stdio);
+        message = "claude.mcp: writablePathArgs must be absolute paths without \"..\"";
       }
       {
         assertion = storeLiterals == [ ];
