@@ -39,11 +39,11 @@
 #      skipped run without a human relaying it. A file left with
 #      `finished_at: null` means the wrapper died mid-run (killed by
 #      TimeoutStartSec, OOM, reboot) — also a signal.
-#   2. The journal: the OnFailure notifier's first line is unconditional
-#      and names the units + log to inspect (tests/base.nix asserts it).
+#   2. The shared failure record (lib/unit-failure.nix), whose summary
+#      names the log and outcome file (tests/base.nix asserts it).
 #   3. `notify-send -u critical`, best-effort — no notification daemon
-#      (VM, bare TTY) must not turn the notifier itself red, but the
-#      fallback is logged so it is diagnosable.
+#      (VM, bare TTY) must not turn the recorder red, but the fallback is
+#      logged so it is diagnosable.
 #
 # Store paths, not the user manager's PATH: `writeShellApplication`
 # prepends coreutils/libnotify, and python3 is spelled absolutely. The
@@ -69,11 +69,7 @@ let
     };
   };
 
-  failureNotify = pkgs.writeShellApplication {
-    name = "ai-router-ranking-failure-notify";
-    runtimeInputs = [ pkgs.coreutils pkgs.libnotify ];
-    text = builtins.readFile ./ai-router-ranking-failure-notify.sh;
-  };
+  unitFailure = import ../lib/unit-failure.nix { inherit pkgs; };
 in
 {
   # Repo-managed launchers. Rendered into hm-session-vars.sh, which the
@@ -82,10 +78,7 @@ in
   home.sessionPath = [ "$HOME/.claude/bin" ];
 
   systemd.user.services.ai-router-ranking = {
-    Unit = {
-      Description = "ai-router ranking-evidence updater";
-      OnFailure = [ "ai-router-ranking-failure-notify.service" ];
-    };
+    Unit.Description = "ai-router ranking-evidence updater";
     Service = {
       Type = "oneshot";
       ExecStart = "${rankingRunner}/bin/ai-router-ranking-run";
@@ -98,17 +91,13 @@ in
       # The updater bounds each source fetch itself (--timeout-s); this
       # is the backstop for a hang anywhere else (app-server RPC, DNS).
       # A kill here leaves finished_at null in the outcome file — see the
-      # header — and fires OnFailure like any other non-zero exit.
+      # header — and is recorded like any other failure.
       TimeoutStartSec = "15min";
-    };
-  };
-
-  # Activated only via OnFailure — no Install section on purpose.
-  systemd.user.services.ai-router-ranking-failure-notify = {
-    Unit.Description = "Notification: ai-router ranking updater failed";
-    Service = {
-      Type = "oneshot";
-      ExecStart = "${failureNotify}/bin/ai-router-ranking-failure-notify";
+      ExecStopPost = [
+        (unitFailure.user {
+          summary = "ai-router ranking updater failed. Log: ~/.local/share/ai-router/ranking.log; outcome: ~/.local/state/ai-router/ranking.last-run.json.";
+        })
+      ];
     };
   };
 

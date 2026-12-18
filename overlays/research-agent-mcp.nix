@@ -8,10 +8,12 @@
 #  1. The injection-scanner L3 honeypot calls Anthropic + OpenAI on every
 #     scan. Without ANTHROPIC_API_KEY / OPENAI_API_KEY in the spawn env,
 #     smoke fails closed and the server exits before binding stdio.
-#  2. The research agent itself (inside the dev container) needs EXA +
-#     TAVILY for search providers and a Claude Code OAuth token to drive
-#     the headless `claude` CLI. Without these, `research()` calls fail
-#     at the first tool invocation with `<provider>-api-key not in keyring`.
+#  2. The research agent itself (inside the microvm) needs a Claude Code
+#     OAuth token to drive the headless `claude` CLI. Its search, shopping
+#     and trademark API keys are NOT read here: research-broker
+#     (modules/nixos/research-broker.nix) holds them host-side, and the
+#     MCP server registers each run on the broker's admin socket. Only
+#     EXA_API_KEY stays, for the host-side fast path (depth=fast).
 #
 # The MCP server's secret loader prefers env vars before falling back to
 # the GNOME keyring (see `_SECRET_ENV` in mcp_server/server.py). On NixOS
@@ -23,7 +25,7 @@
 # execs the packaged environment's Python on a generated bootstrap with only
 # non-secret configuration. The bootstrap first makes the final Python process
 # non-dumpable, then reads the agenix files and runs the server module in
-# process. This ordering keeps the twelve values out of the shell
+# process. This ordering keeps the five values out of the shell
 # environment and blocks same-UID reads through /proc before a value is
 # present in memory. The bootstrap also strips them from Python subprocess
 # environments, because execve would otherwise reset dumpability in each
@@ -51,23 +53,12 @@ let
     # injection-scanner L2 (Lakera Guard) is fail-closed — without this the
     # scanner rejects every report. This must be a real key.
     LAKERA_API_KEY = "/run/agenix/lakera-api-key";
+    # Host-side Exa fast path (depth=fast) only; the in-VM search goes
+    # through research-broker, which reads its own copy.
     EXA_API_KEY = "/run/agenix/exa-api-key";
-    TAVILY_API_KEY = "/run/agenix/tavily-api-key";
     CLAUDE_CODE_OAUTH_TOKEN = "/run/agenix/claude-token";
-
-    # EUIPO OAuth2 client_credentials for the trademark_shim. Both files
-    # start empty until the developer-portal subscription is approved. The
-    # shim treats an empty value as unset and errors only when called, so an
-    # empty but readable file is valid configuration.
-    EUIPO_CLIENT_ID = "/run/agenix/euipo-client-id";
-    EUIPO_CLIENT_SECRET = "/run/agenix/euipo-client-secret";
-
-    # eBay + Tradera use the same placeholder model: empty until developer
-    # keys are filled in, with an empty value meaning "not configured".
-    EBAY_CLIENT_ID = "/run/agenix/ebay-client-id";
-    EBAY_CLIENT_SECRET = "/run/agenix/ebay-client-secret";
-    TRADERA_APP_ID = "/run/agenix/tradera-app-id";
-    TRADERA_APP_KEY = "/run/agenix/tradera-app-key";
+    # Tavily, EUIPO, eBay and Tradera keys are root-only and read by
+    # research-broker alone (LoadCredential); reading them here would fail.
   };
 
   researchAgentMcpBootstrap = pkgs.writeText "research-agent-mcp-bootstrap.py" ''
@@ -148,7 +139,7 @@ let
     # execve resets dumpability, so a subprocess that inherited os.environ
     # would recreate the same /proc leak in (for example) the server's git and
     # ssh children. Make Python's subprocess boundary copy the requested
-    # environment and remove only these twelve secret variables. The server
+    # environment and remove only these five secret variables. The server
     # already sends agent-side credentials to ssh over stdin, not its env.
     original_popen = subprocess.Popen
 

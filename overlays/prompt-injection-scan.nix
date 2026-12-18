@@ -1,7 +1,6 @@
 # `pkgs.prompt-injection-scan` — a local, offline prompt-injection
-# classifier for the ~/.claude batch jobs: the permission-ledger aggregator's
-# injection pass and the RSI plugin's scan_content.py (which delegates to
-# this binary when it is on PATH).
+# classifier for the ~/.claude batch jobs: the RSI plugin's scan_content.py
+# (which delegates to this binary when it is on PATH).
 #
 # Model: ProtectAI deberta-v3-base-prompt-injection-v2 (Apache-2.0, ungated)
 # — the same classifier llm-guard's PromptInjection scanner runs — using the

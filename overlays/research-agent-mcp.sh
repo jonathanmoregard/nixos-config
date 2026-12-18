@@ -42,6 +42,11 @@ export RESEARCH_ACTIVITY_FILE="${RESEARCH_ACTIVITY_FILE:-/run/research-agent/act
 # the read-only store; keep writing where the checkout run did.
 export RESEARCH_REPORTS_DIR="${RESEARCH_REPORTS_DIR:-$HOME/Repos/research-agent/reports}"
 
+# research-broker admin socket (0600 jonathan): the MCP server registers
+# each research call here and hands the per-run token it gets to the VM.
+# Override-friendly like the others.
+export RESEARCH_BROKER_ADMIN="${RESEARCH_BROKER_ADMIN:-/run/research-broker/admin.sock}"
+
 # The bootstrap is the final process. It disables dumpability before
 # reading agenix, then runs mcp_server.server in-process; this shell
 # never receives a secret value.

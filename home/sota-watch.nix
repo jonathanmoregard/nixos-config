@@ -27,25 +27,17 @@
 # writes to an ignored path and stops there.
 # Same guard-path semantics: missing runner script → log skip + exit 0.
 #
-# OnFailure notification: the runner sat red for 11 days (2026-07-17 →
+# Failure record: the runner sat red for 11 days (2026-07-17 →
 # 2026-07-28, expired OAuth token) and nothing surfaced it — a daily
-# oneshot has no user watching its journal. Same direct notify-send
-# pattern as the healthcheck user units (research-agent-microvm-
-# healthcheck.nix): sota-watch already runs on the user manager, so no
-# root→user flag-file hop is needed. Both services share this
-# notifier — the message is generic ("SOTA-watch failed") and the
-# journal line names the failing unit for triage. The notify script
-# always emits a journal marker first (asserted by tests/base.nix,
-# works headless), then attempts the desktop notification best-effort
-# — a missing notification daemon (VMs, bare TTY) must not turn the
-# notifier itself red, but the fallback is logged so it's diagnosable.
+# oneshot has no user watching its journal. Both units record through
+# lib/unit-failure.nix (a record the next Claude session reads, plus a
+# toast suppressed while offline), with the same likely-cause summary.
 let
-  networkOnline = import ./network-online-script.nix { inherit pkgs; };
-
-  failureNotifyScript = pkgs.writeShellScript "sota-watch-failure-notify" (import ../lib/script.nix ./sota-watch-failure-notify.sh {
-    networkOnline = networkOnline;
-    libnotify = pkgs.libnotify;
-  });
+  unitFailure = import ../lib/unit-failure.nix { inherit pkgs; };
+  failureRecord = unitFailure.user {
+    summary = "SOTA-watch failed. Likely: Claude usage limit, invalid /run/agenix/claude-token (regenerate: claude setup-token), research-agent MCP down, or sheet fetch failure. Logs: ~/.local/share/sota-watch/run.log, refresh-roster.log.";
+    quietOffline = true;
+  };
 
   # Log-rotation helper shared by both wrappers. Single-generation
   # size-cap rotation: each runner appends output forever otherwise.
@@ -71,28 +63,17 @@ in
   # `Bash(notify-send*)` for medium/high findings, but the binary was
   # never in the user profile — every notification attempt since the
   # first run exited 127, silently (only surfaced in the run.log JSON).
-  # The OnFailure unit below is immune (absolute store path), but the
+  # The failure recorder is immune (absolute store path), but the
   # in-run notification path needs the binary resolvable. tests/base.nix
   # asserts this so the allowlist can't go dead again.
   home.packages = [ pkgs.libnotify ];
 
   systemd.user.services.sota-watch = {
-    Unit = {
-      Description = "SOTA-watch daily runner";
-      OnFailure = [ "sota-watch-failure-notify.service" ];
-    };
+    Unit.Description = "SOTA-watch daily runner";
     Service = {
       Type = "oneshot";
       ExecStart = "${runnerScript}";
-    };
-  };
-
-  # Activated only via OnFailure — no Install section on purpose.
-  systemd.user.services.sota-watch-failure-notify = {
-    Unit.Description = "Desktop notification: SOTA-watch runner failed";
-    Service = {
-      Type = "oneshot";
-      ExecStart = "${failureNotifyScript}";
+      ExecStopPost = [ failureRecord ];
     };
   };
 
@@ -107,13 +88,11 @@ in
   };
 
   systemd.user.services.sota-watch-refresh-roster = {
-    Unit = {
-      Description = "SOTA-watch AI power-users roster refresh from source sheet";
-      OnFailure = [ "sota-watch-failure-notify.service" ];
-    };
+    Unit.Description = "SOTA-watch AI power-users roster refresh from source sheet";
     Service = {
       Type = "oneshot";
       ExecStart = "${refreshRosterScript}";
+      ExecStopPost = [ failureRecord ];
     };
   };
 

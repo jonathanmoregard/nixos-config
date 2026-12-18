@@ -59,9 +59,6 @@ in
     nodejs_22
     pnpm
     gitleaks
-    # Credential pass of the permission-ledger aggregator and the proposal
-    # intake gate (~/.claude); both fail open ("unavailable") without it.
-    detect-secrets
     # `gh` here is the App-token wrapper (home/gh-host-token.nix), not pkgs.gh:
     # it shadows /run/current-system/sw/bin/gh and fails closed without a
     # fresh host token.
@@ -74,10 +71,9 @@ in
     # The git-broker MCP (~/.claude/mcps/git-broker) runs every Git op
     # inside bwrap resolved from PATH and fails closed without it.
     bubblewrap
-    # The sandbox policy back-check (~/.claude/runtime/scripts/sandbox-backcheck.py)
-    # parses every replayed command with `shfmt -ln bash --to-json`; without it
-    # on PATH each call classifies as "unknown:shfmt-unavailable" and the survey
-    # reports nothing. Override the binary with SANDBOX_BACKCHECK_SHFMT.
+    # claude-config's agent-e2e grader parses each refused Bash command with
+    # `shfmt` (tests/agent-e2e/_lib/denied.py), so `denied` can tell which
+    # command a flag belongs to.
     shfmt
     # Fonts
     nerd-fonts.jetbrains-mono

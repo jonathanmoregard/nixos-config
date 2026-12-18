@@ -75,11 +75,11 @@
     import json
 
     record = "/var/lib/unit-failures/nix-gc.json"
-    marker = "nix-gc-failure-notify: recorded"
+    marker = "unit-failure: recorded"
 
     def notifier_runs():
         out = workstation.succeed(
-            "journalctl -u nix-gc-failure-notify.service --no-pager || true"
+            "journalctl -u nix-gc.service --no-pager || true"
         )
         return out.count(marker)
 
@@ -110,13 +110,10 @@
         before = notifier_runs()
         workstation.fail("systemctl start nix-gc.service")
         workstation.succeed("systemctl is-failed nix-gc.service")
-        workstation.wait_until_succeeds(
-            f"journalctl -u nix-gc-failure-notify.service --no-pager | grep -c '{marker}' "
-            f"| grep -qx {before + 1}",
-            timeout=60,
-        )
-        log = workstation.succeed("journalctl -u nix-gc-failure-notify.service --no-pager")
-        assert "nix-gc FAILED (result=exit-code" in log, log
+        # Recorded by the unit's own ExecStopPost, before `start` returns.
+        assert notifier_runs() == before + 1, notifier_runs()
+        log = workstation.succeed("journalctl -u nix-gc.service --no-pager")
+        assert "nix-gc.service FAILED (result=exit-code" in log, log
 
         # The record is valid JSON, names the unit, and an unprivileged
         # user (the Claude session) can read it.

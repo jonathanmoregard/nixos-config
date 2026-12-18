@@ -37,15 +37,12 @@
 # alone is not enough — it reaches Jonathan, never the Claude session
 # that could fix it (2026-08-31 constraint). So:
 #
-#   OnFailure=nix-gc-failure-notify.service (system, root) logs a journal
-#     marker and writes /var/lib/unit-failures/nix-gc.json, the durable
-#     world-readable record that ~/.claude's SessionStart hook
-#     (hooks/unit-failure-health.py) puts into every session's context.
-#   A user path unit watches that record and raises a critical toast —
-#     the nixos-deploy pattern (system writes a file, the user manager
-#     owns the session bus).
-#   postStop deletes the record after a successful run, so it always
-#     means "the last run failed", never "a run once failed".
+#   ExecStopPost records the failure through lib/unit-failure.nix: a
+#     durable, world-readable /var/lib/unit-failures/nix-gc.json that
+#     ~/.claude's SessionStart hook (hooks/unit-failure-health.py) puts
+#     into every session's context, plus a critical toast from the user
+#     session. The next successful run deletes it, so it always means "the
+#     last run failed", never "a run once failed".
 #
 # Known limit: age is registration time, not last use. A closure that
 # stays unchanged and unrooted for longer than `days` is still collected
@@ -57,29 +54,12 @@ let
   cfg = config.services.nixGcKeepRecent;
   rootsDir = "/nix/var/nix/gcroots/keep-recent";
 
-  # One JSON record per failed system unit, <unit>.json. Read by
-  # ~/.claude/hooks/unit-failure-health.py at SessionStart; another
-  # system unit opts in by writing the same shape here.
-  failuresDir = "/var/lib/unit-failures";
-  record = "${failuresDir}/nix-gc.json";
+  unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
-  # Activated only via OnFailure (no wantedBy). Journal first, then the
-  # record, written atomically so the hook never reads half a file.
-  failureNotify = pkgs.writeShellApplication {
-    name = "nix-gc-failure-notify";
-    runtimeInputs = [ pkgs.jq pkgs.coreutils ];
-    text = import ../../lib/script.nix ./nix-gc-failure-notify.sh {
-      failuresDir = failuresDir;
-      record = record;
-    };
-  };
-
-  # Runs on success and failure alike; only a successful run clears the
-  # failure record.
+  # Runs on success and failure alike.
   postStop = pkgs.writeShellScript "nix-gc-post-stop" (import ../../lib/script.nix ./nix-gc-post-stop.sh {
     coreutils = pkgs.coreutils;
     rootsDir = rootsDir;
-    record = record;
   });
 
   pinRecent = pkgs.writeShellApplication {
@@ -92,6 +72,8 @@ let
   };
 in
 {
+  imports = [ ./unit-failures.nix ];
+
   options.services.nixGcKeepRecent.days = lib.mkOption {
     type = lib.types.ints.positive;
     default = 7;
@@ -116,32 +98,11 @@ in
     systemd.services.nix-gc = {
       preStart = "${lib.getExe pinRecent}";
       postStop = "${postStop}";
-      unitConfig.OnFailure = "nix-gc-failure-notify.service";
-    };
-
-    systemd.services.nix-gc-failure-notify = {
-      description = "Record and announce a failed scheduled Nix GC";
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = lib.getExe failureNotify;
-      };
-    };
-
-    # Toast: PathChanged fires on close-after-write or rename into place,
-    # once per recorded failure.
-    systemd.user.paths.nix-gc-failure-toast = {
-      wantedBy = [ "default.target" ];
-      pathConfig.PathChanged = record;
-    };
-    systemd.user.services.nix-gc-failure-toast = {
-      description = "Desktop notification: scheduled Nix GC failed";
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = pkgs.writeShellScript "nix-gc-failure-toast" (import ../../lib/script.nix ./nix-gc-failure-toast.sh {
-          record = record;
-          libnotify = pkgs.libnotify;
-        });
-      };
+      serviceConfig.ExecStopPost = [
+        (unitFailure.system {
+          summary = "Scheduled Nix garbage collection failed; no scheduled GC runs until this is fixed (the keep-recent pin step fails closed).";
+        })
+      ];
     };
   };
 }

@@ -54,7 +54,7 @@ while true; do
     echo "aggregator-ingest: network not reachable after $((SECONDS - wait_start))s (api.github.com:443) — running anyway; network sources will report errors" >&2
     # The run will exit 3 on the network sources alone. Drop the
     # in-process notifier for this run so being offline does not
-    # raise a CRITICAL toast; the OnFailure notifier applies the
+    # raise a CRITICAL toast; the failure recorder applies the
     # same offline gate. The next online run re-reports anything
     # still wrong, staleness included (recomputed per run).
     echo "aggregator-ingest: offline run — in-process desktop notifier disabled" >&2
