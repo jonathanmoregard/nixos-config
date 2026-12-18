@@ -53,7 +53,10 @@ in
         command = "${pkgs.agent-e2e-broker-mcp}/bin/agent-e2e-broker-mcp";
         timeout = 3900000;
       };
-      jobs_broker = served "jobs-broker" 600000;
+      jobs_broker = {
+        command = "${pkgs.jobs-broker-mcp}/bin/jobs-broker-mcp";
+        timeout = 600000;
+      };
       # The ARTL close-out review: git read in a bwrap jail, then the advisor
       # claude run, outside the Bash sandbox (claude-config PR 153).
       artl_broker = served "artl-broker" 2700000;

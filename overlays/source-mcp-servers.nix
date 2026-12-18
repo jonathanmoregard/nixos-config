@@ -50,6 +50,14 @@ in
   flash-broker-mcp = mkTsMcp "flash-broker";
   smarthome-ssh-mcp = mkTsMcp "smarthome-ssh";
   klaffat-app-runner-mcp = mkTsMcp "klaffat-app-runner";
+  # ExecStopPost runs the failure recorder from ../../scripts relative to
+  # server.mts, so the package ships it at that path.
+  jobs-broker-mcp = (mkTsMcp "jobs-broker").overrideAttrs (old: {
+    postInstall = (old.postInstall or "") + ''
+      install -Dm555 ${claude-config-src}/runtime/scripts/record-user-unit-failure \
+        $out/scripts/record-user-unit-failure
+    '';
+  });
   # The broker runs its post-campaign scrub from ../../scripts/agent-e2e
   # relative to server.mts, so the package ships it at that path.
   agent-e2e-broker-mcp = (mkTsMcp "agent-e2e-broker").overrideAttrs (old: {
