@@ -112,16 +112,13 @@ let
         "OPENAI_API_KEY": "vm-base-openai",
         "LAKERA_API_KEY": "vm-base-lakera",
         "EXA_API_KEY": "vm-base-exa",
-        "TAVILY_API_KEY": "vm-base-tavily",
         "CLAUDE_CODE_OAUTH_TOKEN": "vm-base-claude-token",
-        "EUIPO_CLIENT_ID": "",
-        "EUIPO_CLIENT_SECRET": "",
-        "EBAY_CLIENT_ID": "",
-        "EBAY_CLIENT_SECRET": "",
-        "TRADERA_APP_ID": "",
-        "TRADERA_APP_KEY": "",
     }
+    # research-broker's keys: never read or exported by the wrapper.
+    broker_only = ("TAVILY_API_KEY", "EUIPO_CLIENT_ID", "EUIPO_CLIENT_SECRET",
+                   "EBAY_CLIENT_ID", "EBAY_CLIENT_SECRET", "TRADERA_APP_ID", "TRADERA_APP_KEY")
     wrong = [name for name, value in expected.items() if os.environ.get(name) != value]
+    wrong += [name for name in broker_only if name in os.environ]
     if wrong:
         print("wrong or missing secret variables: " + ", ".join(wrong), file=sys.stderr)
         raise SystemExit(91)
@@ -494,20 +491,21 @@ in
         "openai-api-key": "vm-base-openai",
         "lakera-api-key": "vm-base-lakera",
         "exa-api-key": "vm-base-exa",
-        "tavily-api-key": "vm-base-tavily",
         "claude-token": "vm-base-claude-token",
-        "euipo-client-id": "",
-        "euipo-client-secret": "",
-        "ebay-client-id": "",
-        "ebay-client-secret": "",
-        "tradera-app-id": "",
-        "tradera-app-key": "",
     }
     for name, value in secret_values.items():
         workstation.succeed(
             f"printf %s {value!r} > /run/agenix/{name}; "
             f"chown jonathan:users /run/agenix/{name}; "
             f"chmod 0400 /run/agenix/{name}"
+        )
+    # research-broker's keys, root-only as agenix leaves them: a wrapper
+    # that still read one would stop on EACCES.
+    for name in ("tavily-api-key", "euipo-client-id", "euipo-client-secret", "ebay-client-id",
+                 "ebay-client-secret", "tradera-app-id", "tradera-app-key"):
+        workstation.succeed(
+            f"printf %s vm-base-{name} > /run/agenix/{name}; "
+            f"chown root:root /run/agenix/{name}; chmod 0400 /run/agenix/{name}"
         )
 
     # Missing and unreadable files both stop before mcp_server.server runs;
@@ -586,7 +584,7 @@ in
         assert parent_environ_owner == "root root", parent_environ_owner
 
     # execve resets dumpability in descendants, so bootstrap also strips all
-    # twelve secret variables from every Python subprocess environment. The
+    # five secret variables from every Python subprocess environment. The
     # child can remain dumpable only because there is no secret left to read.
     workstation.succeed(
         f"runuser -u jonathan -- cat /proc/{child_pid}/environ >/dev/null"
