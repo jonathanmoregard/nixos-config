@@ -34,20 +34,6 @@ let
     };
   };
 
-  githubMuxDir = "${claude-config-src}/runtime/mcps/github-mux";
-  # uv2nix only names a script it gets as a path value; a flake input is a
-  # store-path string, readable in pure eval because it is a locked input.
-  githubMuxScript = uv2nix.lib.scripts.loadScript {
-    script = /. + builtins.unsafeDiscardStringContext "${githubMuxDir}/server.py";
-  };
-  githubMuxVenv = githubMuxScript.mkVirtualEnv {
-    pythonSet =
-      (prev.callPackage pyproject-nix.build.packages { python = prev.python313; })
-        .overrideScope (lib.composeManyExtensions [
-          pyproject-build-systems.overlays.default
-          (githubMuxScript.mkOverlay { sourcePreference = "wheel"; })
-        ]);
-  };
   # TypeScript servers on the official MCP SDK, each built from its own
   # package-lock.json by the template the building-mcp-servers skill ships.
   mkTsMcp = dir:
@@ -72,15 +58,16 @@ in
     src = prev.runCommand "research-agent-src" { } "cp -r ${research-agent-src} $out";
   };
 
-  # config.json comes from the same rev: it names the child binary and the
-  # excluded tools, and its schema is server.py's.
+  # config.json ships inside the package and names the child binary and
+  # the excluded tools; server.mts requires --config.
   github-mux =
+    let mux = mkTsMcp "github-mux"; in
     prev.runCommand "github-mux"
       {
         nativeBuildInputs = [ prev.makeWrapper ];
-        passthru.venv = githubMuxVenv;
+        passthru.mcp = mux;
       } ''
-      makeWrapper ${githubMuxVenv}/bin/python $out/bin/github-mux \
-        --add-flags "${githubMuxDir}/server.py --config ${githubMuxDir}/config.json"
+      makeWrapper ${mux}/bin/github-mux-mcp $out/bin/github-mux \
+        --add-flags "--config ${mux}/share/github-mux-mcp/config.json"
     '';
 }
