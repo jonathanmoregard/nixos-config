@@ -1,20 +1,14 @@
 { config, pkgs, lib, ... }:
 let
-  # Wellbeing tracker cron jobs need python-dateutil (habit-tracker.py)
-  # plus stdlib. Cron's PATH is `/usr/bin:/bin` which has no `python3`
-  # on NixOS, so the .py invocations need an absolute store path.
+  # The wellbeing tracker jobs need python-dateutil (habit-tracker.py)
+  # plus stdlib, as an absolute store path.
   wellbeingPython = pkgs.python3.withPackages (ps: with ps; [ python-dateutil ]);
 
-  # PATH for cron jobs. Vixie-cron parses `NAME=value` lines at the top
-  # of the crontab as env assignments (no shell expansion IN THOSE ENV
-  # LINES — `$HOME`, `~` and systemd `%h` specifiers don't work there;
-  # only Nix interpolation does, evaluated at activation time). Command
-  # lines are different: cron hands them to SHELL, so `$HOME` in a
-  # command field expands normally.
+  # PATH for the scheduled jobs below (what the user crontab used to set).
   # nix-profile paths first so user-installed binaries win over the
-  # system; /run/wrappers/bin last so a cron job can't accidentally
-  # resolve to a setuid wrapper ahead of its nix-profile equivalent.
-  cronPath = lib.concatStringsSep ":" [
+  # system; /run/wrappers/bin last so a job can't accidentally resolve to
+  # a setuid wrapper ahead of its nix-profile equivalent.
+  jobPath = lib.concatStringsSep ":" [
     "${config.home.homeDirectory}/.nix-profile/bin"
     "/etc/profiles/per-user/${config.home.username}/bin"
     "/run/current-system/sw/bin"
@@ -32,8 +26,8 @@ let
   #      by Claude Code's built-in sensitive-path gate, which --print
   #      short-circuits from ask into deny (probed: --allowedTools,
   #      --settings allow-rule and unscoped grants all lose to it);
-  #   3. `crontab -e` installs are wiped on every rebuild (see the
-  #      crontab comment below).
+  #   3. `crontab -e` installs were wiped on every rebuild by the
+  #      declared crontab (since replaced by the user timers below).
   # So the reviewer model runs READ-ONLY (Read/Glob/Grep — which also
   # means a prompt-injected transcript can't make it write anywhere) and
   # emits proposals as delimited stdout blocks; a trusted sink parses
@@ -382,6 +376,94 @@ let
       ghApp = ghApp;
     };
   };
+
+  # Unattended scheduled jobs: systemd user timers, formerly the declared
+  # user crontab. Times are Europe/Stockholm wall clock (the crontab's
+  # CRON_TZ). Unlike cron, a missed tick runs late instead of not at all: one
+  # missed while suspended runs on resume (systemd.timer(5)), and Persistent
+  # does the same for one missed while powered off. Every job is
+  # unattended, so any `claude` it spawns is a machine session that
+  # session-reflect skips: CLAUDE_PIPELINE_INTERNAL=1 is set on all of them.
+  #
+  # Removed on purpose, not to come back as timers:
+  #   - token-optimizer upstream-merge autosync (2026-10-03): merged
+  #     third-party hook code into a live plugin with no human review.
+  #   - aggregator and ~/.claude auto-commit + push (2026-11-23, 2026-08-31):
+  #     ~/.claude is the running configuration, served read-only from a
+  #     deploy clone (modules/nixos/claude-runtime-deploy.nix); an unattended
+  #     author committing whatever a session left half-finished is exactly
+  #     what that replaced. Work reaches master through worktrees and PRs.
+  #   - permission-ledger nightly evaluator (2026-12): deleted from
+  #     claude-config.
+  # Exit 0 when the Stockholm wall-clock hour is in [$1, $2).
+  withinHours = pkgs.writeShellScript "within-hours" ''
+    h=$(TZ=Europe/Stockholm ${pkgs.coreutils}/bin/date +%H)
+    [ $((10#$h)) -ge "$1" ] && [ $((10#$h)) -lt "$2" ]
+  '';
+
+  scheduledJobs = {
+    claude-date-check = {
+      description = "Weekly date-checker";
+      onCalendar = "Mon *-*-* 09:00:00";
+      exec = "${config.home.homeDirectory}/.claude/date-check.sh";
+    };
+    claude-update-submodules = {
+      description = "Update ~/.claude submodules";
+      onCalendar = "Mon *-*-* 10:00:00";
+      exec = "${config.home.homeDirectory}/.claude/scripts/update-submodules.sh";
+      log = "submodule-update.log";
+    };
+    wellbeing-habit-tracker = {
+      description = "Wellbeing habit tracker";
+      onCalendar = "*-*-* 06..22:00/30:00";
+      exec = "${wellbeingPython}/bin/python3 ${config.home.homeDirectory}/.claude/wellbeing/habit-tracker.py";
+      log = "habit-tracker.log";
+    };
+    wellbeing-sunset-walk-tracker = {
+      description = "Wellbeing sunset-walk tracker";
+      onCalendar = "*-*-* *:00/30:00";
+      exec = "${wellbeingPython}/bin/python3 ${config.home.homeDirectory}/.claude/wellbeing/sunset-walk-tracker.py";
+      log = "sunset-walk-tracker.log";
+    };
+    # Upstream drift of vendored forks becomes a pending proposal; never
+    # merged unattended.
+    claude-upstream-drift = {
+      description = "Report upstream drift of vendored forks";
+      onCalendar = "Mon *-*-* 10:30:00";
+      exec = "${pkgs.python3}/bin/python3 ${config.home.homeDirectory}/.claude/scripts/upstream-drift.py";
+      log = "upstream-drift.log";
+    };
+    # Recursive Self-Improvement daily reviewer. Off-peak 03:20 so the
+    # headless `claude --print` subagent doesn't contend with the wellbeing
+    # trackers. The wrapper reads components.daily_review from
+    # ~/.claude/recursive-self-improvement/config/config.json and exits
+    # before spending anything unless it is exactly true, so pausing it is a
+    # JSON edit, not a rebuild. The model runs read-only and emits stdout
+    # proposal blocks a trusted sink persists; see rsiDailyReview above.
+    # A tick missed while suspended is skipped, as under cron, rather than
+    # spending an hour of Opus at morning resume: the run is allowed only
+    # between 03:00 and 05:00. A manual `systemctl --user start` outside that
+    # window is skipped too; run the binary directly instead.
+    rsi-daily-review = {
+      description = "Recursive Self-Improvement daily reviewer";
+      onCalendar = "*-*-* 03:20:00";
+      hours = { from = 3; until = 5; };
+      exec = "${rsiDailyReview}/bin/rsi-daily-review";
+      log = "review-agent.log";
+    };
+    # Keep the research-agent working copy current for the feature VM, which
+    # bind-mounts this checkout. Production does NOT read it: the research
+    # microvm mounts the pinned research-agent-src store path. To ship a
+    # merged guest fix to production, bump research-agent-src and rebuild.
+    # --ff-only so a dirty or diverged tree fails loudly into the log
+    # instead of fabricating a merge commit in the feature VM's source.
+    research-agent-pull = {
+      description = "Fast-forward the research-agent working copy";
+      onCalendar = "*-*-* *:00/30:00";
+      exec = "${config.programs.git.package}/bin/git -C ${config.home.homeDirectory}/Repos/research-agent pull --ff-only";
+      log = "research-agent-pull.log";
+    };
+  };
 in
 {
   imports = [
@@ -429,151 +511,44 @@ in
   home.sessionVariables.GEMINI_API_KEY_FILE = "/run/agenix/gemini-api-key";
 
   # Offline prompt-injection classifier behind ~/.claude's scan_content.py
-  # (permission-ledger injection pass, RSI research cron). Without it those
-  # passes report "unavailable" and emit samples unscanned.
+  # (the RSI auto-research pass). Without it that pass reports
+  # "unavailable" and emits samples unscanned.
   # See overlays/prompt-injection-scan.nix.
   # secret-redact: the ~/.claude output hooks call it on every tool result and
   # withhold the result when it is missing. See overlays/secret-redact.nix.
   home.packages = [ pkgs.prompt-injection-scan pkgs.secret-redact ];
 
-  # User crontab — declarative source of truth. Re-applied on every rebuild
-  # (overwrites any ad-hoc `crontab -e` edits).
-  # Several cron entries redirect into ~/.claude/logs/ before their
-  # command runs; the shell opens the redirect target first, so a
-  # missing directory kills the whole entry silently. mkdir via
-  # activation rather than a home.file .keep: ~/.claude is a user git
-  # repo and logs/ is not gitignored there, so a store symlink would
-  # pollute its git status — and HM aborts activation outright if a
-  # regular file already sits at the .keep path.
+  # Several scheduled jobs append to ~/.claude/logs/; systemd fails a unit
+  # whose StandardOutput file cannot be opened, so the directory must exist.
+  # mkdir via activation rather than a home.file .keep: HM aborts activation
+  # outright if a regular file already sits at the .keep path.
   home.activation.ensureClaudeLogsDir = lib.hm.dag.entryAfter ["writeBoundary"] ''
     mkdir -p "$HOME/.claude/logs"
   '';
 
-  home.file.".config/crontab".text = ''
-    CRON_TZ=Europe/Stockholm
-    PATH=${cronPath}
-    # Every job below is unattended: any `claude` it spawns is a machine
-    # session, which session-reflect skips instead of reflecting into the
-    # corpus the RSI review reads. Must stay above every job line.
-    CLAUDE_PIPELINE_INTERNAL=1
-    0 9 * * 1 /home/jonathan/.claude/date-check.sh
-    0 10 * * 1 /home/jonathan/.claude/scripts/update-submodules.sh >> /home/jonathan/.claude/logs/submodule-update.log 2>&1
-    # token-optimizer upstream-merge autosync: REMOVED 2026-10-03. It would
-    # merge third-party upstream (alexgreensh/token-optimizer) hook code
-    # into a live, enabled plugin with no human review. Dormant since
-    # 2026-04-27 (its wrapper.sh carries the pre-NixOS PATH), so repairing
-    # it would have silently re-armed that. Pull upstream by hand instead.
-    */30 6-22 * * * ${wellbeingPython}/bin/python3 /home/jonathan/.claude/wellbeing/habit-tracker.py >> /home/jonathan/.claude/logs/habit-tracker.log 2>&1
-    */30 * * * * ${wellbeingPython}/bin/python3 /home/jonathan/.claude/wellbeing/sunset-walk-tracker.py >> /home/jonathan/.claude/logs/sunset-walk-tracker.log 2>&1
-    # Upstream drift of vendored forks becomes a pending proposal; never merged unattended.
-    30 10 * * 1 ${pkgs.python3}/bin/python3 /home/jonathan/.claude/scripts/upstream-drift.py >> /home/jonathan/.claude/logs/upstream-drift.log 2>&1
-    # aggregator auto-commit + push: REMOVED 2026-11-23, for the same reason
-    # as the ~/.claude one below. aggregator work reaches main through
-    # worktrees and PRs, so its main checkout has nothing to sync; the job had
-    # not run since August (its log symlink pointed into the old ~/.claude
-    # tasks dir), and nothing was lost.
-    # ~/.claude auto-commit + push: REMOVED 2026-08-31, deliberately.
-    #
-    # It ran `47 13 * * * ~/.claude/sync-agent.sh`, spawning an agent to
-    # commit and push whatever happened to be in the live checkout. That
-    # makes ~/.claude a writable working tree with an unattended author,
-    # and the working tree IS the running configuration — the harness
-    # reads settings.json, hooks/* and skills/* from it live. Whatever a
-    # session left half-finished at 13:47 became a commit on master with
-    # nobody reviewing it.
-    #
-    # ~/.claude is now read-only: work happens in worktrees under
-    # ~/worktrees/claude-<slug> and reaches master through a PR. Since
-    # 2026-10-27 it comes back down into a DEPLOY clone outside this home
-    # (modules/nixos/claude-runtime-deploy.nix), fast-forward-only, and that
-    # unit is the only writer to the tree ~/.claude is served from. Nothing
-    # replaces the push half, because there is no longer meant to be one.
-    #
-    # Deliberately not commented-out-in-place: a dormant cron line is an
-    # invitation to re-enable without re-reading why it went.
-    # Recursive Self-Improvement daily reviewer. The plugin's install.sh
-    # tries to install this via `crontab -e`, which loses on every
-    # nixos-rebuild switch (activation hook `installCrontab` below
-    # rewrites the crontab from this file's rendered content) and every
-    # Monday 11:00 via backup-crontab.sh capturing whatever's live.
-    # Consequence: the RSI analysis job stopped firing 2026-04-17 — the
-    # day a rebuild landed after the plugin was configured — and there
-    # was no reviewer output for four months until this entry landed.
-    # Declaring the schedule here is the only durable path on dellan.
-    #
-    # 03:20 slot is deliberately off-peak (no other cron entries between
-    # 00:00-06:00 except the */30 pulls) so the headless `claude --print`
-    # subagent doesn't contend with wellbeing trackers or backups. The
-    # reviewer prompt itself is still known-broken (produces
-    # duplicate-of-shipped-work proposals per empirical 2026-08-01 03am
-    # runs) — the human reviews the output via /review-improvements
-    # before anything auto-lands, so daily cadence is safe until the
-    # grep-gate / scorer-gate fixes ship in a separate PR.
-    #
-    # The entry does NOT mirror the plugin's install.sh line — that line
-    # was broken-by-construction headless (path-scoped Write grants
-    # don't register via --allowedTools, and ~/.claude is behind Claude
-    # Code's sensitive-path gate; both probed 2026-08-01). See the
-    # rsiDailyReview comment in the let-block above: read-only model,
-    # stdout proposal blocks, trusted sink persists.
-    #
-    # Disabled 2026-08-02 by commenting this line out (usage cap: a
-    # nightly headless Opus pass over the whole transcript corpus, cost
-    # never measured). Re-enabled 2026-08-03 as a LIVE line whose work
-    # is gated at runtime instead: the wrapper reads
-    # components.daily_review from
-    # ~/.claude/recursive-self-improvement/config/config.json and exits
-    # before spending anything unless it is exactly true. It currently
-    # is false, so this entry fires nightly and no-ops in milliseconds.
-    # The switch moved out of the crontab on purpose — flipping RSI's
-    # parts individually is now a JSON edit, not a PR + rebuild + deploy
-    # cycle, and the entry can no longer rot silently in a comment the
-    # way the 2026-04-17..08-01 outage did.
-    20 3 * * * ${rsiDailyReview}/bin/rsi-daily-review >> /home/jonathan/.claude/logs/review-agent.log 2>&1 # recursive-self-improvement-analysis
-    # Permission-ledger nightly evaluator (shipped 2026-08-01 by a
-    # separate session into ~/.claude/permission-ledger/). Its installer
-    # wrote this entry into the LIVE crontab only — same trap as the RSI
-    # line above: the installCrontab activation hook rewrites the live
-    # crontab from this file on every rebuild, so without this line the
-    # first deploy after 2026-08-01 silently kills the evaluator.
-    # Line copied verbatim from the live crontab entry the installer
-    # created (verified accepted by cron), tag comment included so the
-    # installer's idempotency check recognises it as already present.
-    30 17 * * * $HOME/.claude/permission-ledger/run-evaluate.sh >> $HOME/.claude/logs/permission-ledger.log 2>&1 # permission-ledger-evaluate
-    # Keep the research-agent working copy current for the feature VM,
-    # which bind-mounts this checkout. Production does NOT read it: the
-    # research microvm mounts the pinned research-agent-src store path at
-    # /workspace, the same source research-agent-mcp is built from. To ship
-    # a merged guest fix to production, bump research-agent-src
-    # (nix flake update research-agent-src), commit the lock, and rebuild;
-    # pulling this checkout changes nothing there.
-    # Pull rather than fetch (unlike the bare repo above, this one has a
-    # working tree that must actually advance); --ff-only so a dirty or
-    # diverged tree fails loudly into the log instead of fabricating a
-    # merge commit in the feature VM's source.
-    */30 * * * * git -C /home/jonathan/Repos/research-agent pull --ff-only >> /home/jonathan/.claude/logs/research-agent-pull.log 2>&1
-  '';
+  systemd.user.services = lib.mapAttrs (_: job: {
+    Unit.Description = job.description;
+    Service = {
+      Type = "oneshot";
+      ExecStart = job.exec;
+      Environment = [ "PATH=${jobPath}" "CLAUDE_PIPELINE_INTERNAL=1" ];
+    } // lib.optionalAttrs (job ? hours) {
+      # Outside the window the run is a condition skip, not a failure.
+      ExecCondition = "${withinHours} ${toString job.hours.from} ${toString job.hours.until}";
+    } // lib.optionalAttrs (job ? log) {
+      # stderr inherits stdout, as the crontab's `>> log 2>&1` did.
+      StandardOutput = "append:${config.home.homeDirectory}/.claude/logs/${job.log}";
+    };
+  }) scheduledJobs;
 
-  # `crontab` is a setuid wrapper at /run/wrappers/bin/crontab (provided by
-  # services.cron.enable). Home-manager activation runs with a minimal PATH
-  # that doesn't include /run/wrappers/bin, so `command -v crontab` returned
-  # nothing here and the if-guard silently skipped the reinstall — leaving
-  # the active crontab stale after every `nixos-rebuild switch`.
-  # Result: cron entries on disk drifted from the active crontab for days
-  # (caught when wellbeing trackers kept failing with /usr/bin/python3
-  # after the python-path fix had already deployed).
-  #
-  # Ordering: entryAfter ["linkGeneration"], NOT ["writeBoundary"]. The
-  # writeBoundary marker fires before the new generation's symlinks
-  # under $HOME are swapped in; the symlink at $HOME/.config/crontab
-  # still points at the PREVIOUS generation's store path during any
-  # activation hook running between writeBoundary and linkGeneration.
-  # An earlier iteration of this hook reinstalled the OLD content on
-  # every rebuild, which is how PR #52's PATH= addition didn't reach
-  # the active crontab even after a successful deploy. linkGeneration
-  # is the step that updates the symlinks; running after it guarantees
-  # crontab reads the new generation.
-  home.activation.installCrontab = lib.hm.dag.entryAfter ["linkGeneration"] (builtins.readFile ./activation-install-crontab.sh);
+  systemd.user.timers = lib.mapAttrs (_: job: {
+    Unit.Description = job.description;
+    Timer = {
+      OnCalendar = "${job.onCalendar} Europe/Stockholm";
+      Persistent = true;
+    };
+    Install.WantedBy = [ "timers.target" ];
+  }) scheduledJobs;
 
   # router-agent expects ~/.config/router/paths.yaml. Project is cloned
   # by cloneRepos activation but its config dir lives outside the repo.

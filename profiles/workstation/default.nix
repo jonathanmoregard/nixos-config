@@ -39,10 +39,6 @@
     # The GitHub App private key, readable only by the github-app user;
     # agents get tokens and the GitHub MCP through its sockets.
     ../../modules/nixos/github-app-broker
-    # The CodeRabbit API key, root-only and handed to the broker as a systemd
-    # credential; agents ask for a review of a PR head through its socket
-    # (request_review).
-    ../../modules/nixos/coderabbit-broker
 
     # research-agent microvm. The MCP server spawned by Claude Code
     # (via home/research-agent-mcp.nix) ssh's into the long-running
@@ -63,6 +59,9 @@
     # crawls. See module header for the trust-boundary rationale.
     ../../modules/nixos/scraper-microvm.nix
     ../../modules/nixos/scraper-microvm-healthcheck.nix
+    # Host-side egress broker: holds the research agent's third-party API
+    # keys and is the research VM's only path to them and to the scraper.
+    ../../modules/nixos/research-broker.nix
     # Weekly CVE + sandbox-score sweep of both microVMs; results reach
     # Claude via /var/lib/unit-failures (modules/nixos/security-batch.nix).
     ../../modules/nixos/security-batch/research-agent.nix
@@ -94,8 +93,8 @@
 
     # `aggregator-ingest-timer` — ONE systemd user timer running the
     # aggregator's all-sources ingest (`ingest --all`, nine sources with
-    # per-source failure isolation) every 30 min, with an OnFailure
-    # desktop notification and the in-process staleness notifier wired
+    # per-source failure isolation) every 30 min, with the shared failure
+    # record (lib/unit-failure.nix) and the in-process staleness notifier wired
     # up. The CLI it runs is `pkgs.aggregator` — a uv2nix build of the rev
     # pinned as the `aggregator-src` flake input (overlays/aggregator.nix),
     # NOT the developer checkout the wrapper used to `uv run` against.
@@ -109,7 +108,7 @@
     # detect this class of fault by construction: on 2026-08-27 the reader
     # moved to schema 6 while the pinned writer stayed at 5, so the writer
     # re-stamped the cache back down every 30 min and EXITED 0 doing it.
-    # OnFailure never fires on a success and the in-process notifier had
+    # A failure record never fires on a success and the in-process notifier had
     # nothing to say, so recall was 100% dead for three days in total
     # silence. Read-only: it never runs the aggregator CLI, because every
     # subcommand but `embed` calls migrate(), which writes the very stamp
@@ -197,6 +196,13 @@
     group = "users";
     mode = "0400";
   };
+  # Third-party research API keys (exa, tavily, euipo-*, ebay-*,
+  # tradera-*): read by research-broker.service through LoadCredential
+  # (modules/nixos/research-broker.nix), which PID 1 does as root; the
+  # research VM never sees them. Root-owned, so a compromised jonathan-uid
+  # process cannot read them either. exa-api-key is the exception: the
+  # research-agent MCP server's host-side fast path (depth=fast) also
+  # reads it, so it stays jonathan's.
   age.secrets.exa-api-key = {
     rekeyFile = ../../secrets/exa-api-key.age;
     owner = "jonathan";
@@ -205,8 +211,8 @@
   };
   age.secrets.tavily-api-key = {
     rekeyFile = ../../secrets/tavily-api-key.age;
-    owner = "jonathan";
-    group = "users";
+    owner = "root";
+    group = "root";
     mode = "0400";
   };
   age.secrets.gemini-api-key = {
@@ -231,56 +237,55 @@
   # ~/.claude/todo/backends/ticktick.py rewrites whenever it refreshes the
   # OAuth token. An agenix copy would be a snapshot of a moving value.
   # Enforced by checks.x86_64-linux.secrets-no-dead-credentials.
-  # EUIPO OAuth2 credentials for the research-agent's trademark_shim
-  # (queries the EU trademark register over its REST API). Both files
-  # are empty placeholders until the EUIPO developer-portal
-  # subscription is approved — the shim treats empty values as unset
-  # and errors cleanly only when the tool is actually called, so
-  # leaving these unset does not break any existing research path.
+  # EUIPO OAuth2 credentials for the research-agent's trademark search
+  # (EU trademark register REST API, called by research-broker). Both
+  # files are empty placeholders until the EUIPO developer-portal
+  # subscription is approved — an empty value reads as "not configured"
+  # only when the tool is actually called, so leaving these unset does
+  # not break any existing research path.
   # When the keys land, replace the file contents with
   # `agenix -e euipo-client-id.age` / `euipo-client-secret.age`.
   age.secrets.euipo-client-id = {
     rekeyFile = ../../secrets/euipo-client-id.age;
-    owner = "jonathan";
-    group = "users";
+    owner = "root";
+    group = "root";
     mode = "0400";
   };
   age.secrets.euipo-client-secret = {
     rekeyFile = ../../secrets/euipo-client-secret.age;
-    owner = "jonathan";
-    group = "users";
+    owner = "root";
+    group = "root";
     mode = "0400";
   };
 
   # eBay Browse API (client_credentials) and Tradera API keys for the
-  # research-agent's shopping shim (ebay_search / tradera_search). Same
-  # placeholder model as EUIPO above: the files decrypt to empty strings
-  # until the developer keys exist, and the shim answers "not configured"
-  # for an empty value. Fill with
+  # research-agent's shopping search (ebay_search / tradera_search, via
+  # research-broker). Same placeholder model as EUIPO above: an empty
+  # file reads as "not configured". Fill with
   # `nix run .#agenix-rekey.x86_64-linux.edit-view -- edit secrets/<name>.age`
   # then `rekey`.
   age.secrets.ebay-client-id = {
     rekeyFile = ../../secrets/ebay-client-id.age;
-    owner = "jonathan";
-    group = "users";
+    owner = "root";
+    group = "root";
     mode = "0400";
   };
   age.secrets.ebay-client-secret = {
     rekeyFile = ../../secrets/ebay-client-secret.age;
-    owner = "jonathan";
-    group = "users";
+    owner = "root";
+    group = "root";
     mode = "0400";
   };
   age.secrets.tradera-app-id = {
     rekeyFile = ../../secrets/tradera-app-id.age;
-    owner = "jonathan";
-    group = "users";
+    owner = "root";
+    group = "root";
     mode = "0400";
   };
   age.secrets.tradera-app-key = {
     rekeyFile = ../../secrets/tradera-app-key.age;
-    owner = "jonathan";
-    group = "users";
+    owner = "root";
+    group = "root";
     mode = "0400";
   };
 

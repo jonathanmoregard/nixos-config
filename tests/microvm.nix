@@ -10,14 +10,21 @@
 #   - the guest's egress policy AT RUNTIME (nodes `agent` + `upstream`):
 #     the agent node imports the very module the guest imports
 #     (modules/nixos/research-agent-egress.nix) and resolves through a
-#     fake upstream that serves api.ebay.com's real CNAME-chain shape
-#     onto an "edge" address the test rotates. Asserted: a freshly
+#     fake upstream that serves a rotating CNAME-chain shape (api.ebay.com's
+#     real one, on api.anthropic.com since the keyed hosts left the
+#     allowlist) onto an "edge" address the test rotates. Asserted: a freshly
 #     rotated address is connectable as soon as the agent resolves it;
 #     an address the resolver never handed out is not, even for an
 #     allowlisted name; an unlisted name (A, AAAA, PTR) is answered
 #     NXDOMAIN by the agent's own resolver and the upstream never sees
 #     the query (no DNS-label exfiltration); no guest process but
-#     dnsmasq can query the upstream directly.
+#     dnsmasq can query the upstream directly. Final egress-broker state:
+#     the keyed API hosts are NXDOMAIN at the guest, and it reaches the
+#     broker's port on the SLIRP gateway (10.0.2.2:8124), not the
+#     scraper's (:8123); the research VM's runner shares no scraper bearer.
+#   - research-broker's sockets on the workstation: 127.0.0.1:8124 only,
+#     the admin socket 0600 jonathan. (The broker itself runs, with its
+#     sandbox, in vm-research-egress.)
 #
 # Nested-VM gate: starting microvm@research-agent.service would require
 # nested KVM in the outer test QEMU. Some CI / dev hosts don't expose
@@ -107,9 +114,10 @@ pkgs.testers.runNixOSTest {
   };
 
   # Stands in for "the internet": an authoritative-enough resolver plus a
-  # TCP :443 listener on several addresses. api.ebay.com is served with
-  # its real shape — a CNAME chain whose final A record (the Akamai edge)
-  # the test rewrites to simulate rotation. evil.example is not on the
+  # TCP :443 listener on several addresses. api.anthropic.com is served
+  # as a CNAME chain whose final A record (the Akamai edge) the test
+  # rewrites to simulate rotation, api.ebay.com's real shape measured
+  # 2026-10-02 while it was still allowlisted. evil.example is not on the
   # allowlist. Plain HTTP on :443 is enough: the guest rule is
   # `tcp dport 443`, TLS is irrelevant to the firewall. log-queries is
   # the witness for "the upstream never saw it".
@@ -134,9 +142,15 @@ pkgs.testers.runNixOSTest {
         no-resolv = true;
         no-hosts = true;
         addn-hosts = "/run/fake-dns/hosts";
+        # api.anthropic.com carries the rotating CNAME-chain shape (it
+        # stays allowlisted). api.ebay.com keeps its real chain and
+        # api.exa.ai an A record, so the upstream WOULD answer the keyed
+        # API hosts the guest must not resolve.
         cname = [
+          "api.anthropic.com,api-edge.anthropic-cdn.example"
+          "api-edge.anthropic-cdn.example,edge.akamaiedge.net"
           "api.ebay.com,global-api.ebaycdn.net"
-          "global-api.ebaycdn.net,ebay-edge.akamaiedge.net"
+          "global-api.ebaycdn.net,edge.akamaiedge.net"
         ];
         local-ttl = 1;
         log-queries = true;
@@ -144,7 +158,7 @@ pkgs.testers.runNixOSTest {
     };
     systemd.tmpfiles.rules = [ "d /run/fake-dns 0755 root root -" ];
     systemd.services.dnsmasq.preStart = lib.mkBefore ''
-      printf '192.168.1.10 ebay-edge.akamaiedge.net\n192.168.1.12 evil.example\n' \
+      printf '192.168.1.10 edge.akamaiedge.net\n192.168.1.12 evil.example api.exa.ai\n' \
         > /run/fake-dns/hosts
     '';
     systemd.services.fake-cdn = {
@@ -214,6 +228,22 @@ pkgs.testers.runNixOSTest {
             f"cat $(systemctl cat microvm@{vm}.service | sed -n 's/^X-Restart-Triggers=//p')"
         )
         assert pinned in triggers, f"{vm}: a source bump would not restart the VM; triggers: {triggers!r}"
+
+    # The research VM's runner shares no scraper bearer: the host broker
+    # holds it. The workspace share is the non-vacuity control.
+    shares = "/var/lib/microvms/research-agent/current/share/microvm/virtiofs"
+    workstation.succeed(f"test -e {shares}/workspace")
+    workstation.fail(f"test -e {shares}/scraper-token")
+
+    # research-broker's listeners, as the workstation config declares them
+    # (the pinned source ships the broker). Read without connecting: a
+    # connection would start the broker, and no secret decrypts here.
+    for unit in ("research-broker.socket", "research-broker-admin.socket"):
+        workstation.wait_for_unit(unit)
+    listen = workstation.succeed("ss -ltnH 'sport = :8124' | awk '{print $4}'").split()
+    assert listen == ["127.0.0.1:8124"], f"broker must listen on exactly 127.0.0.1:8124, got {listen}"
+    perms = workstation.succeed("stat -c '%a %U' /run/research-broker/admin.sock").strip()
+    assert perms == "600 jonathan", f"admin socket must be 0600 jonathan, got {perms!r}"
 
     # Persisted vm-ssh state dir must be in place before the VM boots.
     # The host module's systemd.tmpfiles.rules are the load-bearing piece.
@@ -476,11 +506,11 @@ pkgs.testers.runNixOSTest {
     agent.wait_for_unit("systemd-resolved.service")
 
     def set_edge(ip):
-        # Rotate api.ebay.com's final A record, as Akamai does every few
+        # Rotate api.anthropic.com's final A record, as Akamai does every few
         # seconds. local-ttl=1 + no caching on the agent side means the
         # next lookup sees it; sleep past the TTL anyway.
         upstream.succeed(
-            f"printf '{ip} ebay-edge.akamaiedge.net\\n192.168.1.12 evil.example\\n' "
+            f"printf '{ip} edge.akamaiedge.net\\n192.168.1.12 evil.example api.exa.ai\\n' "
             "> /run/fake-dns/hosts && systemctl reload dnsmasq.service"
         )
         agent.sleep(2)
@@ -499,13 +529,13 @@ pkgs.testers.runNixOSTest {
     assert "192.168.1." not in egress_set(), "egress set must start empty"
 
     # 1. Allowlisted name behind a CNAME chain: reachable, via the edge.
-    ip = connect("api.ebay.com")
+    ip = connect("api.anthropic.com")
     assert ip == "192.168.1.10", f"expected edge 192.168.1.10, reached {ip!r}"
 
     # 2. The edge rotates to an address nobody has seen before. The
     #    boot-time/10-min-refresh design failed exactly here.
     set_edge("192.168.1.11")
-    ip = connect("api.ebay.com")
+    ip = connect("api.anthropic.com")
     assert ip == "192.168.1.11", f"rotated edge not reached, got {ip!r}"
 
     # 3. Rotate again, but connect to the new address WITHOUT asking the
@@ -513,10 +543,10 @@ pkgs.testers.runNixOSTest {
     #    handed out stays closed. Then resolve normally: open.
     set_edge("192.168.1.13")
     agent.fail(
-        "curl -sS -m 5 -o /dev/null --resolve api.ebay.com:443:192.168.1.13 "
-        "http://api.ebay.com:443/"
+        "curl -sS -m 5 -o /dev/null --resolve api.anthropic.com:443:192.168.1.13 "
+        "http://api.anthropic.com:443/"
     )
-    ip = connect("api.ebay.com")
+    ip = connect("api.anthropic.com")
     assert ip == "192.168.1.13", f"edge not opened by resolution, got {ip!r}"
 
     assert "192.168.1.10" in egress_set(), "resolved edge address must be in the egress set"
@@ -540,7 +570,7 @@ pkgs.testers.runNixOSTest {
     assert status == "status: NXDOMAIN", f"PTR 203.0.113.7: {status!r}"
     upstream_log = upstream.succeed("journalctl -u dnsmasq.service --no-pager")
     # Positive control: the log does record what the agent forwarded.
-    assert "query[A] api.ebay.com from" in upstream_log, "upstream query log not working"
+    assert "query[A] api.anthropic.com from" in upstream_log, "upstream query log not working"
     for leaked in ["exfil-test", "c2VjcmV0", "7.113.0.203.in-addr.arpa"]:
         assert leaked not in upstream_log, f"{leaked!r} reached the upstream resolver"
     # And the firewall still holds for the unlisted name's address even
@@ -559,8 +589,45 @@ pkgs.testers.runNixOSTest {
     #    gets no answer, even for an allowlisted name.
     workstation.succeed("timeout 6 bash -c 'exec 3<>/dev/tcp/192.168.1.12/53'")
     agent.fail("timeout 6 bash -c 'exec 3<>/dev/tcp/192.168.1.12/53'")
-    agent.fail("dig +time=2 +tries=1 @${nodes.upstream.networking.primaryIPAddress} api.ebay.com")
-    agent.fail("dig +tcp +time=2 +tries=1 @${nodes.upstream.networking.primaryIPAddress} api.ebay.com")
+    agent.fail("dig +time=2 +tries=1 @${nodes.upstream.networking.primaryIPAddress} api.anthropic.com")
+    agent.fail("dig +tcp +time=2 +tries=1 @${nodes.upstream.networking.primaryIPAddress} api.anthropic.com")
+
+    # 6. Broker yes, scraper no. In prod 10.0.2.2 is SLIRP's gateway =
+    #    host loopback, where research-broker listens on :8124 and the
+    #    scraper's hostfwd on :8123. upstream plays the gateway with the
+    #    same listener on both ports; the agent may reach only the
+    #    broker's, so every render goes through the broker's URL gate.
+    #    Each test node also has its OWN QEMU SLIRP NIC on eth0 in the
+    #    same 10.0.2.0/24; take it down so 10.0.2.x is reached over the
+    #    test vlan (eth1), or the checks fail for routing reasons.
+    for m in (agent, upstream):
+        m.succeed("ip link set eth0 down")
+    upstream.succeed(
+        "mkdir -p /srv/gw && echo gw-ok > /srv/gw/index.html",
+        "systemd-run --unit=fake-broker ${pkgs.python3}/bin/python3 -m http.server 8124 --bind 10.0.2.2 --directory /srv/gw",
+        "systemd-run --unit=fake-scraper ${pkgs.python3}/bin/python3 -m http.server 8123 --bind 10.0.2.2 --directory /srv/gw",
+    )
+    agent.succeed("ip addr replace 10.0.2.16/24 dev eth1")
+    agent.succeed("ip route get 10.0.2.2 | grep -q 'dev eth1'")
+    # Both listeners are up (control), so the refusal below is the policy.
+    for port in (8123, 8124):
+        upstream.wait_until_succeeds(f"${pkgs.curl}/bin/curl -sSf -m 2 http://10.0.2.2:{port}/")
+    out = agent.succeed("curl -sS -m 5 http://10.0.2.2:8124/")
+    assert out.strip() == "gw-ok", f"agent cannot reach the broker port: {out!r}"
+    agent.fail("curl -sS -m 5 -o /dev/null http://10.0.2.2:8123/")
+
+    # 7. The keyed API hosts are off the allowlist: the agent's resolver
+    #    answers NXDOMAIN and never asks the upstream, which WOULD answer
+    #    both (control first).
+    upstream.succeed("dig +short @127.0.0.1 api.exa.ai | grep -qx 192.168.1.12")
+    upstream.succeed("dig +short @127.0.0.1 api.ebay.com | grep -q '^192\\.168\\.1\\.'")
+    for name in ["api.exa.ai", "api.ebay.com"]:
+        agent.fail(f"getent ahostsv4 {name}")
+    upstream_log = upstream.succeed("journalctl -u dnsmasq.service --no-pager")
+    agent_ip = "${nodes.agent.networking.primaryIPAddress}"
+    assert f"query[A] api.anthropic.com from {agent_ip}" in upstream_log, "agent queries not in upstream log"
+    for name in ["api.exa.ai", "api.ebay.com"]:
+        assert f"query[A] {name} from {agent_ip}" not in upstream_log, f"{name} reached the upstream resolver"
 
     final = egress_set()
     print("[diag] set after test:\n" + final)

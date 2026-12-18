@@ -83,6 +83,7 @@ finish() {
   if [ "$status" -eq 0 ]; then
     rm -f -- "$failure_file"
   else
+    echo "ai-client-config sync failed: stage=$stage status=$status" >&2
     failure_tmp="$failure_file.tmp.$$"
     {
       printf 'timestamp=%s\n' "$(date --iso-8601=seconds)"

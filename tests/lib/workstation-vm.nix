@@ -56,7 +56,8 @@ in
   # of that lane's entire output. journald never throttled it: it scales
   # RateLimitBurst by free disk space, and these guests have 12 GiB (17.6k-18.6k
   # messages per 30s window against a nominal 10000 burst, zero "Suppressed"
-  # lines). voquill and aggregator-ingest-failure-notify are both uid-1003 user
+  # lines). voquill and aggregator-ingest-failure-notify (since replaced by the
+  # unit's own lib/unit-failure.nix record) were both uid-1003 user
   # units sharing one user journal, so the flood made that notifier's marker
   # unreadable and failed a tests/base.nix assertion that has nothing to do
   # with voquill. The notifier HAD fired; only the read-back was drowned.

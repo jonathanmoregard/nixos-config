@@ -172,7 +172,7 @@
     # Source-only MCP servers built by overlays/source-mcp-servers.nix. Same
     # bump rule as aggregator-src: edit the rev, then `nix flake lock`.
     research-agent-src = {
-      url = "github:jonathanmoregard/research-agent/27e41543775be5b8019bf3e928ab616b7a4da9bd";
+      url = "github:jonathanmoregard/research-agent/a708344ce241414d901ebaa55eecef3d7f6bfee5";
       flake = false;
     };
     # github-mux's server.py and its PEP 723 lock. The served checkout keeps
@@ -237,6 +237,7 @@
       overlays = [
         (import ./overlays/beeper.nix)
         (import ./overlays/auphonic-cli.nix)
+        (import ./overlays/coderabbit-cli.nix)
         (import ./overlays/lumo.nix)
         (import ./overlays/signal-expiry.nix)
         (import ./overlays/sandbox-runtime.nix)
@@ -387,14 +388,18 @@
         vm-claude-pane  = mkLane ./tests/claude-pane.nix;
         vm-autodoro     = mkLane ./tests/autodoro.nix;
         vm-microvm      = mkLane ./tests/microvm.nix;
+        # research-agent egress broker, final state: one call MCP -> guest ->
+        # broker -> upstream and scraper, a guest with no key, a broker outage
+        # failing closed. In ci.yml's vm-minimal matrix.
+        vm-research-egress = mkLane ./tests/research-egress.nix;
         vm-listen-tools = mkLane ./tests/listen-tools.nix;
         vm-android-dev  = mkLane ./tests/android-dev.nix;
         vm-claude-egress = mkLane ./tests/claude-egress.nix;
-        vm-coderabbit-broker = mkLane ./tests/coderabbit-broker-vm.nix;
         vm-nix-gc       = mkLane ./tests/nix-gc.nix;
         vm-claude-settings-sync = mkLane ./tests/claude-settings-sync.nix;
         vm-claude-mcp-import = mkLane ./tests/claude-mcp-import.nix;
         vm-security-batch = mkLane ./tests/security-batch.nix;
+        vm-unit-failure = mkLane ./tests/unit-failure.nix;
         vm-sandbox-seccomp = mkLane ./tests/sandbox-seccomp.nix;
         # In ci.yml's vm-minimal matrix. Gates credential handling and the
         # sudo password rule.
@@ -429,18 +434,6 @@
           pkgs = pkgsLinux;
           hostConfig = primaryConfig;
         };
-        # Not a VM lane: the CodeRabbit nudge broker's tool (owner, open PR,
-        # CodeRabbit's live review status, key scrubbing), called through an
-        # MCP client against a mocked CodeRabbit REST API
-        # (modules/nixos/coderabbit-broker). Seconds. The socket service and
-        # key isolation are vm-coderabbit-broker's.
-        coderabbit-broker = pkgsLinux.runCommand "coderabbit-broker-unit" {
-          nativeBuildInputs = [ (pkgsLinux.python3.withPackages (ps: [ ps.mcp ps.httpx ps.respx ])) ];
-        } ''
-          CODERABBIT_BROKER_SRC=${./modules/nixos/coderabbit-broker/server.py} \
-            python3 ${./tests/coderabbit-broker/test_broker.py} -v
-          touch $out
-        '';
         # Not a VM lane: runtime-invocation harness for the feature-vm
         # launcher (locked-by-default sandbox invariants). Seconds.
         feature-vm-ctl = import ./tests/feature-vm-ctl.nix { pkgs = pkgsLinux; };

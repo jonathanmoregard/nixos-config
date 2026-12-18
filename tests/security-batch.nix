@@ -55,7 +55,7 @@ in
     unit = "security-batch-fixture.service"
     state = "/var/lib/security-batch/fixture"
     record = "/var/lib/unit-failures/security-batch-fixture.json"
-    marker = "security-batch-notify: recorded"
+    marker = "unit-failure: recorded"
 
     m.wait_for_unit("multi-user.target")
     m.wait_for_unit("sb-listener.service")
@@ -70,16 +70,13 @@ in
 
     def notified():
         return m.succeed(
-            "journalctl -u security-batch-notify@fixture.service --no-pager || true"
+            f"journalctl -u {unit} --no-pager || true"
         ).count(marker)
 
     def failed_run(before):
         m.succeed("systemctl reset-failed " + unit + " || true")
-        m.wait_until_succeeds(
-            "journalctl -u security-batch-notify@fixture.service --no-pager "
-            f"| grep -c '{marker}' | grep -qx {before + 1}",
-            timeout=60,
-        )
+        # Recorded by the unit's own ExecStopPost, before `start` returns.
+        assert notified() == before + 1, (notified(), before)
         raw = m.succeed(f"su jonathan -s /bin/sh -c 'cat {record}'")
         print("[diag] record: " + raw)
         return json.loads(raw)
@@ -118,7 +115,7 @@ in
     perms = m.succeed(f"stat -c '%U:%G %a' {record}").strip()
     assert perms == "root:root 644", perms
 
-    # ── 3. a planted symlink cannot make the root notifier disclose a file ──
+    # ── 3. a planted symlink cannot make the root recorder disclose a file ──
     mode("symlink")
     before = notified()
     m.fail(f"systemctl start {unit}")
@@ -126,7 +123,7 @@ in
     assert "TOPSECRET" not in json.dumps(rec), rec
     assert "no summary.txt" in rec["summary"], rec
 
-    # A FIFO as summary.txt cannot wedge the notifier.
+    # A FIFO as summary.txt cannot wedge the recorder.
     mode("fifo")
     before = notified()
     m.fail(f"systemctl start {unit}")
