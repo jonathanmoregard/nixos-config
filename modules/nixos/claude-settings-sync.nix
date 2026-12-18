@@ -22,8 +22,7 @@ let
   live = "${home}/.claude/settings.json";
   marker = "${home}/.claude/.projection-enabled";
 
-  failuresDir = "/var/lib/unit-failures";
-  record = "${failuresDir}/claude-settings-sync.json";
+  unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
   # The suite runs against the installed file, so the store path the unit
   # executes is the one that passed it, and a red suite fails the host build.
@@ -34,29 +33,14 @@ let
     python3 = pkgs.python3;
     test_project_py = ../../tests/claude-settings-sync/test_project.py;
   });
-
-  failureNotify = pkgs.writeShellApplication {
-    name = "claude-settings-sync-failure-notify";
-    runtimeInputs = [ pkgs.jq pkgs.coreutils ];
-    text = import ../../lib/script.nix ./claude-settings-sync-failure-notify.sh {
-      live = live;
-      failuresDir = failuresDir;
-      record = record;
-    };
-  };
-
-  # Runs as root (the `+` below): the record directory is root's.
-  clearRecord = pkgs.writeShellScript "claude-settings-sync-clear" (import ../../lib/script.nix ./claude-settings-sync-clear.sh {
-    coreutils = pkgs.coreutils;
-    record = record;
-  });
 in
 {
+  imports = [ ./unit-failures.nix ];
+
   systemd.services.claude-settings-sync = {
     description = "Project the served claude-config settings.json onto ~/.claude/settings.json";
     after = [ "claude-runtime-deploy.service" ];
     unitConfig = {
-      OnFailure = "claude-settings-sync-failure-notify.service";
       # Started once per deploy tick; a start limit would turn a burst of
       # ticks into a unit that silently stops running.
       StartLimitIntervalSec = 0;
@@ -71,7 +55,12 @@ in
         "--live" live
         "--marker" marker
       ];
-      ExecStopPost = "+${clearRecord}";
+      ExecStopPost = [
+        (unitFailure.system {
+          summary = "Merged claude-config settings.json changes are not reaching ~/.claude/settings.json; the live file was left unchanged.";
+          inspect = "journalctl -u claude-settings-sync.service -n 50";
+        })
+      ];
       Nice = 10;
       TimeoutStartSec = 60;
       NoNewPrivileges = true;
@@ -82,12 +71,4 @@ in
   };
 
   systemd.services.claude-runtime-deploy.unitConfig.OnSuccess = [ "claude-settings-sync.service" ];
-
-  systemd.services.claude-settings-sync-failure-notify = {
-    description = "Record a failed claude-settings-sync run for the SessionStart report";
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = lib.getExe failureNotify;
-    };
-  };
 }

@@ -1,6 +1,6 @@
 { pkgs, ... }:
 let
-  networkOnline = import ./network-online-script.nix { inherit pkgs; };
+  unitFailure = import ../lib/unit-failure.nix { inherit pkgs; };
 
   fetchScript = pkgs.writeShellApplication {
     name = "nixos-config-fetch";
@@ -12,34 +12,23 @@ let
       git = pkgs.git;
     };
   };
-
-  failureNotifyScript = pkgs.writeShellApplication {
-    name = "nixos-config-fetch-failure-notify";
-    runtimeInputs = [ pkgs.libnotify networkOnline ];
-    text = builtins.readFile ./nixos-config-fetch-failure-notify.sh;
-  };
 in
 {
   home.packages = [ fetchScript ];
 
   systemd.user.services = {
     nixos-config-fetch = {
-      Unit = {
-        Description = "Fetch latest NixOS config origin/main";
-        OnFailure = [ "nixos-config-fetch-failure-notify.service" ];
-      };
+      Unit.Description = "Fetch latest NixOS config origin/main";
       Service = {
         Type = "oneshot";
         ExecStart = "${fetchScript}/bin/nixos-config-fetch";
         TimeoutStartSec = 180;
-      };
-    };
-
-    nixos-config-fetch-failure-notify = {
-      Unit.Description = "Notify when NixOS config fetch fails";
-      Service = {
-        Type = "oneshot";
-        ExecStart = "${failureNotifyScript}/bin/nixos-config-fetch-failure-notify";
+        ExecStopPost = [
+          (unitFailure.user {
+            summary = "NixOS config fetch failed; origin/main in the nixos-config anchor is stale.";
+            quietOffline = true;
+          })
+        ];
       };
     };
   };

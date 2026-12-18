@@ -45,11 +45,6 @@
     pinentryPackage = pkgs.pinentry-gnome3;
   };
 
-  # cron daemon — required for the home-manager-installed user crontab
-  # in home/jonathan-linux.nix. Without this, `crontab` is missing from
-  # PATH and the installCrontab activation silently skips.
-  services.cron.enable = true;
-
   # Anthropic's official Linux Claude Desktop app, repackaged for Nix via the
   # aaddrick/claude-desktop-debian flake overlay (see flake.nix input). Installed
   # system-wide rather than through home.packages.

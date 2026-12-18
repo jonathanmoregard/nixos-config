@@ -1,6 +1,6 @@
 { lib, pkgs, ... }:
 let
-  networkOnline = import ./network-online-script.nix { inherit pkgs; };
+  unitFailure = import ../lib/unit-failure.nix { inherit pkgs; };
   ghHost = import ./gh-host-token.nix { inherit pkgs; };
   credentialHelper = "${ghHost.credentialHelper}/bin/gh-app-credential";
 
@@ -25,12 +25,6 @@ let
       renderInNamespace = renderInNamespace;
     };
   };
-
-  failureNotify = pkgs.writeShellApplication {
-    name = "ai-client-config-codex-sync-failure-notify";
-    runtimeInputs = [ pkgs.libnotify networkOnline ];
-    text = builtins.readFile ./ai-client-config-codex-sync-failure-notify.sh;
-  };
 in
 {
   # systemd's bind paths require targets to exist before its mount
@@ -44,12 +38,17 @@ in
     Unit = {
       Description = "Render latest Claude config into Codex";
       After = [ "default.target" ];
-      OnFailure = [ "ai-client-config-codex-sync-failure-notify.service" ];
     };
     Service = {
       Type = "oneshot";
       ExecStart = "${syncScript}/bin/ai-client-config-codex-sync";
       Environment = "PYTHONDONTWRITEBYTECODE=1";
+      ExecStopPost = [
+        (unitFailure.user {
+          summary = "Claude to Codex sync failed; stage and status in ~/.local/state/ai-client-config-sync/last-failure.";
+          quietOffline = true;
+        })
+      ];
       Nice = 10;
       IOSchedulingClass = "idle";
       TimeoutStartSec = "15min";
@@ -111,14 +110,6 @@ in
       LockPersonality = "yes";
       MemoryMax = "1G";
       TasksMax = 256;
-    };
-  };
-
-  systemd.user.services.ai-client-config-codex-sync-failure-notify = {
-    Unit.Description = "Report Claude to Codex sync failure";
-    Service = {
-      Type = "oneshot";
-      ExecStart = "${failureNotify}/bin/ai-client-config-codex-sync-failure-notify";
     };
   };
 

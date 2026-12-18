@@ -399,6 +399,7 @@
         vm-claude-settings-sync = mkLane ./tests/claude-settings-sync.nix;
         vm-claude-mcp-import = mkLane ./tests/claude-mcp-import.nix;
         vm-security-batch = mkLane ./tests/security-batch.nix;
+        vm-unit-failure = mkLane ./tests/unit-failure.nix;
         vm-sandbox-seccomp = mkLane ./tests/sandbox-seccomp.nix;
         # In ci.yml's vm-minimal matrix. Gates credential handling and the
         # sudo password rule.

@@ -56,33 +56,27 @@
 #
 # ── Failure reporting: TWO channels, deliberately, covering disjoint holes ──
 #
-#   1. `OnFailure=aggregator-ingest-failure-notify.service` (systemd).
+#   1. The shared failure record (lib/unit-failure.nix, ExecStopPost).
 #      Fires when the UNIT fails — i.e. the wrapper died before or instead
 #      of producing a run report: no usable CA bundle,
 #      TimeoutStartSec reaped a wedged run, OOM kill.
 #      In every one of those cases the aggregator's in-process notifier
 #      never got to run, so without this channel the failure reaches the
-#      journal and nowhere else. Same shape as the sota-watch OnFailure
-#      chain (home/sota-watch.nix) — which is itself the user-manager
-#      instance of the nixos-deploy.service notify pattern
-#      (modules/nixos/nixos-auto-deploy.nix): `notify-send -u critical`,
-#      journal marker first. nixos-deploy needs a root->user flag-file hop
-#      via a path unit because it runs on the SYSTEM manager; this unit
-#      already runs on jonathan's user manager, so `OnFailure=` reaches the
-#      session bus directly and the hop is unnecessary.
+#      journal and nowhere else. It writes a record the next Claude session
+#      reads and raises a critical toast, suppressed while offline.
 #
 #   2. `AGGREGATOR_NOTIFY_COMMAND` (in-process, the aggregator's own
 #      notifier). Fires on a run that SUCCEEDS at the systemd level but has
 #      something to say: a hand-refreshed export archive has gone stale (the
 #      chat exports, the TickTick CSV). Such a run exits 0 with every count
 #      at 0 and is otherwise indistinguishable from a healthy no-op —
-#      OnFailure can never see it. Presence of the variable is what installs
+#      the failure record can never see it. Presence of the variable is what installs
 #      the notifier, so no argv change is needed; its value names the
 #      program, shlex-split and argv-exec'd, never a shell.
 #
 #   Overlap is intentional and cheap: a run that ends with a non-empty
 #   errors list exits 3, so BOTH channels fire (one CRITICAL toast from the
-#   CLI naming the failing sources, one from OnFailure naming the unit).
+#   CLI naming the failing sources, one from the failure record naming the unit).
 #   Two toasts for one incident beats dropping either channel, each of which
 #   is the only cover for its own class.
 #
@@ -182,22 +176,12 @@ let
   # /etc/static/ssl/certs, maintained by security.pki.
   caBundle = "/etc/ssl/certs/ca-bundle.crt";
 
-  networkOnline = import ../../home/network-online-script.nix { inherit pkgs; };
   # The App-token `gh` wrapper, fail closed; see the GitHub auth note in the
   # header. Shared with the interactive shell (home/jonathan.nix) so the
   # freshness rule and the refusal message cannot drift between them.
   ghApp = (import ../../home/gh-host-token.nix { inherit pkgs; }).gh;
 
-  # Activated only via OnFailure. Emits the journal marker FIRST and treats
-  # the desktop toast as best-effort: a headless boot or a session with no
-  # notification daemon must not turn the notifier itself red (which would
-  # then be a second failed unit reporting nothing), but the fallback is
-  # logged so it stays diagnosable. The marker is also what the VM test
-  # asserts on — it works without a notification daemon.
-  failureNotifyScript = pkgs.writeShellScript "aggregator-ingest-failure-notify" (import ../../lib/script.nix ./aggregator-ingest-failure-notify.sh {
-    networkOnline = networkOnline;
-    notifyCommand = notifyCommand;
-  });
+  unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
   ingestScript = pkgs.writeShellApplication {
     name = "aggregator-ingest";
@@ -222,10 +206,9 @@ in
 {
   systemd.user.services.aggregator-ingest = {
     description = "Aggregator: all-sources ingest";
-    unitConfig.OnFailure = "aggregator-ingest-failure-notify.service";
     # A switch must not restart this unit. Restarting a running oneshot means
     # stop (SIGTERM, then SIGKILL after the stop timeout, which also fires
-    # OnFailure) plus a start job that completes only when the whole ingest
+    # the failure record) plus a start job that completes only when the whole ingest
     # does, and switch-to-configuration waits for it: on 2026-10-12 a deploy
     # sat ~20 min behind one. Skipped instead, an in-flight run finishes on
     # the old closure and the next timer tick runs the new one.
@@ -263,9 +246,15 @@ in
       # measured 2026-08-02) so a legitimate cold scan is never reaped into
       # a loop that can never converge; steady-state incremental runs are
       # orders of magnitude under it. On expiry systemd fails the unit,
-      # which routes into OnFailure and tells a human — the point is that a
+      # which is recorded and tells a human — the point is that a
       # wedge is BOUNDED and LOUD, not that it is fast.
       TimeoutStartSec = "4h";
+      ExecStopPost = [
+        (unitFailure.user {
+          summary = "aggregator all-sources ingest failed. Likely: GitHub App host token missing or stale (systemctl --user start gh-token.service), no usable CA bundle, or a run that ended with errors (exit 3).";
+          quietOffline = true;
+        })
+      ];
       # Quiet by construction. A run is ~70 s of CPU, and unconstrained it
       # fans out over several cores (bursts of ~240 % seen), which is what
       # spun the laptop fans up every 30 minutes: fan speed follows package
@@ -296,15 +285,6 @@ in
       # CLI. This is where an operator reads what happened after the fact.
       StandardOutput = "journal";
       StandardError = "journal";
-    };
-  };
-
-  # Activated only via OnFailure — no wantedBy on purpose.
-  systemd.user.services.aggregator-ingest-failure-notify = {
-    description = "Desktop notification: aggregator ingest run failed";
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = "${failureNotifyScript}";
     };
   };
 

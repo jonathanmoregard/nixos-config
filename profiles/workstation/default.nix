@@ -93,8 +93,8 @@
 
     # `aggregator-ingest-timer` — ONE systemd user timer running the
     # aggregator's all-sources ingest (`ingest --all`, nine sources with
-    # per-source failure isolation) every 30 min, with an OnFailure
-    # desktop notification and the in-process staleness notifier wired
+    # per-source failure isolation) every 30 min, with the shared failure
+    # record (lib/unit-failure.nix) and the in-process staleness notifier wired
     # up. The CLI it runs is `pkgs.aggregator` — a uv2nix build of the rev
     # pinned as the `aggregator-src` flake input (overlays/aggregator.nix),
     # NOT the developer checkout the wrapper used to `uv run` against.
@@ -108,7 +108,7 @@
     # detect this class of fault by construction: on 2026-08-27 the reader
     # moved to schema 6 while the pinned writer stayed at 5, so the writer
     # re-stamped the cache back down every 30 min and EXITED 0 doing it.
-    # OnFailure never fires on a success and the in-process notifier had
+    # A failure record never fires on a success and the in-process notifier had
     # nothing to say, so recall was 100% dead for three days in total
     # silence. Read-only: it never runs the aggregator CLI, because every
     # subcommand but `embed` calls migrate(), which writes the very stamp
