@@ -52,18 +52,12 @@ in
       # claude run, outside the Bash sandbox (claude-config PR 153).
       artl_broker = served "artl-broker" 2700000;
       # Opens long text (commands, message drafts) in Xed as an unsaved
-      # document. TypeScript run directly: needs node >= 22.18.
-      xed_draft = {
-        command = "${pkgs.nodejs_22}/bin/node";
-        args = [ "${runtime}/mcps/xed-draft/server.mts" ];
-      };
+      # document.
+      xed_draft.command = "${pkgs.xed-draft-mcp}/bin/xed-draft-mcp";
       # Flashes the Corne keyboard from a hex the session compiled in its
       # sandbox, which has no /dev/ttyACM*. Starts a hardened systemd user
       # unit and returns at once; the user presses reset on each half.
-      flash_broker = {
-        command = "${pkgs.nodejs_22}/bin/node";
-        args = [ "${runtime}/mcps/flash-broker/server.mts" ];
-      };
+      flash_broker.command = "${pkgs.flash-broker-mcp}/bin/flash-broker-mcp";
     };
 
     extraAllowedCommands = [

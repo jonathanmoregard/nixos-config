@@ -48,8 +48,21 @@ let
           (githubMuxScript.mkOverlay { sourcePreference = "wheel"; })
         ]);
   };
+  # TypeScript servers on the official MCP SDK, each built from its own
+  # package-lock.json by the template the building-mcp-servers skill ships.
+  mkTsMcp = dir:
+    let src = "${claude-config-src}/runtime/mcps/${dir}"; in
+    import "${claude-config-src}/runtime/skills/building-mcp-servers/template/package.nix" {
+      pkgs = prev;
+      inherit src;
+      pname = "${dir}-mcp";
+      inherit (lib.importJSON "${src}/package.json") version;
+    };
 in
 {
+  xed-draft-mcp = mkTsMcp "xed-draft";
+  flash-broker-mcp = mkTsMcp "flash-broker";
+
   research-agent-mcp = final.callPackage ./research-agent-mcp.nix {
     venv = researchAgentVenv;
     # The microvm shares drop this path's context. Under lazy trees
