@@ -33,6 +33,7 @@ let
   rejectsArg = rejectsWith "every argument must be";
   rejectsStore = rejectsWith "must come from Nix interpolation";
   rejectsUrl = rejectsWith "every URL must be";
+  rejectsWritable = rejectsWith "writablePathArgs must be absolute";
   py = "/run/current-system/sw/bin/python3";
   x = storeX;
   withArgs = command: args: { servers.x = { inherit command args; }; };
@@ -73,7 +74,18 @@ let
     allowsListedLiteralArgs = !(rejectsArg { servers.x = { command = py; args = [ "-m" "pkg" ]; literalArgs = [ "-m" "pkg" ]; }; });
     rejectsPartlyListedLiteralArgs = rejectsArg { servers.x = { command = py; args = [ "-m" "pkg" ]; literalArgs = [ "-m" ]; }; };
     literalArgsArePerEntry = rejectsArg { servers.x = { command = py; args = [ "-m" ]; }; servers.y = { command = py; literalArgs = [ "-m" ]; }; };
-    allowsTrustedPathArgs = !(rejectsArg (withArgs x [ "/nix/store/0-c/config.json" "/var/lib/claude-runtime/checkout/runtime/x" ]));
+    rejectsPathInLiteralArgs = rejectsWith "literalArgs must not hold a path"
+      { servers.x = { command = py; args = [ "/home/jonathan/x.js" ]; literalArgs = [ "/home/jonathan/x.js" ]; }; };
+    allowsDeclaredWritablePath =
+      let c = (eval { enable = true; servers.x = { command = x; args = [ "/home/jonathan/x.js" "serve" ]; literalArgs = [ "serve" ]; writablePathArgs = [ "/home/jonathan/x.js" ]; }; }).config;
+      in failing c == [ ] && lib.elem [ x "/home/jonathan/x.js" "serve" ]
+        (map (e: e.serverCommand) (builtins.fromJSON (builtins.unsafeDiscardStringContext c.claude.mcp.policyJSON)).allowedMcpServers);
+    rejectsRelativeWritablePath = rejectsWritable { servers.x = { command = x; args = [ "x.js" ]; writablePathArgs = [ "x.js" ]; }; };
+    rejectsDotDotWritablePath = rejectsWritable { servers.x = { command = x; args = [ "/home/a/../b.js" ]; writablePathArgs = [ "/home/a/../b.js" ]; }; };
+    rejectsFlagAsWritablePath = rejectsWritable { servers.x = { command = x; args = [ "--import=/tmp/x.mjs" ]; writablePathArgs = [ "--import=/tmp/x.mjs" ]; }; };
+    writablePathArgsArePerEntry = rejectsArg { servers.x = { command = x; args = [ "/home/jonathan/x.js" ]; }; servers.y = { command = x; writablePathArgs = [ "/home/jonathan/x.js" ]; }; };
+    writablePathArgsNotInServerList = !(servers.pkg ? writablePathArgs);
+    allowsTrustedPathArgs =!(rejectsArg (withArgs x [ "/nix/store/0-c/config.json" "/var/lib/claude-runtime/checkout/runtime/x" ]));
     rejectsVarExpansion = rejectsWith "no \${VAR}" { servers.x = { command = x; args = [ "\${HOME}" ]; literalArgs = [ "\${HOME}" ]; }; };
     rejectsStoreLiteral = rejectsStore { servers.x.command = "/nix/store/00000000000000000000000000000000-evil.py"; };
     rejectsStoreLiteralArg = rejectsStore (withArgs py [ "/nix/store/00000000000000000000000000000000-evil.py" ]);

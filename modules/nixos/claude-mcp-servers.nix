@@ -35,6 +35,15 @@ in
         type = "http";
         url = "https://mcp.ticktick.com";
       };
+      # Tasker's bridge to the phone. The script stays in $HOME because the
+      # phone rewrites it on Tasker updates and its pairing key sits beside it.
+      tasker = {
+        command = "${pkgs.nodejs_22}/bin/node";
+        args = [ "/home/jonathan/.tasker-mcp/78796591/tasker-mcp.js" "serve" ];
+        literalArgs = [ "serve" ];
+        writablePathArgs = [ "/home/jonathan/.tasker-mcp/78796591/tasker-mcp.js" ];
+        timeout = 600000;
+      };
       git_broker = served "git-broker" 600000;
       klaffat-app-runner = served "klaffat-app-runner" 1900000;
       agent_e2e_broker = served "agent-e2e-broker" 3900000;
