@@ -62,6 +62,7 @@ in
 {
   xed-draft-mcp = mkTsMcp "xed-draft";
   flash-broker-mcp = mkTsMcp "flash-broker";
+  smarthome-ssh-mcp = mkTsMcp "smarthome-ssh";
 
   research-agent-mcp = final.callPackage ./research-agent-mcp.nix {
     venv = researchAgentVenv;

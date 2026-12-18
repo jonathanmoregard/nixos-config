@@ -32,7 +32,9 @@ in
   home.activation.ensureAiClientConfigSyncDirs =
     lib.hm.dag.entryAfter [ "writeBoundary" ] (builtins.readFile ./activation-ensure-ai-client-config-sync-dirs.sh);
 
-  home.packages = [ syncScript ];
+  # Codex's optional smarthome_ssh server launches this from the per-user
+  # profile (claude-config codex/scripts/render_codex.py).
+  home.packages = [ syncScript pkgs.smarthome-ssh-mcp ];
 
   systemd.user.services.ai-client-config-codex-sync = {
     Unit = {
