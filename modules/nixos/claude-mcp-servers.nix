@@ -45,7 +45,10 @@ in
         timeout = 600000;
       };
       git_broker = served "git-broker" 600000;
-      klaffat-app-runner = served "klaffat-app-runner" 1900000;
+      klaffat-app-runner = {
+        command = "${pkgs.klaffat-app-runner-mcp}/bin/klaffat-app-runner-mcp";
+        timeout = 1900000;
+      };
       agent_e2e_broker = {
         command = "${pkgs.agent-e2e-broker-mcp}/bin/agent-e2e-broker-mcp";
         timeout = 3900000;

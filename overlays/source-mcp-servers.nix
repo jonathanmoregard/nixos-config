@@ -49,6 +49,7 @@ in
   xed-draft-mcp = mkTsMcp "xed-draft";
   flash-broker-mcp = mkTsMcp "flash-broker";
   smarthome-ssh-mcp = mkTsMcp "smarthome-ssh";
+  klaffat-app-runner-mcp = mkTsMcp "klaffat-app-runner";
   # The broker runs its post-campaign scrub from ../../scripts/agent-e2e
   # relative to server.mts, so the package ships it at that path.
   agent-e2e-broker-mcp = (mkTsMcp "agent-e2e-broker").overrideAttrs (old: {
