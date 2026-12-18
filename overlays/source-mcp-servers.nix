@@ -49,6 +49,14 @@ in
   xed-draft-mcp = mkTsMcp "xed-draft";
   flash-broker-mcp = mkTsMcp "flash-broker";
   smarthome-ssh-mcp = mkTsMcp "smarthome-ssh";
+  # The broker runs its post-campaign scrub from ../../scripts/agent-e2e
+  # relative to server.mts, so the package ships it at that path.
+  agent-e2e-broker-mcp = (mkTsMcp "agent-e2e-broker").overrideAttrs (old: {
+    postInstall = (old.postInstall or "") + ''
+      install -Dm444 ${claude-config-src}/runtime/scripts/agent-e2e/agent_e2e.py \
+        $out/scripts/agent-e2e/agent_e2e.py
+    '';
+  });
 
   research-agent-mcp = final.callPackage ./research-agent-mcp.nix {
     venv = researchAgentVenv;

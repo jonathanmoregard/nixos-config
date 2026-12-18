@@ -46,7 +46,10 @@ in
       };
       git_broker = served "git-broker" 600000;
       klaffat-app-runner = served "klaffat-app-runner" 1900000;
-      agent_e2e_broker = served "agent-e2e-broker" 3900000;
+      agent_e2e_broker = {
+        command = "${pkgs.agent-e2e-broker-mcp}/bin/agent-e2e-broker-mcp";
+        timeout = 3900000;
+      };
       jobs_broker = served "jobs-broker" 600000;
       # The ARTL close-out review: git read in a bwrap jail, then the advisor
       # claude run, outside the Bash sandbox (claude-config PR 153).
