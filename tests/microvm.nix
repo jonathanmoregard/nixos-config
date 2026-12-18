@@ -424,17 +424,20 @@ pkgs.testers.runNixOSTest {
     perms = workstation.succeed(
         "stat -c '%a %U' /var/lib/scraper-bearer"
     ).strip()
-    assert perms == "755 root", (
-        f"scraper-bearer dir perms expected '755 root', got {perms!r}"
+    assert perms == "711 root", (
+        f"scraper-bearer dir perms expected '711 root', got {perms!r}"
     )
     workstation.succeed("systemctl start scraper-bearer-init.service")
     workstation.succeed("test -s /var/lib/scraper-bearer/token")
     token_perms = workstation.succeed(
-        "stat -c '%a %U' /var/lib/scraper-bearer/token"
+        "stat -c '%a %U %G' /var/lib/scraper-bearer/token"
     ).strip()
-    assert token_perms == "444 root", (
-        f"scraper token file perms expected '444 root', got {token_perms!r}"
+    assert token_perms == "440 jonathan scraper-bearer", (
+        f"scraper token file perms expected '440 jonathan scraper-bearer', got {token_perms!r}"
     )
+    # The bearer renders any URL with no gate: only its readers may hold it.
+    workstation.succeed("runuser -u jonathan -- test -r /var/lib/scraper-bearer/token")
+    workstation.fail("runuser -u nobody -- cat /var/lib/scraper-bearer/token")
     # Token shape: base64url, ~43 ASCII chars, no '=' / '+' / '/'.
     token_body = workstation.succeed(
         "cat /var/lib/scraper-bearer/token"

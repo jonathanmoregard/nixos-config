@@ -14,7 +14,7 @@
 # Trust model:
 #   host
 #    └─ scraper-bearer-init.service: generates per-boot random token at
-#       /var/lib/scraper-bearer/token (0444). Read by the host's
+#       /var/lib/scraper-bearer/token (0440 jonathan:scraper-bearer). Read by the host's
 #       research-broker per request, and virtiofs RO-shared into this VM
 #       at /etc/scraper/token. The research-agent VM does not have it.
 #    └─ scraper microvm (this module)
@@ -47,8 +47,13 @@ in
   # research-broker on the host) both read it on demand, so a rotation is
   # just `systemctl restart scraper-bearer-init` followed by a restart of
   # scraper-http.
+  # The token is 0440 <jonathan>:scraper-bearer (scraper-bearer-init.sh): the
+  # host MCP (jonathan), the scraper VM's scraper user (same uid) and
+  # research-broker (DynamicUser, SupplementaryGroups) read it; no other uid.
+  # The directory is traverse-only for the rest, so the file mode decides.
+  users.groups.scraper-bearer = { };
   systemd.tmpfiles.rules = [
-    "d /var/lib/scraper-bearer 0755 root root -"
+    "d /var/lib/scraper-bearer 0711 root root -"
     "d /var/lib/scraper 0700 root root -"
     "d /var/lib/scraper/vm-ssh 0700 root root -"
   ];
@@ -68,6 +73,7 @@ in
       RemainAfterExit = true;
     };
     path = [ pkgs.coreutils ];
+    environment.BEARER_OWNER = config.users.users.jonathan.name;
     script = builtins.readFile ./scraper-bearer-init.sh;
   };
 

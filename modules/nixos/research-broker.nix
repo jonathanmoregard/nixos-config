@@ -99,6 +99,8 @@ in
       RestartSec = "2s";
 
       DynamicUser = true;
+      # Reads the scraper bearer (0440 jonathan:scraper-bearer).
+      SupplementaryGroups = [ "scraper-bearer" ];
       LoadCredential = map
         (name: "${name}:${config.age.secrets.${name}.path}")
         credentials;

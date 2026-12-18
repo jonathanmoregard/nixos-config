@@ -130,6 +130,11 @@ with subtest("research-broker unit: loopback listener, jonathan-only admin socke
     assert m, sec
     exposure = float(m.group(1))
     assert exposure <= 2.5, f"research-broker exposure {exposure} > 2.5"
+    # The bearer renders any URL ungated: the broker (group) and jonathan read
+    # it, nobody else. The calls below prove the broker still can.
+    mode = host.succeed("stat -c '%a %U %G' /var/lib/scraper-bearer/token").strip()
+    assert mode == "440 jonathan scraper-bearer", f"scraper bearer mode: {mode}"
+    host.fail("runuser -u nobody -- cat /var/lib/scraper-bearer/token")
 
 with subtest("final state, guest network: keyed hosts NXDOMAIN, :8123 refused, :8124 open"):
     # The runner shares no scraper bearer with the guest.

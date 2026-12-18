@@ -216,7 +216,10 @@ pkgs.testers.runNixOSTest {
 
     virtualisation.sharedDirectories = {
       reports = share true ''"$SHARED_DIR"/lane/reports'' "/home/jonathan/Repos/research-agent/reports";
-      bearer = share true ''"$SHARED_DIR"/lane/bearer'' "/var/lib/scraper-bearer";
+      # Not /var/lib/scraper-bearer itself: the share's unprivileged
+      # virtiofsd cannot chown, and the host's own token must keep its real
+      # 0440 jonathan:scraper-bearer mode. lane-bearer-export copies it out.
+      bearer = share true ''"$SHARED_DIR"/lane/bearer'' "/run/lane-bearer";
     };
 
     # SLIRP, emulated: 10.0.2.2 is this host's loopback for :8123/:8124.
@@ -247,6 +250,15 @@ pkgs.testers.runNixOSTest {
     }) {
       agent-ssh = { port = 2223; to = "${ip.agentSlirp}:22"; };
       scraper-api = { port = 8123; to = "${ip.scraperSlirp}:8000"; };
+    } // {
+      # Lane-only stand-in for the microvm's virtiofs share of the token.
+      lane-bearer-export = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "scraper-bearer-init.service" ];
+        requires = [ "scraper-bearer-init.service" ];
+        serviceConfig = { Type = "oneshot"; RemainAfterExit = true; };
+        script = "install -m 0444 /var/lib/scraper-bearer/token /run/lane-bearer/token";
+      };
     };
     systemd.tmpfiles.rules = [
       "d /home/jonathan/Repos 0755 jonathan users -"
