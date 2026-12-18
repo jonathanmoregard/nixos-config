@@ -44,7 +44,10 @@ in
         writablePathArgs = [ "/home/jonathan/.tasker-mcp/78796591/tasker-mcp.js" ];
         timeout = 600000;
       };
-      git_broker = served "git-broker" 600000;
+      git_broker = {
+        command = "${pkgs.git-broker-mcp}/bin/git-broker-mcp";
+        timeout = 600000;
+      };
       klaffat-app-runner = {
         command = "${pkgs.klaffat-app-runner-mcp}/bin/klaffat-app-runner-mcp";
         timeout = 1900000;

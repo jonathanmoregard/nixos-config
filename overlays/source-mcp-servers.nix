@@ -50,6 +50,7 @@ in
   flash-broker-mcp = mkTsMcp "flash-broker";
   smarthome-ssh-mcp = mkTsMcp "smarthome-ssh";
   klaffat-app-runner-mcp = mkTsMcp "klaffat-app-runner";
+  git-broker-mcp = mkTsMcp "git-broker";
   # ExecStopPost runs the failure recorder from ../../scripts relative to
   # server.mts, so the package ships it at that path.
   jobs-broker-mcp = (mkTsMcp "jobs-broker").overrideAttrs (old: {
