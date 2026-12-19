@@ -48,9 +48,10 @@ in
         command = "${pkgs.git-broker-mcp}/bin/git-broker-mcp";
         timeout = 600000;
       };
+      # Covers maxQueueSec + SETUP_BOUND_SEC + the longest run (agent-e2e-broker/server.mts).
       agent_e2e_broker = {
         command = "${pkgs.agent-e2e-broker-mcp}/bin/agent-e2e-broker-mcp";
-        timeout = 3900000;
+        timeout = 7260000;
       };
       jobs_broker = {
         command = "${pkgs.jobs-broker-mcp}/bin/jobs-broker-mcp";

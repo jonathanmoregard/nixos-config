@@ -180,7 +180,7 @@
     # checkout keeps deploying the rest of claude-config; this rev decides only
     # the packaged servers.
     claude-config-src = {
-      url = "github:jonathanmoregard/claude-config/9fb5da30b37941f49ff92f0b8dbbcede28653442";
+      url = "github:jonathanmoregard/claude-config/1579fd99f2df6815b812d88917b47ca76a0a0f79";
       flake = false;
     };
 
@@ -432,6 +432,7 @@
         claude-mcp-policy = import ./tests/claude-mcp-policy {
           pkgs = pkgsLinux;
           hostConfig = primaryConfig;
+          inherit claude-config-src;
         };
         # Not a VM lane: runtime-invocation harness for the feature-vm
         # launcher (locked-by-default sandbox invariants). Seconds.
@@ -696,6 +697,11 @@
         # and rules) through every gitleaks quirk it handles, the fail-closed
         # exits, and the redaction contract. Seconds.
         secret-redact = import ./tests/secret-redact.nix {
+          pkgs = pkgsLinux;
+        };
+        # Not a VM lane: the packaged agent-e2e-broker scrub finds its
+        # redaction client and keeps a harmless run file. Seconds.
+        agent-e2e-broker-scrub = import ./tests/agent-e2e-broker-scrub.nix {
           pkgs = pkgsLinux;
         };
         # Not a VM lane: the research-agent security sweep's verdict logic

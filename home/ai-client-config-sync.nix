@@ -34,7 +34,7 @@ in
 
   # Codex launches its optional brokers from the per-user profile
   # (claude-config codex/scripts/render_codex.py).
-  home.packages = [ syncScript pkgs.smarthome-ssh-mcp pkgs.agent-e2e-broker-mcp pkgs.github-mux pkgs.jobs-broker-mcp pkgs.git-broker-mcp ];
+  home.packages = [ syncScript pkgs.smarthome-ssh-mcp pkgs.agent-e2e-broker-mcp pkgs.github-mux pkgs.jobs-broker-mcp pkgs.git-broker-mcp pkgs.flash-broker-mcp pkgs.xed-draft-mcp ];
 
   systemd.user.services.ai-client-config-codex-sync = {
     Unit = {

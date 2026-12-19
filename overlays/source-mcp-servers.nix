@@ -68,11 +68,14 @@ in
     '';
   });
   # The broker runs its post-campaign scrub from ../../scripts/agent-e2e
-  # relative to server.mts, so the package ships it at that path.
+  # relative to server.mts, and the scrub loads its redaction client from
+  # ../../hooks relative to itself, so the package ships both at those paths.
   agent-e2e-broker-mcp = (mkTsMcp "agent-e2e-broker").overrideAttrs (old: {
     postInstall = (old.postInstall or "") + ''
       install -Dm444 ${claude-config-src}/runtime/scripts/agent-e2e/agent_e2e.py \
         $out/scripts/agent-e2e/agent_e2e.py
+      install -Dm444 ${claude-config-src}/runtime/hooks/secret_redaction.py \
+        $out/hooks/secret_redaction.py
     '';
   });
 
