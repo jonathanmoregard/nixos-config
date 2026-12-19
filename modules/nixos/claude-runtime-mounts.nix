@@ -20,7 +20,7 @@
 #   ~/.claude/                      what every agent path resolves to
 #     runtime/                      <- bind, ro
 #     <entry> -> runtime/<entry>    one symlink per projected entry
-#     settings.json                 NOT projected — see unlinkedEntries
+#     settings.json -> runtime/settings.json   read-only; policy is managed
 #     vendor/superpowers/hooks      <- bind, ro
 #     vendor/superpowers/skills     <- bind, ro
 #     vendor/superpowers/package.json -> the checkout (a symlink, never a bind)
@@ -132,9 +132,7 @@ let
     { at = "vendor/everything-claude-code/skills"; from = "${checkout}/vendor/everything-claude-code/skills"; }
   ];
 
-  # Projected as a SYMLINK rather than a bind mount — the opposite call from
-  # settings.json directly above, for the opposite reason, and not an
-  # inconsistency.
+  # Projected as a SYMLINK rather than a bind mount.
   #
   # A file bind mount pins an INODE. Git replaces files by writing a new one
   # and renaming over the name, so a submodule update leaves a file bind
@@ -144,9 +142,8 @@ let
   # DIRECTORY mounts do not have this problem — they pin a directory inode and
   # look children up by name every time.
   #
-  # Nothing writes package.json, so the silent-replacement risk that rules
-  # symlinks out for settings.json does not apply, and staleness is the only
-  # failure mode left. A file symlink also cannot be walked into, so none of
+  # Nothing writes package.json, so staleness is the only failure mode left.
+  # A file symlink also cannot be walked into, so none of
   # superpowers' tests/, src/ or nested .claude/ becomes reachable by it.
   # `at` is relative to the live config dir, `from` to the checkout, so both
   # ends stay parameterised — the harness can point the pair at a fixture
@@ -200,38 +197,33 @@ let
   # Nix cannot read ~/Repos at eval time. Hard-coding 52 names here would
   # drift silently the first time that repo adds one.
   #
-  # settings.json is deliberately NOT projected, by either shape, and the
-  # reasoning changed enough to be worth recording.
+  # settings.json IS projected now, as a symlink like every other entry: it
+  # resolves into the read-only mount, so it tracks every deploy and nothing
+  # can write through it. Claude Code's writer resolves the link and renames
+  # onto the target, so `/model`, `/config` and "always allow" fail with EROFS
+  # instead of replacing the link; that trade was the operator's call
+  # (2026-12-19). Enforcement does not rest on this link, which the agents'
+  # account could swap since it owns ~/.claude: the same file is installed as
+  # root-owned managed policy (claude-settings-sync.nix).
   #
-  # A read-only FILE BIND MOUNT was tried and reverted. It refuses both writer
-  # strategies, but it pins an INODE, so once claude-pull replaced
-  # runtime/settings.json the projection served the old content indefinitely
-  # while `mountpoint -q` still reported healthy — the exact defect that moved
-  # package.json off a file bind, re-created on the one file the repository
-  # updates most often.
-  #
-  # A per-entry symlink into the read-only mount WOULD track updates, and
-  # contrary to the generic case it would not be silently replaced: Claude
-  # Code's user-settings writer resolves the link, writes its temp file beside
-  # the TARGET and renames onto the target, keeping the link. The documented
-  # consequence is that `/model` then fails with EROFS, because the target is
-  # on a filesystem that refuses writes. That is a working `/model` traded for
-  # a locked file, and `/model` is used daily here.
-  #
-  # So this file is owned through Claude Code's MANAGED SETTINGS layer instead
-  # — the mechanism built for policy that users must not override — rather
-  # than by making a path read-only. Tracked separately; until it lands,
-  # ~/.claude/settings.json stays an ordinary writable file and simply does
-  # not receive repository updates.
+  # A file bind mount stays ruled out: it pins an INODE, and git replaces this
+  # file on every update, so the bind would serve stale content while
+  # `mountpoint -q` reported healthy.
   #
   # Exempting a directory drops its whole projected tree, so a directory that
   # merely holds live state does not belong here — move the state out instead.
   # See the THIRD PRECONDITION at the top.
-  unlinkedEntries = [ "settings.json" ];
+  unlinkedEntries = [ ];
+
+  # Entries whose live regular file is the repository's by policy, so it is
+  # replaced by the link whatever it holds. settings.json was a copy the
+  # deploy overwrote on every tick (#402); a difference is only a merge that
+  # landed after the last copy, or drift nobody wanted.
+  disposableEntries = [ "settings.json" ];
 
   linkRuntime = pkgs.writeShellApplication {
     name = "claude-runtime-links";
-    runtimeInputs = [ pkgs.coreutils pkgs.findutils pkgs.util-linux ];
+    runtimeInputs = [ pkgs.coreutils pkgs.diffutils pkgs.findutils pkgs.util-linux ];
     text = ''
       # Defaults to the real config directory; takes one optional argument so
       # the behaviour can be exercised against a fixture without a test-only
@@ -348,8 +340,22 @@ let
           continue
         fi
 
-        # Never delete anything that is not already a symlink. The old flat
-        # tracked files collide with these links, and clearing them is a
+        # A regular file byte-identical to its target loses nothing by becoming
+        # the link, and a disposable one is the repository's anyway. Built
+        # beside it and renamed, so no reader sees the name missing.
+        disposable=0
+        case "$entry" in
+        ${lib.concatMapStringsSep "\n        " (e: "${lib.escapeShellArg e}) disposable=1 ;;") disposableEntries}
+        esac
+        if [ -f "$link" ] && [ -f "$target" ] && { [ "$disposable" = 1 ] || cmp -s "$link" "$target"; }; then
+          ln -sfnT "$want" "$link.runtime-link"
+          mv -fT "$link.runtime-link" "$link"
+          linked=$((linked + 1))
+          continue
+        fi
+
+        # Never delete anything else that is not already a symlink. The old
+        # flat tracked files collide with these links, and clearing them is a
         # deliberate cutover step taken with the operator present, not
         # something an activation unit does to a live home directory.
         if [ -e "$link" ]; then
@@ -457,8 +463,7 @@ let
       # `systemctl --failed` and the SessionStart report.
       #
       # A true signal rather than a permanent alarm: nothing here is blocked
-      # once ~/.claude holds no real entries of its own, and settings.json is
-      # exempt by name rather than counted. While anything IS blocked the unit
+      # once ~/.claude holds no real entries of its own. While anything IS blocked the unit
       # sits in `failed`, which is the intended report — the projection is
       # genuinely incomplete until then.
       #

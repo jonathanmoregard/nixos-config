@@ -24,8 +24,9 @@
     # jonathan cannot write. Pairs with the module above and must be imported
     # with it: the mounts name that clone as their source.
     ../../modules/nixos/claude-runtime-deploy.nix
-    # Merges that clone's settings.json into the live ~/.claude/settings.json,
-    # the one entry the mounts cannot serve as a link.
+    # Installs that clone's settings.json as Claude Code's root-owned managed
+    # policy, plus a pinned floor that makes every other settings file inert
+    # for permissions and hooks.
     ../../modules/nixos/claude-settings-sync.nix
     ../../modules/nixos/claude-mcp-import.nix
     ../../modules/nixos/claude-mcp-servers.nix

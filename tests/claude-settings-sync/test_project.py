@@ -69,17 +69,15 @@ def render(doc):
 
 
 class ProjectionCase(unittest.TestCase):
-    """A temp directory holding a served file, a live file and a marker."""
+    """A temp directory holding a served file and a live file."""
 
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="settings-project-test.")
         self.addCleanup(self._cleanup)
         self.served = os.path.join(self.dir, "served.json")
         self.live = os.path.join(self.dir, "live.json")
-        self.marker = os.path.join(self.dir, ".projection-enabled")
         self.write(self.served, render(served_of(BASE)))
         self.write(self.live, render(live_of(BASE)))
-        self.write(self.marker, "")
 
     def _cleanup(self):
         for path in glob.glob(os.path.join(self.dir, "*")) + glob.glob(
@@ -97,7 +95,7 @@ class ProjectionCase(unittest.TestCase):
 
     def run_script(self, *extra, expect=0):
         argv = [sys.executable, SRC, "--served", self.served,
-                "--live", self.live, "--marker", self.marker, *extra]
+                "--live", self.live, *extra]
         done = subprocess.run(argv, capture_output=True, text=True, check=False)
         self.assertEqual(done.returncode, expect,
                          f"exit {done.returncode}\nstdout: {done.stdout}\nstderr: {done.stderr}")
@@ -105,8 +103,7 @@ class ProjectionCase(unittest.TestCase):
 
     def strays(self):
         """Temporary files the script failed to clean up."""
-        return [p for p in glob.glob(os.path.join(self.dir, ".*"))
-                if os.path.basename(p) != ".projection-enabled"]
+        return glob.glob(os.path.join(self.dir, ".*"))
 
 
 class TestProjection(ProjectionCase):
@@ -182,10 +179,14 @@ class TestRefusals(ProjectionCase):
         self.run_script(expect=75)
         self.assert_live_untouched(before, inode)
 
-    def test_an_absent_marker_is_a_no_op(self):
+    def test_a_served_symlink_refuses(self):
+        """Root copies the source world-readable; a link could name any file."""
         before, inode = self.read(self.live), os.stat(self.live).st_ino
-        os.unlink(self.marker)
-        self.run_script()
+        secret = os.path.join(self.dir, "secret.json")
+        self.write(secret, '{"token": "root-only"}\n')
+        os.unlink(self.served)
+        os.symlink(secret, self.served)
+        self.run_script(expect=75)
         self.assert_live_untouched(before, inode)
 
     def test_dry_run_writes_nothing_and_reports_the_change(self):

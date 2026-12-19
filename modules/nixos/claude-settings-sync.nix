@@ -1,26 +1,34 @@
-# Overwrites ~/.claude/settings.json with the claude-config copy on each
-# deploy tick. The repository wins; a live-only edit does not survive. See
-# nixos-config#402 for why, and what it costs.
+# Claude Code's policy is the reviewed claude-config settings.json, installed
+# as a MANAGED settings drop-in: root-owned, under /etc, and ranked above every
+# user, project and local settings file. ~/.claude/settings.json is a read-only
+# symlink into the deploy clone (claude-runtime-mounts.nix), but the agents'
+# account owns ~/.claude and could swap that link; this drop-in is what makes
+# a swapped link, settings.local.json or a repo's .claude/settings*.json carry
+# no authority.
 #
-# settings.json is the one projected entry that is not a symlink into the
-# deploy clone, because Claude Code REPLACES this file on `/model` — a link
-# would be swapped back for a regular file on the first write.
+# The floor below is pinned in the store. Nested objects may not merge across
+# drop-ins, so nothing under `sandbox` belongs here.
+#   allowManagedPermissionRulesOnly  allow/ask/deny from other files are ignored
+#   allowManagedHooksOnly            only managed hooks and managed-enabled
+#                                    plugins' hooks run (disables /goal)
+# The floor goes in only after the policy it guards: with the floor and no
+# 60-claude-config.json, every session would run with no hooks and no rules.
+# Before the first good projection the user settings file still governs.
 #
 # Triggered by claude-runtime-deploy.service succeeding, not by a path unit on
-# the file: git unlinks and recreates, so a watch fires on a file that is
-# momentarily absent or half-written.
-#
-# Delivers configuration, does not enforce it: the live file stays writable by
-# the account the agents run as, by necessity.
+# the served file: git unlinks and recreates, so a watch fires on a file that
+# is momentarily absent or half-written.
 { config, lib, pkgs, ... }:
 let
-  user = "jonathan";
-  group = "users";
-  home = "/home/${user}";
-
   served = "/var/lib/claude-runtime/checkout/runtime/settings.json";
-  live = "${home}/.claude/settings.json";
-  marker = "${home}/.claude/.projection-enabled";
+  dropins = "/etc/claude-code/managed-settings.d";
+  live = "${dropins}/60-claude-config.json";
+
+  floor = {
+    allowManagedPermissionRulesOnly = true;
+    allowManagedHooksOnly = true;
+  };
+  floorFile = pkgs.writeText "claude-code-managed-floor.json" (builtins.toJSON floor);
 
   unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
@@ -37,8 +45,10 @@ in
 {
   imports = [ ./unit-failures.nix ];
 
+  systemd.tmpfiles.rules = [ "d ${dropins} 0755 root root -" ];
+
   systemd.services.claude-settings-sync = {
-    description = "Project the served claude-config settings.json onto ~/.claude/settings.json";
+    description = "Install the served claude-config settings.json as Claude Code managed policy";
     after = [ "claude-runtime-deploy.service" ];
     unitConfig = {
       # Started once per deploy tick; a start limit would turn a burst of
@@ -47,26 +57,34 @@ in
     };
     serviceConfig = {
       Type = "oneshot";
-      User = user;
-      Group = group;
-      ExecStart = lib.escapeShellArgs [
-        "${project}/bin/claude-settings-project"
-        "--served" served
-        "--live" live
-        "--marker" marker
+      # In order, stopping at the first failure.
+      ExecStart = [
+        (lib.escapeShellArgs [
+          "${project}/bin/claude-settings-project"
+          "--served" served
+          "--live" live
+        ])
+        (lib.escapeShellArgs [
+          "${project}/bin/claude-settings-project"
+          "--served" floorFile
+          "--live" "${dropins}/10-floor.json"
+        ])
       ];
       ExecStopPost = [
         (unitFailure.system {
-          summary = "Merged claude-config settings.json changes are not reaching ~/.claude/settings.json; the live file was left unchanged.";
+          summary = "Merged claude-config settings.json changes are not reaching Claude Code's managed policy; ${live} was left unchanged.";
           inspect = "journalctl -u claude-settings-sync.service -n 50";
         })
       ];
+      UMask = "0022";
       Nice = 10;
       TimeoutStartSec = 60;
       NoNewPrivileges = true;
       PrivateNetwork = true;
       PrivateTmp = true;
-      ProtectSystem = "full";
+      ProtectHome = true;
+      ProtectSystem = "strict";
+      ReadWritePaths = [ dropins ];
     };
   };
 
