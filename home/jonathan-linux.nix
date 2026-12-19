@@ -497,6 +497,7 @@ in
     ./research-agent-mcp.nix
     ./ha-mcp.nix
     ./aggregator-mcp-backend.nix
+    ./egress-sink.nix
     # Must stay AFTER ./jonathan.nix: it redefines claude()/claudee()
     # through `programs.zsh.initContent = lib.mkAfter`, and the later
     # definition is the one the shell keeps.

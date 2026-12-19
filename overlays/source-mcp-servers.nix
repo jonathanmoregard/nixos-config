@@ -50,6 +50,15 @@ in
   flash-broker-mcp = mkTsMcp "flash-broker";
   smarthome-ssh-mcp = mkTsMcp "smarthome-ssh";
   git-broker-mcp = mkTsMcp "git-broker";
+  # Not an MCP server, but packaged the same way: the debounce proxy.
+  egress-sink =
+    let src = "${claude-config-src}/runtime/egress-sink"; in
+    import "${claude-config-src}/runtime/skills/building-mcp-servers/template/package.nix" {
+      pkgs = prev;
+      inherit src;
+      pname = "egress-sink";
+      inherit (lib.importJSON "${src}/package.json") version;
+    };
   # ExecStopPost runs the failure recorder from ../../scripts relative to
   # server.mts, so the package ships it at that path.
   jobs-broker-mcp = (mkTsMcp "jobs-broker").overrideAttrs (old: {

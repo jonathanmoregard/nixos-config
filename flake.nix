@@ -180,7 +180,7 @@
     # checkout keeps deploying the rest of claude-config; this rev decides only
     # the packaged servers.
     claude-config-src = {
-      url = "github:jonathanmoregard/claude-config/e54fc8a3bf0824c164da4a00672c5c84f1d4f789";
+      url = "github:jonathanmoregard/claude-config/9fb5da30b37941f49ff92f0b8dbbcede28653442";
       flake = false;
     };
 

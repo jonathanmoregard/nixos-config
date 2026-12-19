@@ -2511,6 +2511,20 @@ in
 
     workstation.succeed("modprobe -r dummy_hcd")
 
+    # egress-sink (home/egress-sink.nix): the packaged TS proxy resolves its
+    # node_modules, listens on 127.0.0.1:9464 and routes: a non-sink path and
+    # an unregistered slug both get the proxy's own 404, never a forward.
+    workstation.wait_for_unit("egress-sink.service", "jonathan")
+    workstation.wait_until_succeeds(
+        "curl -s -o /tmp/es-root -w '%{http_code}' http://127.0.0.1:9464/ | grep -qx 404",
+        timeout=60,
+    )
+    workstation.succeed("grep -q 'not a sink path' /tmp/es-root")
+    workstation.succeed(
+        "curl -s -o /tmp/es-slug -w '%{http_code}' http://127.0.0.1:9464/s/nope/x | grep -qx 404"
+    )
+    workstation.succeed("grep -q 'no sink registered' /tmp/es-slug")
+
     # corne-miss-beep (home/corne-miss-beep.nix): with no Corne attached the
     # user service waits and rescans instead of crash-looping, and the
     # listener plays its sound for a miss report ('Q' 'M' 0x01) and for
