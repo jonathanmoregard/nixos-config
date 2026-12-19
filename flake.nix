@@ -398,7 +398,6 @@
         vm-android-dev  = mkLane ./tests/android-dev.nix;
         vm-claude-egress = mkLane ./tests/claude-egress.nix;
         vm-nix-gc       = mkLane ./tests/nix-gc.nix;
-        vm-claude-settings-sync = mkLane ./tests/claude-settings-sync.nix;
         vm-claude-mcp-import = mkLane ./tests/claude-mcp-import.nix;
         vm-security-batch = mkLane ./tests/security-batch.nix;
         vm-unit-failure = mkLane ./tests/unit-failure.nix;

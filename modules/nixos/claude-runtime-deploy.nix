@@ -170,6 +170,13 @@ in
     "d ${stateRoot} 0755 ${deployUser} ${deployUser} -"
   ];
 
+  # claude-config's settings.json is also Claude Code managed policy, read
+  # straight from the clone, so a repo's .claude/settings*.json cannot weaken
+  # its sandbox, hooks, env, or deny and ask rules. Claude Code accepts the
+  # link because no folder on the way is writable by ${consumer}.
+  environment.etc."claude-code/managed-settings.d/60-claude-config.json".source =
+    "${checkout}/runtime/settings.json";
+
   systemd.services.claude-runtime-deploy = {
     description = "Fast-forward the claude-config deploy clone that ~/.claude is served from";
     after = [ "network-online.target" ];

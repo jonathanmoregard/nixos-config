@@ -7169,13 +7169,16 @@ in
         "systemctl start claude-runtime-links.path claude-runtime-links.timer"
     )
 
-    # settings.json is deliberately not projected: Claude Code writes it, and
-    # a link into the read-only mount would make that write fail. Confirmed
-    # since: its writer resolves the symlink and writes its temp file beside
-    # the TARGET, so the link survives but `/model` fails EROFS on the
-    # read-only filesystem. Ownership of this file moves to the
-    # managed-settings layer rather than to a read-only path.
-    workstation.fail("test -L /home/jonathan/.claude/settings.json")
+    # settings.json is projected like every other entry, read-only. The dcg
+    # arms above left a regular file there whose bytes differ from the
+    # checkout's, which is exactly the copy the old sync left on a host: it
+    # is disposable, so the link replaced it rather than being blocked by it.
+    assert workstation.succeed(
+        "readlink /home/jonathan/.claude/settings.json"
+    ).strip() == "runtime/settings.json"
+    workstation.succeed(
+        f"cmp /home/jonathan/.claude/settings.json {checkout}/runtime/settings.json"
+    )
 
     # A real path in the way is LEFT ALONE, never replaced. The old flat
     # tracked files collide with these links, and clearing them is a cutover
@@ -7467,22 +7470,28 @@ in
     )
     workstation.succeed("systemctl reset-failed claude-runtime-links.service")
 
-    # L4. settings.json stays UNPROJECTED, and that is now a deliberate
-    # position rather than a gap. Both projection shapes were tried and both
-    # were wrong for this file: a read-only file bind pins an inode and goes
-    # stale the first time claude-pull replaces the source, and a per-entry
-    # symlink into the read-only mount makes `/model` fail EROFS, because
-    # Claude Code's writer resolves the link and writes beside the target.
-    # Ownership moves to Claude Code's managed-settings layer instead, which
-    # is tracked separately. Until then the file is an ordinary writable one,
-    # so assert exactly that and nothing stronger.
-    # Not a mountpoint either (the `! -L` half is asserted further up), and
-    # still writable by its owner — which is the property that keeps /model
-    # working and is what the reverted bind mount would have taken away.
+    # L4. settings.json is read-only to its owner. Claude Code's writer
+    # resolves the link and renames onto the target, so both a write through
+    # the link and a rename beside its target land on the read-only mount.
+    # (Not a file bind: that would pin an inode and go stale on the next
+    # pull.) The next links run takes a swapped-in regular file back.
     workstation.fail("mountpoint -q /home/jonathan/.claude/settings.json")
-    workstation.succeed(
+    workstation.fail(
         "su jonathan -c 'printf \\n >> /home/jonathan/.claude/settings.json'"
     )
+    workstation.fail(
+        "su jonathan -c 'touch /home/jonathan/.claude/runtime/.settings.json.tmp'"
+    )
+    workstation.succeed(
+        "su jonathan -c 'rm /home/jonathan/.claude/settings.json && "
+        "printf {} > /home/jonathan/.claude/settings.json'"
+    )
+    # Its exit status is not this arm's: an earlier arm leaves ~/.claude/commands
+    # blocked, which fails the unit by design.
+    workstation.execute("systemctl restart claude-runtime-links.service")
+    assert workstation.succeed(
+        "readlink /home/jonathan/.claude/settings.json"
+    ).strip() == "runtime/settings.json"
 
     # M. /tmp ages by write time, not by read time (profiles/base.nix).
     #
