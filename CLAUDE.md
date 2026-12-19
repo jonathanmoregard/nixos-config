@@ -211,8 +211,7 @@ Use it as a read-only reference when porting drift proposals — every "live Min
 hardware config and real host key. Audio devices, kernel stability, suspend,
 and XDNA userspace compatibility are still arrival-checklist items. The Motorcomm
 YT6801 Ethernet had no bound driver even on the installer's Linux 7.2; Wi-Fi only
-until that is solved. The `klaffat-*` secrets are encrypted to dellan's host
-key only and do not decrypt here until re-encrypted by root on dellan.
+until that is solved.
 
 Use Radeon 890M Vulkan through `whisper-cpp-vulkan` as the first local Voquill
 benchmark. Do not enable XRT/FastFlowLM merely because `amdxdna` loads; require

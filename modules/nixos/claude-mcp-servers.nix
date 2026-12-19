@@ -45,7 +45,6 @@ in
         timeout = 600000;
       };
       git_broker = served "git-broker" 600000;
-      klaffat-app-runner = served "klaffat-app-runner" 1900000;
       agent_e2e_broker = served "agent-e2e-broker" 3900000;
       jobs_broker = served "jobs-broker" 600000;
       # The ARTL close-out review: git read in a bwrap jail, then the advisor

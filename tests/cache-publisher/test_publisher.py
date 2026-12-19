@@ -28,7 +28,7 @@ SRCP = "/nix/store/0000000000000000000000000000000d-source"
 FODP = "/nix/store/0000000000000000000000000000000e-vendored.tar.gz"
 # A locally built path the publisher must never upload: stands in for a
 # private repo's output that a public flake names but did not produce.
-PRIV = "/nix/store/0000000000000000000000000000000f-klaffat-secret-1.0"
+PRIV = "/nix/store/0000000000000000000000000000000f-kestrel-secret-1.0"
 MiB = 1024 * 1024
 
 
@@ -305,11 +305,11 @@ class Case(unittest.TestCase):
 
     # ── lock audit ──────────────────────────────────────────────────────────
     def test_private_github_lock_input_skips(self):
-        self.w.meta["locks"] = lock(nixpkgs=NIXPKGS, secret={"type": "github", "owner": "me", "repo": "klaffat", "rev": SHA2})
-        self.w.repos["me/klaffat"] = "private"
+        self.w.meta["locks"] = lock(nixpkgs=NIXPKGS, secret={"type": "github", "owner": "me", "repo": "kestrel", "rev": SHA2})
+        self.w.repos["me/kestrel"] = "private"
         self.run_once()
         self.assertEqual(self.w.pushed, [])
-        self.assertIn("me/klaffat is not public", self.log())
+        self.assertIn("me/kestrel is not public", self.log())
 
     def test_lock_input_rev_not_public_skips(self):
         self.w.meta["locks"] = lock(nixpkgs=dict(NIXPKGS, rev=SHA2))
@@ -674,7 +674,7 @@ class Case(unittest.TestCase):
         self.assertEqual(self.pending(), [])
 
     def test_fod_from_private_github_never_pushes(self):
-        self.add_fod(url="https://github.com/me/klaffat/archive/" + SHA2 + ".tar.gz", structured=True)
+        self.add_fod(url="https://github.com/me/kestrel/archive/" + SHA2 + ".tar.gz", structured=True)
         self.w.unfetchable.add("vendored.drv")
         self.run_once()
         self.assertEqual(self.w.pushed, [])
@@ -741,7 +741,7 @@ class Case(unittest.TestCase):
 
     def test_eval_failure_in_fresh_store_never_pushes(self):
         # e.g. an eval-time fetch of private content: the anonymous store can't get it
-        self.w.nix_fail = "error: Cannot find Git revision 'deadbeef' in ref 'refs/heads/main' of repository 'https://github.com/me/klaffat'"
+        self.w.nix_fail = "error: Cannot find Git revision 'deadbeef' in ref 'refs/heads/main' of repository 'https://github.com/me/kestrel'"
         self.run_once()
         self.assertEqual(self.w.pushed, [])
         self.assertEqual(len(self.done()), 1)

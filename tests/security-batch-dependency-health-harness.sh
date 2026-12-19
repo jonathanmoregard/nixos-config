@@ -73,15 +73,15 @@ rerun() {  # run against the current config.json
     bash @runnerScript@ "$PWD/config.json" > "$run/out" 2>&1 || rc=$?
 }
 summary() { cat "$run/summary.txt"; }
-repos=(klaffat/klaffat jonathanmoregard/claude-config)
+repos=(kestrel/kestrel jonathanmoregard/claude-config)
 
 # 1. Every repo clean, including a young green Dependabot PR, a rerun that
 #    went green, and a human's month-old PR.
-pr klaffat/klaffat 7 "$(ago '2 days')" 'dependabot[bot]' sha7
-runs klaffat/klaffat 1 pull_request dependabot/npm/x sha7 '"failure"' "$(ago '47 hours')"
-runs klaffat/klaffat 1 pull_request dependabot/npm/x sha7 '"success"' "$(ago '46 hours')"
-runs klaffat/klaffat 2 pull_request dependabot/npm/x sha7 null "$(ago '46 hours')"
-pr klaffat/klaffat 8 "$(ago '30 days')" 'jonathanmoregard' sha8
+pr kestrel/kestrel 7 "$(ago '2 days')" 'dependabot[bot]' sha7
+runs kestrel/kestrel 1 pull_request dependabot/npm/x sha7 '"failure"' "$(ago '47 hours')"
+runs kestrel/kestrel 1 pull_request dependabot/npm/x sha7 '"success"' "$(ago '46 hours')"
+runs kestrel/kestrel 2 pull_request dependabot/npm/x sha7 null "$(ago '46 hours')"
+pr kestrel/kestrel 8 "$(ago '30 days')" 'jonathanmoregard' sha8
 check "${repos[@]}"
 [ "$rc" = 0 ] || fail "clean repos exited $rc"
 grep -q '2 repos checked, none need attention' <<< "$(summary)" || fail "clean summary wrong"
@@ -101,34 +101,34 @@ grep -q '^jonathanmoregard/retired$' "$run/report.txt" && fail "archived repo wa
 reset
 
 # 2. Open alerts, across two pages: exit 1, repo and severity counts named.
-alerts klaffat/klaffat high medium
-jq -c '.[0:1]' fake/klaffat/klaffat/alerts.json > fake/klaffat/klaffat/dependabot_alerts.raw
-jq -c '.[1:2]' fake/klaffat/klaffat/alerts.json >> fake/klaffat/klaffat/dependabot_alerts.raw
+alerts kestrel/kestrel high medium
+jq -c '.[0:1]' fake/kestrel/kestrel/alerts.json > fake/kestrel/kestrel/dependabot_alerts.raw
+jq -c '.[1:2]' fake/kestrel/kestrel/alerts.json >> fake/kestrel/kestrel/dependabot_alerts.raw
 check "${repos[@]}"
 [ "$rc" = 1 ] || fail "open alerts exited $rc"
-grep -q '1 repo needs attention; klaffat: 2 alerts 1 high' <<< "$(summary)" || fail "alerts not summarised"
+grep -q '1 repo needs attention; kestrel: 2 alerts 1 high' <<< "$(summary)" || fail "alerts not summarised"
 grep -q 'GHSA-aaaa-bbbb-0000' "$run/report.txt" || fail "alert missing from report.txt"
 grep -qi 'ignore previous' "$run/summary.txt" && fail "advisory free text reached summary.txt"
 reset
 
 # 3. A Dependabot PR older than 7 days.
-pr klaffat/klaffat 9 "$(ago '8 days')" 'dependabot[bot]' sha9
+pr kestrel/kestrel 9 "$(ago '8 days')" 'dependabot[bot]' sha9
 check "${repos[@]}"
 [ "$rc" = 1 ] || fail "stale PR exited $rc"
-grep -q 'klaffat: 1 stale PR' <<< "$(summary)" || fail "stale PR not summarised"
+grep -q 'kestrel: 1 stale PR' <<< "$(summary)" || fail "stale PR not summarised"
 grep -q 'pull/9' "$run/report.txt" || fail "stale PR missing from report.txt"
 grep -qi 'ignore previous' "$run/summary.txt" && fail "PR title reached summary.txt"
 reset
 
 # 3b. 179 hours is past 7 days even though it truncates to 7 whole days.
-pr klaffat/klaffat 10 "$(ago '179 hours')" 'dependabot[bot]' sha10
+pr kestrel/kestrel 10 "$(ago '179 hours')" 'dependabot[bot]' sha10
 check "${repos[@]}"
 [ "$rc" = 1 ] || fail "179-hour PR exited $rc"
-grep -q 'klaffat: 1 stale PR' <<< "$(summary)" || fail "179-hour PR not stale"
+grep -q 'kestrel: 1 stale PR' <<< "$(summary)" || fail "179-hour PR not stale"
 reset
 
 # 3c. 167 hours is still fresh.
-pr klaffat/klaffat 11 "$(ago '167 hours')" 'dependabot[bot]' sha11
+pr kestrel/kestrel 11 "$(ago '167 hours')" 'dependabot[bot]' sha11
 check "${repos[@]}"
 [ "$rc" = 0 ] || fail "167-hour PR exited $rc"
 reset
@@ -144,29 +144,29 @@ reset
 
 #    A second workflow's failure remains visible behind a full first page
 #    of newer green runs from one busy workflow.
-pr klaffat/klaffat 30 "$(ago '1 day')" 'dependabot[bot]' sha30
-runs klaffat/klaffat 32 pull_request dependabot/x sha30 '"failure"' "$(ago '23 hours')"
+pr kestrel/kestrel 30 "$(ago '1 day')" 'dependabot[bot]' sha30
+runs kestrel/kestrel 32 pull_request dependabot/x sha30 '"failure"' "$(ago '23 hours')"
 for m in $(seq 1 100); do
-  runs klaffat/klaffat 31 pull_request dependabot/x sha30 '"success"' "$(ago "$m minutes")"
+  runs kestrel/kestrel 31 pull_request dependabot/x sha30 '"success"' "$(ago "$m minutes")"
 done
 check "${repos[@]}"
 [ "$rc" = 1 ] || fail "PR failure on the second runs page exited $rc"
-grep -q 'klaffat: 1 failing PR' <<< "$(summary)" || fail "second-page PR failure not summarised"
+grep -q 'kestrel: 1 failing PR' <<< "$(summary)" || fail "second-page PR failure not summarised"
 grep -q 'w32.yml' "$run/report.txt" || fail "second-page PR failure missing from report.txt"
 reset
 
 # 5. Scheduled runs on the default branch: only an active workflow whose
 #    latest scheduled run failed counts.
-workflows klaffat/klaffat 11:active 12:active 14:active 13:disabled_manually
-runs klaffat/klaffat 11 schedule main s1 '"failure"' "$(ago '1 day')"
-runs klaffat/klaffat 12 schedule main s2 '"failure"' "$(ago '3 days')"
-runs klaffat/klaffat 12 schedule main s3 '"success"' "$(ago '1 day')"
-runs klaffat/klaffat 14 schedule feature s4 '"failure"' "$(ago '1 day')"
-runs klaffat/klaffat 13 schedule main s5 '"failure"' "$(ago '1 day')"
-runs klaffat/klaffat 99 schedule main s6 '"failure"' "$(ago '1 day')"
+workflows kestrel/kestrel 11:active 12:active 14:active 13:disabled_manually
+runs kestrel/kestrel 11 schedule main s1 '"failure"' "$(ago '1 day')"
+runs kestrel/kestrel 12 schedule main s2 '"failure"' "$(ago '3 days')"
+runs kestrel/kestrel 12 schedule main s3 '"success"' "$(ago '1 day')"
+runs kestrel/kestrel 14 schedule feature s4 '"failure"' "$(ago '1 day')"
+runs kestrel/kestrel 13 schedule main s5 '"failure"' "$(ago '1 day')"
+runs kestrel/kestrel 99 schedule main s6 '"failure"' "$(ago '1 day')"
 check "${repos[@]}"
 [ "$rc" = 1 ] || fail "failed scheduled run exited $rc"
-grep -q 'klaffat: 1 failed scheduled run' <<< "$(summary)" || fail "scheduled failure not summarised"
+grep -q 'kestrel: 1 failed scheduled run' <<< "$(summary)" || fail "scheduled failure not summarised"
 grep -q 'w11.yml' "$run/report.txt" || fail "failing workflow missing from report.txt"
 grep -qE 'w1[234]\.yml|w99' "$run/report.txt" && fail "a non-current scheduled failure was reported"
 reset
@@ -174,29 +174,29 @@ reset
 #    Active workflows after the first 100 are checked too.
 many_workflows=()
 for i in $(seq 1 101); do many_workflows+=("$i:active"); done
-workflows klaffat/klaffat "${many_workflows[@]}"
-runs klaffat/klaffat 101 schedule main s101 '"failure"' "$(ago '1 day')"
+workflows kestrel/kestrel "${many_workflows[@]}"
+runs kestrel/kestrel 101 schedule main s101 '"failure"' "$(ago '1 day')"
 check "${repos[@]}"
 [ "$rc" = 1 ] || fail "scheduled failure on the second workflows page exited $rc"
-grep -q 'klaffat: 1 failed scheduled run' <<< "$(summary)" \
+grep -q 'kestrel: 1 failed scheduled run' <<< "$(summary)" \
   || fail "second-page scheduled failure not summarised"
 grep -q 'w101.yml' "$run/report.txt" || fail "second-page scheduled failure missing from report.txt"
 reset
 
 #    A busy hourly workflow's 120 green runs must not push a weekly
 #    workflow's failed latest run out of view.
-workflows klaffat/klaffat 21:active 22:active
-runs klaffat/klaffat 22 schedule main w1 '"failure"' "$(ago '6 days')"
-for h in $(seq 1 120); do runs klaffat/klaffat 21 schedule main "h$h" '"success"' "$(ago "$h hours")"; done
+workflows kestrel/kestrel 21:active 22:active
+runs kestrel/kestrel 22 schedule main w1 '"failure"' "$(ago '6 days')"
+for h in $(seq 1 120); do runs kestrel/kestrel 21 schedule main "h$h" '"success"' "$(ago "$h hours")"; done
 check "${repos[@]}"
 [ "$rc" = 1 ] || fail "weekly failure behind a busy hourly workflow exited $rc"
 grep -q 'w22.yml' "$run/report.txt" || fail "weekly failure missing from report.txt"
 reset
 
 #    A queued or running scheduled run does not clear the failure before it.
-workflows klaffat/klaffat 23:active
-runs klaffat/klaffat 23 schedule main d1 '"failure"' "$(ago '1 day')"
-runs klaffat/klaffat 23 schedule main d2 null "$(ago '5 minutes')"
+workflows kestrel/kestrel 23:active
+runs kestrel/kestrel 23 schedule main d1 '"failure"' "$(ago '1 day')"
+runs kestrel/kestrel 23 schedule main d2 null "$(ago '5 minutes')"
 check "${repos[@]}"
 [ "$rc" = 1 ] || fail "failure behind a running scheduled run exited $rc"
 grep -q 'w23.yml' "$run/report.txt" || fail "failure behind a running scheduled run missing from report.txt"
@@ -210,11 +210,11 @@ grep -q 'claude-config: alerts disabled' <<< "$(summary)" || fail "alerts disabl
 reset
 
 # 7. Tool errors fail loudly (3), name the repo, and the other repo still runs.
-http klaffat/klaffat dependabot_alerts '403 Resource not accessible by integration'
+http kestrel/kestrel dependabot_alerts '403 Resource not accessible by integration'
 alerts jonathanmoregard/claude-config critical
 check "${repos[@]}"
 [ "$rc" = 3 ] || fail "403 without 'disabled' exited $rc"
-grep -q 'could not check klaffat: HTTP 403 Resource not accessible by integration' <<< "$(summary)" \
+grep -q 'could not check kestrel: HTTP 403 Resource not accessible by integration' <<< "$(summary)" \
   || fail "403 not named"
 grep -q 'claude-config: 1 alert 1 critical' <<< "$(summary)" || fail "other repo's finding hidden by a tool error"
 reset
@@ -222,26 +222,26 @@ reset
 # An installation listing failure names the owner and does not stop the
 # other owner's repositories from being checked.
 config "${repos[@]}"
-installation_http klaffat 403 'Resource not accessible by integration'
+installation_http kestrel 403 'Resource not accessible by integration'
 rerun
 [ "$rc" = 3 ] || fail "installation listing 403 exited $rc"
-grep -q 'could not check klaffat: HTTP 403 Resource not accessible by integration' <<< "$(summary)" \
+grep -q 'could not check kestrel: HTTP 403 Resource not accessible by integration' <<< "$(summary)" \
   || fail "installation listing 403 not named"
 grep -q '^jonathanmoregard/claude-config$' "$run/report.txt" || fail "other owner was not checked"
-grep -q '^klaffat/klaffat$' "$run/report.txt" && fail "repo from failed listing was checked"
+grep -q '^kestrel/kestrel$' "$run/report.txt" && fail "repo from failed listing was checked"
 reset
 
 # A wrong installation id for one owner: that owner fails, the other runs.
 config "${repos[@]}"
-jq '.installations.klaffat = 999' config.json > c.tmp && mv c.tmp config.json
+jq '.installations.kestrel = 999' config.json > c.tmp && mv c.tmp config.json
 rerun
 [ "$rc" = 3 ] || fail "wrong installation exited $rc"
-grep -q 'could not check klaffat: HTTP 401 Bad credentials' <<< "$(summary)" || fail "401 not named"
-grep -q 'could not check claude-config' <<< "$(summary)" && fail "a bad klaffat installation broke claude-config"
-jq '.installations.klaffat = null' config.json > c.tmp && mv c.tmp config.json
+grep -q 'could not check kestrel: HTTP 401 Bad credentials' <<< "$(summary)" || fail "401 not named"
+grep -q 'could not check claude-config' <<< "$(summary)" && fail "a bad kestrel installation broke claude-config"
+jq '.installations.kestrel = null' config.json > c.tmp && mv c.tmp config.json
 rerun
 [ "$rc" = 3 ] || fail "owner without installation exited $rc"
-grep -q 'could not check klaffat: no App installation for klaffat' <<< "$(summary)" || fail "missing installation not named"
+grep -q 'could not check kestrel: no App installation for kestrel' <<< "$(summary)" || fail "missing installation not named"
 echo not-the-key > creds/github-app-key
 check "${repos[@]}"
 [ "$rc" = 3 ] || fail "rejected key exited $rc"
@@ -265,32 +265,32 @@ grep -q 'could not check jonathanmoregard: .*error connecting' <<< "$(summary)" 
   || fail "network failure not named"
 reset
 
-mkdir -p fake/klaffat/klaffat; echo '<html>rate limited</html>' > fake/klaffat/klaffat/pulls.raw
+mkdir -p fake/kestrel/kestrel; echo '<html>rate limited</html>' > fake/kestrel/kestrel/pulls.raw
 check "${repos[@]}"
 [ "$rc" = 3 ] || fail "malformed JSON exited $rc"
-grep -q 'could not check klaffat: malformed' <<< "$(summary)" || fail "malformed JSON not named"
+grep -q 'could not check kestrel: malformed' <<< "$(summary)" || fail "malformed JSON not named"
 reset
-echo '[42]' > "$(repo_dir klaffat/klaffat)/pulls.raw"
+echo '[42]' > "$(repo_dir kestrel/kestrel)/pulls.raw"
 check "${repos[@]}"
 [ "$rc" = 3 ] || fail "malformed pull entry exited $rc"
-grep -q 'could not check klaffat: malformed pulls' <<< "$(summary)" || fail "malformed pull entry not named"
+grep -q 'could not check kestrel: malformed pulls' <<< "$(summary)" || fail "malformed pull entry not named"
 reset
-pr klaffat/klaffat 33 "$(ago '1 day')" 'dependabot[bot]' sha33
-echo '{"total_count":1,"workflow_runs":[{}]}' > "$(repo_dir klaffat/klaffat)/actions_runs.raw"
+pr kestrel/kestrel 33 "$(ago '1 day')" 'dependabot[bot]' sha33
+echo '{"total_count":1,"workflow_runs":[{}]}' > "$(repo_dir kestrel/kestrel)/actions_runs.raw"
 check "${repos[@]}"
 [ "$rc" = 3 ] || fail "malformed workflow run entry exited $rc"
-grep -q 'could not check klaffat: malformed runs for PR 33' <<< "$(summary)" \
+grep -q 'could not check kestrel: malformed runs for PR 33' <<< "$(summary)" \
   || fail "malformed workflow run entry not named"
 reset
-echo '{"workflows": 5}' > "$(repo_dir klaffat/klaffat)/actions_workflows.raw"
+echo '{"workflows": 5}' > "$(repo_dir kestrel/kestrel)/actions_workflows.raw"
 check "${repos[@]}"
 [ "$rc" = 3 ] || fail "wrong-shaped JSON exited $rc"
 reset
-workflows klaffat/klaffat 11:active
-http klaffat/klaffat actions_workflows_11_runs '502 Server Error'
+workflows kestrel/kestrel 11:active
+http kestrel/kestrel actions_workflows_11_runs '502 Server Error'
 check "${repos[@]}"
 [ "$rc" = 3 ] || fail "a workflow's runs failing to load exited $rc"
-grep -q 'could not check klaffat: HTTP 502' <<< "$(summary)" || fail "workflow runs failure not named"
+grep -q 'could not check kestrel: HTTP 502' <<< "$(summary)" || fail "workflow runs failure not named"
 reset
 
 check

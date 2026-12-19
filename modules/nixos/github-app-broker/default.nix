@@ -39,8 +39,7 @@
 #
 # secrets/github-app-key.age, encrypted straight to the host's SSH host key
 # (recipients in secrets/secrets.nix) and declared with `file`, not
-# `rekeyFile` — the klaffat-infra pattern, for the reason its header gives:
-# agenix-rekey sources are encrypted to jonathan's user key, i.e. to the
+# `rekeyFile`, because agenix-rekey sources are encrypted to jonathan's user key, i.e. to the
 # principal agents run as, so a rekey-managed copy of this key would be one
 # `age -d` away from every agent. Until that file exists the module refuses
 # to evaluate (the assertion names the owner step); the broker and the

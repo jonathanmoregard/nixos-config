@@ -42,46 +42,46 @@ expect "personal-only one request" [ "$(wc -l < "$state/requests")" = 1 ]
 expect "personal-only token never logged" no_token_in_output
 
 # 2. Two org installations, one with an upper-case owner.
-run orgs "KlaFFat=200 other-org=300"; mint_now orgs
+run orgs "KeStReL=200 other-org=300"; mint_now orgs
 expect "orgs rc=0" [ "$rc" = 0 ]
 expect "orgs personal token" content "$tr/host/token" tok-100
-expect "orgs klaffat token" content "$tr/host/klaffat/token" tok-200
+expect "orgs kestrel token" content "$tr/host/kestrel/token" tok-200
 expect "orgs other-org token" content "$tr/host/other-org/token" tok-300
-expect "orgs owner dir 0700" mode "$tr/host/klaffat" 700
-expect "orgs owner token 0600" mode "$tr/host/klaffat/token" 600
+expect "orgs owner dir 0700" mode "$tr/host/kestrel" 700
+expect "orgs owner token 0600" mode "$tr/host/kestrel/token" 600
 expect "orgs whole-installation requests" [ "$(grep -c '^1 [0-9]* $' "$state/requests")" = 3 ]
-expect "orgs log line per owner" logged '{"minted":"host klaffat"'
+expect "orgs log line per owner" logged '{"minted":"host kestrel"'
 expect "orgs log line other-org" logged '{"minted":"host other-org"'
 expect "orgs token never logged" no_token_in_output
 
 # 3. host/<owner> is never a sandbox dir, even with a repo_id planted in
 #    it; real sandbox dirs next to host get repo-scoped tokens.
-run sandbox "klaffat=200"
-mkdir -p "$tr/proj" "$tr/host/klaffat"
+run sandbox "kestrel=200"
+mkdir -p "$tr/proj" "$tr/host/kestrel"
 printf 5 > "$tr/proj/repo_id"
-printf 999 > "$tr/host/klaffat/repo_id"
+printf 999 > "$tr/host/kestrel/repo_id"
 mint_now sandbox
 expect "sandbox rc=0" [ "$rc" = 0 ]
 expect "sandbox repo-scoped token" content "$tr/proj/token" tok-100-5
 expect "sandbox repo-scoped request" grep -qx '1 100 5' "$state/requests"
 expect "host/<owner> repo_id ignored" bash -c "! grep -q 999 '$state/requests'"
-expect "host/<owner> still gets org token" content "$tr/host/klaffat/token" tok-200
+expect "host/<owner> still gets org token" content "$tr/host/kestrel/token" tok-200
 
 # 4. A malformed config entry fails the run before anything is minted.
-run malformed "bare klaffat=200"; mint_now malformed
+run malformed "bare kestrel=200"; mint_now malformed
 expect "malformed rc=1" [ "$rc" = 1 ]
 expect "malformed names entry" logged "entry for owner 'bare' is malformed"
 expect "malformed mints nothing" [ ! -s "$state/requests" ]
 
 # 5. An org installation failing does not stop the personal token or
 #    another org; the run still fails.
-run org-fail "klaffat=200 other-org=300"
+run org-fail "kestrel=200 other-org=300"
 echo 200 > "$state/fail"; mint_now org-fail; rm "$state/fail"
 expect "org-fail rc=1" [ "$rc" = 1 ]
 expect "org-fail personal still minted" content "$tr/host/token" tok-100
 expect "org-fail other org still minted" content "$tr/host/other-org/token" tok-300
-expect "org-fail no token file" [ ! -e "$tr/host/klaffat/token" ]
-expect "org-fail refusal logged" logged "no token for $tr/host/klaffat: error: GitHub refused"
+expect "org-fail no token file" [ ! -e "$tr/host/kestrel/token" ]
+expect "org-fail refusal logged" logged "no token for $tr/host/kestrel: error: GitHub refused"
 
 # 6. A sandbox repo_id that is not a numeric id is reported and never
 #    sent; the others still mint.
