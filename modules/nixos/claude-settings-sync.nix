@@ -6,13 +6,16 @@
 # a swapped link, settings.local.json or a repo's .claude/settings*.json carry
 # no authority.
 #
-# The floor below is pinned in the store, so a claude-config PR cannot lift it.
-# It holds only top-level keys runtime/settings.json never sets: Claude Code
-# does not document which drop-in wins a key both set, nor whether nested
-# objects merge, so nothing under `sandbox` belongs here.
+# The floor below is pinned in the store, so a claude-config PR cannot lift it:
+# the served file is refused if it sets either key, since Claude Code does not
+# document which drop-in wins a key both set. Nested objects may not merge
+# either, so nothing under `sandbox` belongs here.
 #   allowManagedPermissionRulesOnly  allow/ask/deny from other files are ignored
 #   allowManagedHooksOnly            only managed hooks and managed-enabled
 #                                    plugins' hooks run (disables /goal)
+# The floor goes in only after the policy it guards: with the floor and no
+# 60-claude-config.json, every session would run with no hooks and no rules.
+# Before the first good projection the user settings file still governs.
 #
 # Triggered by claude-runtime-deploy.service succeeding, not by a path unit on
 # the served file: git unlinks and recreates, so a watch fires on a file that
@@ -27,6 +30,7 @@ let
     allowManagedPermissionRulesOnly = true;
     allowManagedHooksOnly = true;
   };
+  floorFile = pkgs.writeText "claude-code-managed-floor.json" (builtins.toJSON floor);
 
   unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
@@ -43,10 +47,7 @@ in
 {
   imports = [ ./unit-failures.nix ];
 
-  environment.etc."claude-code/managed-settings.d/10-floor.json" = {
-    text = builtins.toJSON floor;
-    mode = "0644";
-  };
+  systemd.tmpfiles.rules = [ "d ${dropins} 0755 root root -" ];
 
   systemd.services.claude-settings-sync = {
     description = "Install the served claude-config settings.json as Claude Code managed policy";
@@ -58,10 +59,18 @@ in
     };
     serviceConfig = {
       Type = "oneshot";
-      ExecStart = lib.escapeShellArgs [
-        "${project}/bin/claude-settings-project"
-        "--served" served
-        "--live" live
+      # In order, stopping at the first failure.
+      ExecStart = [
+        (lib.escapeShellArgs ([
+          "${project}/bin/claude-settings-project"
+          "--served" served
+          "--live" live
+        ] ++ lib.concatMap (k: [ "--reserved" k ]) (lib.attrNames floor)))
+        (lib.escapeShellArgs [
+          "${project}/bin/claude-settings-project"
+          "--served" floorFile
+          "--live" "${dropins}/10-floor.json"
+        ])
       ];
       ExecStopPost = [
         (unitFailure.system {

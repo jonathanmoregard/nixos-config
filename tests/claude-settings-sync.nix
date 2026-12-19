@@ -87,11 +87,9 @@ in
     workstation.wait_for_unit("multi-user.target")
     workstation.succeed("systemctl stop claude-runtime-deploy.timer")
 
-    # ── The floor is in place before any deploy, pinned and root's ──
-    got = json.loads(workstation.succeed(f"cat {floor}"))
-    assert got == {"allowManagedHooksOnly": True,
-                   "allowManagedPermissionRulesOnly": True}, got
-    assert workstation.succeed(f"stat -c '%U:%G %a' {floor}").strip() == "root:root 644"
+    # ── Before any good projection there is no floor: with the floor and no
+    # policy, sessions would run with no hooks and no rules at all ──
+    workstation.fail(f"test -e {floor}")
     workstation.fail(f"test -e {policy}")
 
     # A remote holding the puller and the served settings.
@@ -116,6 +114,11 @@ in
     assert_policy_is_served()
     owner = workstation.succeed(f"stat -c '%U:%G %a' {policy}").strip()
     assert owner == "root:root 644", owner
+    # ...and the pinned floor after it.
+    got = json.loads(workstation.succeed(f"cat {floor}"))
+    assert got == {"allowManagedHooksOnly": True,
+                   "allowManagedPermissionRulesOnly": True}, got
+    assert workstation.succeed(f"stat -c '%U:%G %a' {floor}").strip() == "root:root 644"
     # No temporary file is left where Claude Code reads drop-ins.
     listing = workstation.succeed(f"ls -A {dropins}").split()
     assert not [n for n in listing if n.startswith(".")], listing
@@ -184,5 +187,17 @@ in
     assert tick() == "success"
     workstation.fail(f"test -e {record}")
     assert_policy_is_served()
+
+    # ── The repository cannot lift the floor: a served file that sets one of
+    # its keys is refused whatever drop-in precedence would make of it ──
+    before = workstation.succeed(f"sha256sum {policy}").split()[0]
+    lifted = json.loads(json.dumps(BASE))
+    lifted["allowManagedHooksOnly"] = False
+    publish_doc(lifted, "try to lift the floor")
+    assert tick() == "exit-code"
+    assert workstation.succeed(f"sha256sum {policy}").split()[0] == before
+    assert json.loads(workstation.succeed(f"cat {floor}"))["allowManagedHooksOnly"] is True
+    log = workstation.succeed("journalctl -u claude-settings-sync.service --no-pager")
+    assert "only the pinned floor may set" in log, log
   '';
 }

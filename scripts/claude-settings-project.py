@@ -12,6 +12,7 @@ import argparse
 import difflib
 import json
 import os
+import stat
 import sys
 import tempfile
 
@@ -26,6 +27,25 @@ def _read(path):
             return f.read()
     except FileNotFoundError:
         return None
+
+
+def _read_served(path):
+    """The served file's bytes, refusing anything but a regular file.
+
+    This runs as root and the source is the deploy clone, which a merged
+    change controls: a symlink there would copy whatever it names into a
+    world-readable drop-in.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise Unusable(f"{path} cannot be opened as a regular file ({exc.strerror})")
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise Unusable(f"{path} is not a regular file")
+        return f.read()
 
 
 def _check_object(raw, path):
@@ -50,6 +70,7 @@ def _check_object(raw, path):
         raise Unusable(f"{path} is not valid JSON ({exc})")
     if not isinstance(doc, dict):
         raise Unusable(f"{path} is not a JSON object")
+    return doc
 
 
 def _live_mode(path):
@@ -90,6 +111,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--served", required=True, help="settings.json in the deploy clone")
     parser.add_argument("--live", required=True, help="the managed-settings drop-in to write")
+    parser.add_argument("--reserved", action="append", default=[], metavar="KEY",
+                        help="a top-level key the served file must not set; repeatable")
     parser.add_argument("--dry-run", action="store_true", help="print the change, write nothing")
     args = parser.parse_args(argv)
     try:
@@ -99,10 +122,13 @@ def main(argv=None):
 
 
 def _project(args):
-    served_raw = _read(args.served)
+    served_raw = _read_served(args.served)
     if served_raw is None:
         return _die(f"{args.served} is missing")
-    _check_object(served_raw, args.served)
+    doc = _check_object(served_raw, args.served)
+    taken = sorted(k for k in args.reserved if k in doc)
+    if taken:
+        return _die(f"{args.served} sets {', '.join(taken)}, which only the pinned floor may set")
 
     live_raw = _read(args.live)
 
