@@ -32,6 +32,15 @@ let
   };
   floorFile = pkgs.writeText "claude-code-managed-floor.json" (builtins.toJSON floor);
 
+  # 50-mcp.json's keys are pinned in Nix too, and 60 may sort after it.
+  # disableClaudeAiConnectors is left out: true in any scope wins, and the
+  # served file sets it.
+  mcpKeys = lib.optionals (config.claude.mcp.enable or false)
+    (lib.remove "disableClaudeAiConnectors"
+      (lib.attrNames (builtins.fromJSON
+        (builtins.unsafeDiscardStringContext config.claude.mcp.policyJSON))));
+  reserved = lib.attrNames floor ++ mcpKeys;
+
   unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
   # The suite runs against the installed file, so the store path the unit
@@ -65,7 +74,7 @@ in
           "${project}/bin/claude-settings-project"
           "--served" served
           "--live" live
-        ] ++ lib.concatMap (k: [ "--reserved" k ]) (lib.attrNames floor)))
+        ] ++ lib.concatMap (k: [ "--reserved" k ]) reserved))
         (lib.escapeShellArgs [
           "${project}/bin/claude-settings-project"
           "--served" floorFile

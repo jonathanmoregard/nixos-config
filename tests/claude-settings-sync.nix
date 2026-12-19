@@ -98,7 +98,7 @@ in
         f"install -m 0755 -o claude-deploy -g claude-deploy ${puller} {seed}/runtime/scripts/claude-pull.sh && "
         f"chown -R claude-deploy:claude-deploy {seed}")
     as_deploy(f"cd {seed} && ${git} -c init.defaultBranch=master init -q")
-    as_deploy(f"cat > {served} <<'EOF'\n{json.dumps(BASE, indent=2)}\nEOF")
+    as_deploy(f"cat > {served} <<'EOF'\n{{ truncated\nEOF")
     as_deploy(f"cd {seed} && ${git} add -A && ${git} -c user.name=t -c user.email=t@t.invalid "
               "-c commit.gpgsign=false commit -qm seed")
     workstation.succeed(
@@ -108,7 +108,13 @@ in
         "systemctl daemon-reload")
     workstation.execute("systemctl reset-failed claude-runtime-deploy.service")
 
-    # ── The first tick installs the served file as managed policy ──
+    # ── A failed FIRST tick installs neither file: the floor waits for its policy ──
+    assert tick() == "exit-code"
+    workstation.fail(f"test -e {floor}")
+    workstation.fail(f"test -e {policy}")
+    publish_doc(BASE, "first good settings")
+
+    # ── The first good tick installs the served file as managed policy ──
     assert tick() == "success", workstation.succeed(
         "journalctl -u claude-settings-sync.service --no-pager | tail -20")
     assert_policy_is_served()
