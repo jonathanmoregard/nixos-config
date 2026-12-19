@@ -48,10 +48,6 @@ in
         command = "${pkgs.git-broker-mcp}/bin/git-broker-mcp";
         timeout = 600000;
       };
-      klaffat-app-runner = {
-        command = "${pkgs.klaffat-app-runner-mcp}/bin/klaffat-app-runner-mcp";
-        timeout = 1900000;
-      };
       agent_e2e_broker = {
         command = "${pkgs.agent-e2e-broker-mcp}/bin/agent-e2e-broker-mcp";
         timeout = 3900000;

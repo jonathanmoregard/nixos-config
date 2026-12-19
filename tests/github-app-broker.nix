@@ -4,7 +4,7 @@
 # hands them over (Accept=yes), so the harness pipes requests in directly.
 # A fake GitHub API on loopback (tests/lib/fake-github-api.py) verifies
 # every JWT against the fixture key and knows three installations: 456
-# (jonathanmoregard), 789 (klaffat) and 999 (stranger, not allowed).
+# (jonathanmoregard), 789 (kestrel) and 999 (stranger, not allowed).
 #
 # Covers the strict request grammar (anything else refused before GitHub is
 # asked), the configured App id, the owner restriction, the permission cap
@@ -34,7 +34,7 @@ let
     inherit pkgs;
     apiUrl = "http://127.0.0.1:${toString port}";
     appId = 1;
-    allowedOwners = [ "JonathanMoregard" "klaffat" ];
+    allowedOwners = [ "JonathanMoregard" "kestrel" ];
     tokenPermissions = { contents = "write"; metadata = "read"; };
     githubMcpServer = fakeServer;
   };

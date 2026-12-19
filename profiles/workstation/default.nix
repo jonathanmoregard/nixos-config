@@ -124,39 +124,15 @@
     # phase's data produces.
     ../../modules/nixos/claude-egress-observe.nix
 
-    # `klaffat-infra` — sudo-gated OpenTofu wrapper (+ install and publish
-    # helpers) for the Klaffat demo host, with its eight provisioning
-    # secrets encrypted to THIS host's key rather than to jonathan's user
-    # key. Deliberately outside the agenix-rekey scheme so the principal an
-    # AI agent runs as cannot decrypt tokens that create and destroy
-    # servers. Root builds from its own mirror of the pinned remote, never
-    # from jonathan's checkout; the module declares the mirror's read-only
-    # GitHub token (`klaffat-github-token`, a REPLACE_ME placeholder until
-    # the founder fills it) and wires it itself. See the module header.
-    # profiles/base.nix now sets `security.sudo.wheelNeedsPassword = true`,
-    # which is what makes the root-only secrets actually root-only; the
-    # remaining gap is named in the module header (commit-signature
-    # verification) and in secrets/secrets.nix (no offline recovery
-    # recipient yet).
-    ../../modules/nixos/klaffat-infra.nix
-    ../../modules/nixos/klaffat-local-google.nix
     ../../modules/nixos/cache-publisher.nix
   ];
 
   services.claudeEgressObserve.enable = true;
-  services.klaffatInfra.enable = true;
-  # One read-only token per repo owner while klaffat moves to the org
-  # (klaffat issue #168): the personal one first, the org one after it.
-  services.klaffatInfra.remoteTokenFiles = [
-    config.age.secrets.klaffat-github-token.path
-    config.age.secrets.klaffat-github-token-org.path
-  ];
-  services.klaffatLocalGoogle.enable = true;
   # The accounts whose installations of the GitHub App agents may use: the
-  # personal one and the klaffat org (the ORG_INSTALLATIONS owners in
+  # personal one (org owners go in ORG_INSTALLATIONS in
   # ~/.config/github-app/config). Installing the App anywhere else gives
   # agents nothing until it is listed here.
-  services.githubAppBroker.allowedOwners = [ "jonathanmoregard" "klaffat" ];
+  services.githubAppBroker.allowedOwners = [ "jonathanmoregard" ];
 
   # ---------------------------------------------------------------------
   # CI/CD workflow — agenix secret declarations (now rekey-managed).
@@ -347,13 +323,6 @@
     rekeyFile = ../../secrets/home-assistant-mcp-token.age;
     owner = "jonathan";
     group = "users";
-    mode = "0400";
-  };
-
-  age.secrets.klaffat-github-token-org = {
-    rekeyFile = ../../secrets/klaffat-github-token-org.age;
-    owner = "root";
-    group = "root";
     mode = "0400";
   };
 

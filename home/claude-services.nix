@@ -26,14 +26,12 @@ in
   #
   # host/<owner>/ holds the org installation token for each ORG_INSTALLATIONS
   # entry in ~/.config/github-app/config (multi-owner: the wrapper and helper
-  # pick it for that owner's repos, home/gh-host-token.nix). Declared 0700
-  # here for the klaffat org; mint-gh-token (home/github-app-mint.nix)
-  # creates any other owner's dir 0700 itself.
+  # pick it for that owner's repos, home/gh-host-token.nix). mint-gh-token
+  # (home/github-app-mint.nix) creates each owner's dir 0700 itself.
   systemd.user.tmpfiles.rules = [
     "d %h/.cache/gh-tokens 0755 - - -"
     "d %h/.cache/gh-tokens/host 0700 - - -"
     "f+ %h/.cache/gh-tokens/host/scope 0644 - - - installation"
-    "d %h/.cache/gh-tokens/host/klaffat 0700 - - -"
   ];
 
   # gh-token — rotate GitHub App installation tokens: one per active sandbox,
@@ -186,10 +184,9 @@ in
   #     the marker, since the clone has to exist for the mounts to have a
   #     source.
   #
-  # The sibling pullers below (claude-marketplace-pull, klaffat-pull) stay as
-  # user units: they target OTHER repositories that are not served through the
-  # projection, and %h is correct for a unit whose service manager is the
-  # user's own.
+  # The sibling puller below (claude-marketplace-pull) stays a user unit: it
+  # targets ANOTHER repository that is not served through the projection, and
+  # %h is correct for a unit whose service manager is the user's own.
 
   # claude-marketplace-pull — the same puller, second target.
   #
@@ -273,46 +270,7 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # klaffat-pull — keep the non-development Klaffat checkout on clean,
-  # current main. Feature work happens in dedicated worktrees; requiring the
-  # expected branch and a clean tree makes this unattended pull fail closed
-  # instead of reconciling or overwriting local work.
-  systemd.user.services.klaffat-pull = {
-    Unit = {
-      Description = "Fast-forward the clean Klaffat main checkout to origin";
-      After = [ "default.target" ];
-    };
-    Service = {
-      Type = "oneshot";
-      ExecStart = "%h/.claude/scripts/claude-pull.sh";
-      # Environment= does not expand systemd specifiers, so interpolate the
-      # absolute repository path at build time.
-      Environment = [
-        "CLAUDE_PULL_REPO=${config.home.homeDirectory}/Repos/klaffat"
-        "CLAUDE_PULL_EXPECT_BRANCH=main"
-        "CLAUDE_PULL_EXPECT_UPSTREAM=origin/main"
-        "CLAUDE_PULL_REQUIRE_CLEAN=1"
-        "CLAUDE_PULL_UNIT=klaffat-pull"
-      ];
-      Nice = 10;
-      IOSchedulingClass = "idle";
-      TimeoutStartSec = 180;
-    };
-  };
-
-  systemd.user.timers.klaffat-pull = {
-    Unit.Description = "Poll origin for Klaffat main every 30 minutes";
-    Timer = {
-      OnCalendar = "*:2/30";
-      Persistent = true;
-      AccuracySec = "1min";
-      RandomizedDelaySec = "1min";
-      Unit = "klaffat-pull.service";
-    };
-    Install.WantedBy = [ "timers.target" ];
-  };
-
-  # claude-proposals-push — the same split as the two pullers above, pointed
+  # claude-proposals-push — the same split as the puller above, pointed
   # the other way.
   #
   # ~/.local/state/claude-proposals is the RSI proposals sink. The nightly
