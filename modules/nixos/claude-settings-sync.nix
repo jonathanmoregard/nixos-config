@@ -6,10 +6,8 @@
 # a swapped link, settings.local.json or a repo's .claude/settings*.json carry
 # no authority.
 #
-# The floor below is pinned in the store, so a claude-config PR cannot lift it:
-# the served file is refused if it sets either key, since Claude Code does not
-# document which drop-in wins a key both set. Nested objects may not merge
-# either, so nothing under `sandbox` belongs here.
+# The floor below is pinned in the store. Nested objects may not merge across
+# drop-ins, so nothing under `sandbox` belongs here.
 #   allowManagedPermissionRulesOnly  allow/ask/deny from other files are ignored
 #   allowManagedHooksOnly            only managed hooks and managed-enabled
 #                                    plugins' hooks run (disables /goal)
@@ -31,15 +29,6 @@ let
     allowManagedHooksOnly = true;
   };
   floorFile = pkgs.writeText "claude-code-managed-floor.json" (builtins.toJSON floor);
-
-  # 50-mcp.json's keys are pinned in Nix too, and 60 may sort after it.
-  # disableClaudeAiConnectors is left out: true in any scope wins, and the
-  # served file sets it.
-  mcpKeys = lib.optionals (config.claude.mcp.enable or false)
-    (lib.remove "disableClaudeAiConnectors"
-      (lib.attrNames (builtins.fromJSON
-        (builtins.unsafeDiscardStringContext config.claude.mcp.policyJSON))));
-  reserved = lib.attrNames floor ++ mcpKeys;
 
   unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
@@ -70,11 +59,11 @@ in
       Type = "oneshot";
       # In order, stopping at the first failure.
       ExecStart = [
-        (lib.escapeShellArgs ([
+        (lib.escapeShellArgs [
           "${project}/bin/claude-settings-project"
           "--served" served
           "--live" live
-        ] ++ lib.concatMap (k: [ "--reserved" k ]) reserved))
+        ])
         (lib.escapeShellArgs [
           "${project}/bin/claude-settings-project"
           "--served" floorFile

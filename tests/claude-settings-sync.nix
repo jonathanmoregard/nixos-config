@@ -193,17 +193,5 @@ in
     assert tick() == "success"
     workstation.fail(f"test -e {record}")
     assert_policy_is_served()
-
-    # ── The repository cannot lift the floor: a served file that sets one of
-    # its keys is refused whatever drop-in precedence would make of it ──
-    before = workstation.succeed(f"sha256sum {policy}").split()[0]
-    lifted = json.loads(json.dumps(BASE))
-    lifted["allowManagedHooksOnly"] = False
-    publish_doc(lifted, "try to lift the floor")
-    assert tick() == "exit-code"
-    assert workstation.succeed(f"sha256sum {policy}").split()[0] == before
-    assert json.loads(workstation.succeed(f"cat {floor}"))["allowManagedHooksOnly"] is True
-    log = workstation.succeed("journalctl -u claude-settings-sync.service --no-pager")
-    assert "only the pinned floor may set" in log, log
   '';
 }

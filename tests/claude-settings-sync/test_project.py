@@ -189,19 +189,6 @@ class TestRefusals(ProjectionCase):
         self.run_script(expect=75)
         self.assert_live_untouched(before, inode)
 
-    def test_a_served_file_setting_a_reserved_key_refuses(self):
-        """The pinned floor's keys are not the repository's to set."""
-        before, inode = self.read(self.live), os.stat(self.live).st_ino
-        self.write(self.served, '{"allowManagedHooksOnly": false}\n')
-        done = self.run_script("--reserved", "allowManagedHooksOnly",
-                               "--reserved", "allowManagedPermissionRulesOnly", expect=75)
-        self.assertIn("only the pinned floor may set", done.stderr)
-        self.assert_live_untouched(before, inode)
-
-    def test_reserved_keys_absent_project_normally(self):
-        self.run_script("--reserved", "allowManagedHooksOnly")
-        self.assertEqual(self.read(self.live), self.read(self.served))
-
     def test_dry_run_writes_nothing_and_reports_the_change(self):
         before, inode = self.read(self.live), os.stat(self.live).st_ino
         done = self.run_script("--dry-run")

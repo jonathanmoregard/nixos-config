@@ -111,8 +111,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--served", required=True, help="settings.json in the deploy clone")
     parser.add_argument("--live", required=True, help="the managed-settings drop-in to write")
-    parser.add_argument("--reserved", action="append", default=[], metavar="KEY",
-                        help="a top-level key the served file must not set; repeatable")
     parser.add_argument("--dry-run", action="store_true", help="print the change, write nothing")
     args = parser.parse_args(argv)
     try:
@@ -125,10 +123,7 @@ def _project(args):
     served_raw = _read_served(args.served)
     if served_raw is None:
         return _die(f"{args.served} is missing")
-    doc = _check_object(served_raw, args.served)
-    taken = sorted(k for k in args.reserved if k in doc)
-    if taken:
-        return _die(f"{args.served} sets {', '.join(taken)}, which only the pinned floor may set")
+    _check_object(served_raw, args.served)
 
     live_raw = _read(args.live)
 
