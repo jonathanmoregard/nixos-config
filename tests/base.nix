@@ -650,6 +650,15 @@ in
     assert "password is required" in out, (
         f"expected the second sudo to demand a password, got {out!r}"
     )
+    # security.pam.sshAgentAuth makes nixpkgs emit a global
+    # `env_keep+=SSH_AUTH_SOCK`, handing jonathan's agent to every root
+    # command; check the whole file, not one module's line.
+    sudoers = workstation.succeed("cat /etc/sudoers")
+    ssh_sock_lines = [
+        ln.strip() for ln in sudoers.splitlines()
+        if "env_keep" in ln and "SSH_AUTH_SOCK" in ln
+    ]
+    assert ssh_sock_lines == [], f"sudoers keeps SSH_AUTH_SOCK: {ssh_sock_lines!r}"
 
     # This lane runs longer than OnBootSec. Keep default network sync from
     # racing fixture-controlled service invocations near test end.
