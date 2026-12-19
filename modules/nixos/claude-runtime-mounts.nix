@@ -202,9 +202,7 @@ let
   # can write through it. Claude Code's writer resolves the link and renames
   # onto the target, so `/model`, `/config` and "always allow" fail with EROFS
   # instead of replacing the link; that trade was the operator's call
-  # (2026-12-19). Enforcement does not rest on this link, which the agents'
-  # account could swap since it owns ~/.claude: the same file is installed as
-  # root-owned managed policy (claude-settings-sync.nix).
+  # (2026-12-19).
   #
   # A file bind mount stays ruled out: it pins an INODE, and git replaces this
   # file on every update, so the bind would serve stale content while

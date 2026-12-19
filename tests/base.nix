@@ -7491,9 +7491,7 @@ in
     # resolves the link and renames onto the target, so both a write through
     # the link and a rename beside its target land on the read-only mount.
     # (Not a file bind: that would pin an inode and go stale on the next
-    # pull.) The account can still swap the link itself, since it owns
-    # ~/.claude; that is why policy is also managed (vm-claude-settings-sync),
-    # and the next links run takes a swapped-in regular file back.
+    # pull.) The next links run takes a swapped-in regular file back.
     workstation.fail("mountpoint -q /home/jonathan/.claude/settings.json")
     workstation.fail(
         "su jonathan -c 'printf \\n >> /home/jonathan/.claude/settings.json'"
