@@ -27,32 +27,17 @@
 # ones could not be opened in here anyway: agenix-rekey encrypts them to
 # each machine's HOST key, which only root on the laptop can read.
 let
-  # Throwaway recipient + ciphertexts for the klaffat provisioning
-  # secrets — see the `age.identityPaths` block below for why the feature
-  # VM cannot use the real ones. Shared with the vm-klaffat-infra lane so
-  # the smoke and the gate seed identical values.
-  klaffatFixtures = import ../../tests/lib/klaffat-fixtures.nix { inherit pkgs; };
   # A real-shaped App key (shared with the test lanes), so the GitHub App
   # broker runs here whether or not the host's ciphertext exists yet.
   githubAppKeyFixture = import ../../tests/lib/github-app-key-fixture.nix { inherit pkgs; };
-  klaffatSecretNames = [
-    "klaffat-hcloud-token"
-    "klaffat-cloudflare-api-token"
-    "klaffat-state-passphrase"
-    "klaffat-aws-access-key-id"
-    "klaffat-aws-secret-access-key"
-    "klaffat-demo-host-key"
-    "klaffat-nix-signing-key"
-    "klaffat-github-token"
-  ];
 
   # Every other secret gets a throwaway ciphertext encrypted to an identity
-  # minted here, the same pattern as klaffatFixtures. agenix then activates
+  # minted here. agenix then activates
   # cleanly and services find a file where they expect one, instead of
   # every boot and `feature-vm apply` failing on "no identity matched".
   # The plaintexts are the literal strings below; the identity is
   # world-readable in /nix/store and opens nothing else.
-  fixtureSecretNames = lib.subtractLists (klaffatSecretNames ++ [ "github-app-key" ])
+  fixtureSecretNames = lib.subtractLists [ "github-app-key" ]
     (builtins.attrNames config.age.secrets);
   fixtures = pkgs.runCommand "feature-vm-secrets"
     {
@@ -191,17 +176,13 @@ in
       script = builtins.readFile ./feature-vm-research-agent-copy.sh;
     };
 
-    # agenix opens only fixtures here: the klaffat ones (a real-shaped
-    # set shared with the vm-klaffat-infra lane), the GitHub App key the
-    # broker signs with, and the generic ones above.
+    # agenix opens only fixtures here: the GitHub App key the broker signs
+    # with, and the generic ones above.
     age.identityPaths = lib.mkForce [
       "${fixtures}/id_ed25519"
-      "${klaffatFixtures}/id_ed25519"
       "${githubAppKeyFixture}/id_ed25519"
     ];
-    age.secrets = lib.genAttrs klaffatSecretNames (n: {
-      file = lib.mkForce "${klaffatFixtures}/${n}.age";
-    }) // lib.genAttrs fixtureSecretNames (n: {
+    age.secrets = lib.genAttrs fixtureSecretNames (n: {
       file = lib.mkForce "${fixtures}/${n}.age";
     });
     services.githubAppBroker.keyCiphertext =

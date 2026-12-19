@@ -2,7 +2,7 @@
 # cache-publisher: push locally built outputs of PUBLIC GitHub repos to the
 # public jonathanmoregard Cachix cache. Replaces the global post-build-hook
 # (removed in #311), which pushed every local build and leaked private
-# Klaffat outputs.
+# repos' outputs.
 #
 # Provenance is established forwards, never by looking at store paths (the
 # store records no repo of origin):

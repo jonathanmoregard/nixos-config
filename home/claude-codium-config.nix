@@ -26,7 +26,7 @@
 #   - the 8 local MCP servers are NOT inherited: `.claude.json` is the config
 #     directory's, so a relocated one started with only the account-level
 #     claude.ai servers and none of aggregator, github, research-agent,
-#     git_broker, gdocs-review, klaffat-app-runner, home-assistant, reddit.
+#     git_broker, gdocs-review, home-assistant, reddit.
 #   - permissions and hooks ARE kept by linking settings.json, and they keep
 #     working: the hook commands are $HOME-anchored absolute paths, so they do
 #     not move with the config directory. A denied command was refused by
