@@ -1,5 +1,6 @@
-# vm-claude-settings-sync: the checked-in settings.json wins after a deploy
-# tick. Each scenario is labelled in the test script below.
+# vm-claude-settings-sync: after a deploy tick the checked-in settings.json is
+# Claude Code's managed policy, root-owned and out of the agents' account's
+# reach. Each scenario is labelled in the test script below.
 #
 # Drives the real chain offline — a commit lands in a local remote, the real
 # claude-runtime-deploy.service fast-forwards its clone, and its OnSuccess=
@@ -30,24 +31,21 @@ in
     seed = "/var/lib/claude-runtime-seed"
     served = f"{seed}/runtime/settings.json"
     clone = "/var/lib/claude-runtime/checkout/runtime/settings.json"
-    live = "/home/jonathan/.claude/settings.json"
+    dropins = "/etc/claude-code/managed-settings.d"
+    policy = f"{dropins}/60-claude-config.json"
+    floor = f"{dropins}/10-floor.json"
     record = "/var/lib/unit-failures/claude-settings-sync.json"
 
-    DCG = {"matcher": "Bash|PowerShell",
-           "hooks": [{"type": "command", "command": "/nix/store/x-dcg/bin/dcg"}]}
     GUARD = {"matcher": "Bash",
              "hooks": [{"type": "command", "command": "python3 bash-guard.py"}]}
     BASE = {"model": "opus[1m]", "env": {},
             "hooks": {"PreToolUse": [GUARD]},
-            # Fixture settings for the VM's throwaway home, not a real grant.
+            # Fixture settings for the VM's throwaway policy, not a real grant.
             # arftl-allow: permission-widened
             "permissions": {"allow": ["Read(//a/**)"]}}
 
     def as_deploy(cmd):
         return workstation.succeed(f"su claude-deploy -s /bin/sh -c {shlex.quote(cmd)}")
-
-    def as_jonathan(cmd):
-        return workstation.succeed(f"su jonathan -c {shlex.quote(cmd)}")
 
     def publish(text, message):
         """Commit TEXT as the served settings.json in the remote."""
@@ -79,15 +77,22 @@ in
         return workstation.succeed(
             "systemctl show -P Result claude-settings-sync.service").strip()
 
-    def read_live():
-        return json.loads(workstation.succeed(f"cat {live}"))
+    def read_policy():
+        return json.loads(workstation.succeed(f"cat {policy}"))
 
-    def assert_live_is_served():
+    def assert_policy_is_served():
         """The whole contract. cmp exits non-zero on any difference."""
-        workstation.succeed(f"cmp {live} {clone}")
+        workstation.succeed(f"cmp {policy} {clone}")
 
     workstation.wait_for_unit("multi-user.target")
     workstation.succeed("systemctl stop claude-runtime-deploy.timer")
+
+    # ── The floor is in place before any deploy, pinned and root's ──
+    got = json.loads(workstation.succeed(f"cat {floor}"))
+    assert got == {"allowManagedHooksOnly": True,
+                   "allowManagedPermissionRulesOnly": True}, got
+    assert workstation.succeed(f"stat -c '%U:%G %a' {floor}").strip() == "root:root 644"
+    workstation.fail(f"test -e {policy}")
 
     # A remote holding the puller and the served settings.
     workstation.succeed(
@@ -105,59 +110,68 @@ in
         "systemctl daemon-reload")
     workstation.execute("systemctl reset-failed claude-runtime-deploy.service")
 
-    # ── Before cutover the sync runs and does nothing ──
-    assert tick() == "success"
-    workstation.fail(f"test -e {live}")
-
-    # ── The live file as tuxedo had it: a live-only dcg group and a model pin ──
-    live_doc = json.loads(json.dumps(BASE))
-    live_doc["model"] = "claude-opus-5"
-    live_doc["hooks"]["PreToolUse"].insert(0, DCG)
-    as_jonathan("mkdir -p ~/.claude && touch ~/.claude/.projection-enabled")
-    as_jonathan(f"cat > {live} <<'EOF'\n{json.dumps(live_doc, indent=2)}\nEOF")
-
-    # ── One tick and the checked-in file wins outright ──
-    probe = json.loads(json.dumps(BASE))
-    probe["env"]["SETTINGS_SYNC_PROBE"] = "arrived"
-    assert "SETTINGS_SYNC_PROBE" not in read_live()["env"]
-    publish_doc(probe, "probe")
+    # ── The first tick installs the served file as managed policy ──
     assert tick() == "success", workstation.succeed(
         "journalctl -u claude-settings-sync.service --no-pager | tail -20")
-    assert_live_is_served()
-    got = read_live()
-    assert got["env"].get("SETTINGS_SYNC_PROBE") == "arrived", got
-    assert DCG not in got["hooks"]["PreToolUse"], got
-    assert GUARD in got["hooks"]["PreToolUse"], got
-    assert got["model"] == "opus[1m]", got
-    owner = workstation.succeed(f"stat -c '%U:%G %a' {live}").strip()
-    assert owner == "jonathan:users 644", owner
+    assert_policy_is_served()
+    owner = workstation.succeed(f"stat -c '%U:%G %a' {policy}").strip()
+    assert owner == "root:root 644", owner
+    # No temporary file is left where Claude Code reads drop-ins.
+    listing = workstation.succeed(f"ls -A {dropins}").split()
+    assert not [n for n in listing if n.startswith(".")], listing
     workstation.fail(f"test -e {record}")
 
-    # ── A runtime write does not survive the next tick ──
-    as_jonathan(
-        "${pkgs.python3}/bin/python3 -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p)); "
-        "d[\"permissions\"][\"allow\"].append(\"Bash(ls:*)\"); "
-        "json.dump(d, open(p, \"w\"), indent=2)' " + live)
-    publish_doc(BASE, "drop probe")
+    # ── The agents' account can neither edit the policy nor add a drop-in ──
+    workstation.fail(f"su jonathan -c 'printf x >> {policy}'")
+    workstation.fail(f"su jonathan -c 'touch {dropins}/70-mine.json'")
+    workstation.fail(f"su jonathan -c 'rm -f {policy}'")
+    workstation.succeed(f"test -e {policy}")
+
+    # ── Claude Code itself runs only the managed hooks ──
+    # SessionStart hooks fire before the first API request, so a dummy key
+    # and no network are enough. The managed one proves hooks ran at all; the
+    # user's and the project's are the ones a same-account writer could add.
+    def hook(marker):
+        return [{"hooks": [{"type": "command",
+                            "command": f"${pkgs.coreutils}/bin/touch /tmp/hooks/{marker}"}]}]
+    hooked = json.loads(json.dumps(BASE))
+    hooked["hooks"]["SessionStart"] = hook("managed")
+    publish_doc(hooked, "a managed SessionStart hook")
     assert tick() == "success"
-    assert_live_is_served()
-    got = read_live()
-    assert "SETTINGS_SYNC_PROBE" not in got["env"], got
-    assert "Bash(ls:*)" not in got["permissions"]["allow"], got
+    workstation.succeed("install -d -m 1777 /tmp/hooks")
+    for path, marker in (("/home/jonathan/.claude/settings.json", "user"),
+                         ("/home/jonathan/proj/.claude/settings.json", "project")):
+        doc = json.dumps({"hooks": {"SessionStart": hook(marker)}})
+        workstation.succeed(f"install -d -o jonathan -g users $(dirname {path}) && "
+                            f"cat > {path} <<'EOF'\n{doc}\nEOF\n")
+        workstation.succeed(f"chown jonathan:users {path}")
+    workstation.execute(
+        "su jonathan -c 'cd ~/proj && ANTHROPIC_API_KEY=sk-ant-vm-dummy "
+        "timeout 60 ${pkgs.claude-code}/bin/claude -p hi' >/dev/null 2>&1")
+    ran = sorted(workstation.succeed("ls /tmp/hooks").split())
+    assert ran == ["managed"], ran
+
+    # ── A merged change reaches the policy on the next tick ──
+    probe = json.loads(json.dumps(BASE))
+    probe["env"]["SETTINGS_SYNC_PROBE"] = "arrived"
+    publish_doc(probe, "probe")
+    assert tick() == "success"
+    assert_policy_is_served()
+    assert read_policy()["env"].get("SETTINGS_SYNC_PROBE") == "arrived"
 
     # ── Upstream deleting a key is a success, not a refusal ──
     pruned = json.loads(json.dumps(BASE))
     del pruned["hooks"]["PreToolUse"]
     publish_doc(pruned, "prune the hook key")
     assert tick() == "success"
-    assert_live_is_served()
-    assert "PreToolUse" not in read_live()["hooks"], read_live()
+    assert_policy_is_served()
+    assert "PreToolUse" not in read_policy()["hooks"], read_policy()
 
-    # ── An unusable served file fails loudly and leaves the live one alone ──
-    before = workstation.succeed(f"sha256sum {live}").split()[0]
+    # ── An unusable served file fails loudly and leaves the policy alone ──
+    before = workstation.succeed(f"sha256sum {policy}").split()[0]
     publish("{ truncated", "unparseable")
     assert tick() == "exit-code"
-    assert workstation.succeed(f"sha256sum {live}").split()[0] == before
+    assert workstation.succeed(f"sha256sum {policy}").split()[0] == before
     # Written by the unit's own ExecStopPost (lib/unit-failure.nix).
     workstation.wait_for_file(record)
     rec = json.loads(workstation.succeed(f"cat {record}"))
@@ -169,6 +183,6 @@ in
     publish_doc(BASE, "repair")
     assert tick() == "success"
     workstation.fail(f"test -e {record}")
-    assert_live_is_served()
+    assert_policy_is_served()
   '';
 }

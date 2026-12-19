@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Overwrite ~/.claude/settings.json with the served claude-config copy.
+"""Install the served claude-config settings.json as a managed-settings drop-in.
 
-The repository wins: after a run the live file IS the served file, byte for
-byte, and a live-only edit does not survive. Why that is the wanted behaviour,
-and what it costs, is in nixos-config#402.
+After a run the target IS the served file, byte for byte. The target is
+root's (/etc/claude-code/managed-settings.d), so the policy it carries is the
+reviewed repository's and nothing the agents' account can edit.
 
 Exit 0 projected or nothing to do, 75 the served file is unusable.
 """
@@ -55,8 +55,7 @@ def _check_object(raw, path):
 def _live_mode(path):
     """The live file's mode, or 0644 if it vanished since we read it.
 
-    The harness rewrites this file by unlinking and recreating it, so a path
-    that existed moments ago can be gone by this call.
+    A path that existed moments ago can be gone by this call.
     """
     try:
         return os.stat(path).st_mode & 0o7777
@@ -90,9 +89,7 @@ def _replace(path, data, mode):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--served", required=True, help="settings.json in the deploy clone")
-    parser.add_argument("--live", required=True, help="the live ~/.claude/settings.json")
-    parser.add_argument("--marker", required=True,
-                        help="the projection cutover marker; absent means nothing to do")
+    parser.add_argument("--live", required=True, help="the managed-settings drop-in to write")
     parser.add_argument("--dry-run", action="store_true", help="print the change, write nothing")
     args = parser.parse_args(argv)
     try:
@@ -102,10 +99,6 @@ def main(argv=None):
 
 
 def _project(args):
-    if not os.path.exists(args.marker):
-        print(f"claude-settings-project: no cutover marker at {args.marker}; nothing to do")
-        return 0
-
     served_raw = _read(args.served)
     if served_raw is None:
         return _die(f"{args.served} is missing")
