@@ -107,7 +107,7 @@ res=$(ask ISEN-nu "" "" 3)
 [ "$(ask models | jq -r '.data[0].id')" = local-stt ] || fail "model list"
 [ "$(ask nofile | jq -r '.[0]')" = 400 ] || fail "request without audio not refused"
 
-# A caller inside a browser: Voquill's settings page tests a key from its
+# A caller inside a browser: a Tauri app's settings page tests a key from its
 # webview (origin tauri://localhost) and sends an Authorization header, so
 # the browser asks first with OPTIONS and reads nothing without a CORS
 # grant. 2026-10-03 the router answered that OPTIONS with 501 and the
@@ -115,7 +115,7 @@ res=$(ask ISEN-nu "" "" 3)
 # origins only: a web page from elsewhere gets none.
 hdr() { jq -r ".[1].\"$1\" // empty" <<< "$2"; }
 res=$(ask preflight tauri://localhost)
-[ "$(jq -r '.[0]' <<< "$res")" = 204 ] || fail "CORS preflight from Voquill's webview: $res"
+[ "$(jq -r '.[0]' <<< "$res")" = 204 ] || fail "CORS preflight from a Tauri webview: $res"
 [ "$(hdr access-control-allow-origin "$res")" = "tauri://localhost" ] || fail "preflight does not grant the webview origin: $res"
 grep -qi 'authorization' <<< "$(hdr access-control-allow-headers "$res")" || fail "preflight does not allow the Authorization header: $res"
 grep -q 'POST' <<< "$(hdr access-control-allow-methods "$res")" || fail "preflight does not allow POST: $res"
@@ -137,7 +137,7 @@ for h in $(tr ',' ' ' <<< "$sdk"); do
   grep -q "\(^\|,\)$h\(,\|$\)" <<< "$allowed" || fail "preflight does not allow the SDK's $h header (allowed: $allowed)"
 done
 
-# Record-start boost. Voquill pings GET /v1/prepare when a recording starts;
+# Record-start boost. A dictation client pings GET /v1/prepare when a recording starts;
 # the router answers 204 at once and, for the seconds the transcription is
 # about to need, holds the performance power profile (powerprofilesctl
 # launch keeps the hold while its child lives; one child at a time) and

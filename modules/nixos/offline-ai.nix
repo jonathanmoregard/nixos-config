@@ -183,7 +183,6 @@ let
     "aggregator-ingest.timer"
     "router-ingestor-scan.timer"
     "router-ingestor.service"
-    "voquill.service"
     # local-stt.nix: the router first, then the three models behind it (~3 GB).
     "local-stt.service"
     "local-stt-general.service"
@@ -198,7 +197,6 @@ let
     "aggregator-ingest.service"
     "router-ingestor.service"
     "router-ingestor-scan.service"
-    "voquill.service"
     "local-stt.service"
     "local-stt-general.service"
     "local-stt-general-short.service"

@@ -24,6 +24,15 @@
   # that expect /lib64/ld-linux-x86-64.so.2 + standard glibc layout.
   programs.nix-ld.enable = true;
 
+  # appimage-run behind binfmt, so a vendor AppImage runs when executed.
+  # Wispr Flow and Beeper install and update themselves as AppImages in the
+  # home directory, by choice, not as packages in this flake; Wispr's
+  # installer refuses to start the app until this handler is registered.
+  programs.appimage = {
+    enable = true;
+    binfmt = true;
+  };
+
   # tiny_power_button turns every ACPI power-button notify into a raw
   # SIGRTMIN+4 (poweroff) to PID 1, bypassing logind. On 6.18.5x this
   # InfinityBook's firmware fires such a notify at s2idle entry and on lid

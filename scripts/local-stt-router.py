@@ -1,6 +1,6 @@
 """local-stt: one OpenAI-compatible transcription endpoint over two whisper.cpp servers.
 
-Voquill (or anything else speaking the OpenAI audio API) posts to
+A client speaking the OpenAI audio API (Meetily, a dictation app) posts to
 POST /v1/audio/transcriptions. Each request is answered by the model that is
 best at its language, measured on this machine on 2026-10-01:
 
@@ -45,7 +45,7 @@ the full window: Swedish accuracy first.
 
 The record-start boost: on battery this laptop idles at 1.6-2.2 GHz under the
 `balanced` power profile and a dictation is a one-second burst, too short for
-the governor to ramp for. GET or POST /v1/prepare (Voquill pings it when a
+the governor to ramp for. GET or POST /v1/prepare (a dictation client pings it when a
 recording starts) answers 204 at once and boost() does two things for the
 seconds the transcription is about to need:
 
@@ -333,7 +333,7 @@ def route(audio, language, prompt):
 def local_origin(origin):
     """A caller that runs inside a browser on this machine.
 
-    Voquill's settings page tests a key from its webview (origin
+    A Tauri app's settings page (Voquill's did) tests a key from its webview (origin
     tauri://localhost) with an Authorization header, so the browser asks with
     OPTIONS first and reads nothing without a CORS grant. The grant covers
     local origins only: a web page from elsewhere, open in some browser here,
@@ -355,7 +355,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         # The page lists the headers it wants to send: the settings page of
-        # Voquill runs the openai SDK, which adds its x-stainless-* telemetry
+        # a Tauri app runs the openai SDK, which adds its x-stainless-* telemetry
         # next to the key, and the browser drops the request unless every one
         # is allowed. The origin is local, so allow what it asks for.
         requested = self.headers.get("Access-Control-Request-Headers")

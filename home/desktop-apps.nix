@@ -6,7 +6,6 @@
   home.packages = with pkgs; [
     google-chrome
     signal-desktop
-    beeper
     zapzap # WhatsApp Web desktop client (PyQt6); no official Linux app, wasistlos left nixpkgs
     lumo # Proton Lumo desktop (overlays/lumo.nix, repackaged official .deb)
     discord        # nixpkgs, NOT flatpak

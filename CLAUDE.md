@@ -179,7 +179,7 @@ Manual recovery: `sudo nixos-rebuild switch --rollback`.
 | `home/jonathan.nix` | Shared HM config (shell, git, packages, p10k) |
 | `home/jonathan-linux.nix` | Linux HM entrypoint — imports, cloneRepos activation |
 | `home/cinnamon.nix` | Cinnamon DE — applets, dconf, MIME defaults, autostart |
-| `home/desktop-apps.nix` | GUI app packages (Chrome, Beeper, Discord, etc.) |
+| `home/desktop-apps.nix` | GUI app packages (Chrome, Signal, Discord, etc.) |
 | `home/ghostty.nix` | Ghostty terminal config |
 | `home/autodoro.nix` | Autodoro systemd user service |
 | `modules/nixos/desktop.nix` | Cinnamon/LightDM system config + Chrome policies |
@@ -213,7 +213,7 @@ and XDNA userspace compatibility are still arrival-checklist items. The Motorcom
 YT6801 Ethernet had no bound driver even on the installer's Linux 7.2; Wi-Fi only
 until that is solved.
 
-Use Radeon 890M Vulkan through `whisper-cpp-vulkan` as the first local Voquill
+Use Radeon 890M Vulkan through `whisper-cpp-vulkan` as the first local speech-to-text
 benchmark. Do not enable XRT/FastFlowLM merely because `amdxdna` loads; require
 an end-to-end workload and review memlock/device permissions first. Keep hostile
 honeypot agents inside the existing microVM + bubblewrap boundary with remote
@@ -226,7 +226,7 @@ Arrival order and evidence sources are recorded in
 
 - **Dropbox**: daemon autostarts but `~/Dropbox` folder requires GUI login to Dropbox on first run.
 - **Claude config repo**: NOT auto-cloned, and it does not go in `~/.claude`. Clone it to `~/Repos/claude-config` (`git clone https://github.com/jonathanmoregard/claude-config.git ~/Repos/claude-config && git -C ~/Repos/claude-config submodule update --init --recursive`, which is the remote the host actually uses). `~/.claude` stays Claude Code's own runtime state (credentials, projects, sessions, cache) and receives the repository's `runtime/` subtree as read-only bind mounts plus one symlink per entry — `modules/nixos/claude-runtime-mounts.nix`, gated on `~/.claude/.projection-enabled`. Never clone the repository over `~/.claude`: it would put the repo's `tests/` tree at a path every agent reads, which is the one thing that projection exists to prevent.
-- **Beeper**: installed via nixpkgs (unfree, allowed). Requires account login on first run. nixpkgs version lags upstream — see `overlays/beeper.nix` for version bump.
+- **Wispr Flow and Beeper**: vendor AppImages in the home directory that update themselves, deliberately not packaged here; `programs.appimage` (`modules/nixos/laptop.nix`) is what runs them. On a fresh install, run Wispr's installer (`curl -fsSL https://dl.wisprflow.com/wispr-flow/linux/install.sh | bash`), download Beeper's Linux AppImage to exactly `~/.local/share/beeper/Beeper.AppImage` (the autostart entry in `home/cinnamon.nix` names that path, and a version-less name keeps its updater replacing the file in place), make it executable, and sign in to both. Wispr starts at login through its own setting; Beeper through that declared entry.
 - **`~/.huskyrc`**: declared in `home/jonathan.nix` (loads nvm for husky pre-commit hooks). NVM itself is not declared in this flake — install via `curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash` if needed.
 
 <!-- e2e smoke test 2026-05-05 -->

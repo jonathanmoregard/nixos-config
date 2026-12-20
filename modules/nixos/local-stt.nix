@@ -1,4 +1,4 @@
-# local-stt — speech-to-text on this machine's iGPU, for Voquill.
+# local-stt — speech-to-text on this machine's iGPU, for Meetily.
 #
 # Three user units:
 #   - `local-stt-general.service`: whisper.cpp's server with
@@ -8,7 +8,7 @@
 #     kb-whisper-large, used for Swedish.
 #   - `local-stt.service`: a small router (scripts/local-stt-router.py) that
 #     speaks the OpenAI transcription API on http://127.0.0.1:8766/v1 and sends
-#     each request to the right model. Point Voquill's "OpenAI Compatible"
+#     each request to the right model. Point a client's OpenAI-compatible
 #     transcription provider at that URL.
 #
 # WHY TWO MODELS. Measured on this machine 2026-10-01 (whisper.cpp 1.9.2,
@@ -64,7 +64,7 @@
 # holds the `performance` power profile for 30 s through powerprofilesctl
 # (one hold at a time) while touching ai-throttle's foreground hint, so the
 # background units pause at once; every transcription takes the same boost
-# inline. Voquill pings /v1/prepare when a recording starts.
+# inline. A dictation client can ping /v1/prepare when a recording starts.
 { config, lib, pkgs, ... }:
 let
   models = "${config.users.users.jonathan.home}/.local/share/stt-models";
@@ -81,7 +81,7 @@ let
   shortSeconds = builtins.floor (shortAudioCtx * 30.0 / 1500) - 1;
   # A short server that accepts but does not answer within this many seconds
   # is given up on and the clip goes to the full-window one (a short clip
-  # takes ~1 s; Voquill waits far less than whisper-server's 600 s).
+  # takes ~1 s; a dictation client waits far less than whisper-server's 600 s).
   shortTimeoutSeconds = 20;
 
   # Ten shares to every default sibling's one, for the burst a dictation is.
