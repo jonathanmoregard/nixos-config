@@ -96,6 +96,10 @@ in
         makeWrapper ${prev.nodejs_22}/bin/node $out/bin/claude-$entry \
           --add-flags $out/share/commit-status-mcp/$entry.mts
       done
+      # The server runs every git inside bubblewrap and refuses without it,
+      # so both come from the package, not from the session's PATH.
+      wrapProgram $out/bin/commit-status-mcp \
+        --prefix PATH : ${lib.makeBinPath [ prev.bubblewrap prev.git ]}
     '';
   });
 
