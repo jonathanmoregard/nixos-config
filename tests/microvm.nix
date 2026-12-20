@@ -184,6 +184,62 @@ pkgs.testers.runNixOSTest {
         "| grep -q 'Description='"
     )
 
+    # The store disk is host state built at VM start, never a store path:
+    # no closure carries it, so no cachix push uploads it.
+    with subtest("store disk is built at VM start, outside the store"):
+        workstation.fail(
+            "nix-store -q --requisites /run/current-system "
+            "| grep -E -- '-microvm-store-disk[.](erofs|squashfs)$'"
+        )
+        disk = "/var/lib/microvm-store-disks/research-agent.erofs"
+        workstation.succeed(
+            f"grep -qF 'file={disk},' "
+            "/var/lib/microvms/research-agent/current/bin/microvm-run"
+        )
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        probe = workstation.succeed(f"blkid -p -o udev {disk}")
+        assert "ID_FS_TYPE=erofs" in probe and "ID_FS_LABEL=nix-store" in probe, probe
+        assert workstation.succeed(f"stat -c '%a %U' {disk}").strip() == "644 root"
+        assert workstation.succeed(
+            "stat -c '%a %U' /var/lib/microvm-store-disks"
+        ).strip() == "755 root"
+        # The image holds the guest system the runner boots.
+        toplevel = workstation.succeed("readlink -f /var/lib/microvms/research-agent/toplevel").strip()
+        workstation.succeed(f"mkdir -p /mnt/sd && mount -o loop,ro -t erofs {disk} /mnt/sd")
+        workstation.succeed(f"test -x /mnt/sd/{toplevel.removeprefix('/nix/store/')}/init")
+        workstation.succeed("umount /mnt/sd")
+        # A restart with the same guest reuses the image.
+        before = workstation.succeed(f"stat -c %Y.%i {disk}").strip()
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        assert workstation.succeed(f"stat -c %Y.%i {disk}").strip() == before
+        workstation.succeed(
+            "journalctl -u microvm-store-disk-research-agent.service "
+            "| grep -q 'is current for'"
+        )
+        # A VM that offline-ai keeps down gets no build either.
+        stamp = f"{disk}.closure"
+        workstation.succeed(f"echo stale > {stamp}")
+        workstation.succeed("mkdir -p /run/memory-reserve && touch /run/memory-reserve/offline-ai")
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        assert workstation.succeed(f"stat -c %Y.%i {disk}").strip() == before
+        assert workstation.succeed(f"cat {stamp}").strip() == "stale"
+        workstation.succeed("rm /run/memory-reserve/offline-ai")
+        # A stamp from another closure or other flags rebuilds.
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        rebuilt = workstation.succeed(f"stat -c %Y.%i {disk}").strip()
+        assert rebuilt != before, rebuilt
+        # A failed build keeps the image and stamp it had, and its build dir
+        # goes with it.
+        argv = workstation.succeed(
+            "systemctl show -p ExecStart --value microvm-store-disk-research-agent.service "
+            "| sed -n 's/.*argv\\[\\]=\\([^;]*\\) ;.*/\\1/p'"
+        ).split()
+        good_stamp = workstation.succeed(f"cat {stamp}")
+        workstation.fail(f"{argv[0]} {argv[1]} {disk} --no-such-flag")
+        assert workstation.succeed(f"stat -c %Y.%i {disk}").strip() == rebuilt
+        assert workstation.succeed(f"cat {stamp}") == good_stamp
+        workstation.fail("ls -A /var/lib/microvm-store-disks | grep -q '^[.]build[.]'")
+
     # The generated qemu runner must never pass exactly -m 2048: qemu's
     # microvm machine serves a corrupt DSDT when guest RAM ends exactly
     # at the 2 GiB boundary (microvm-nix/microvm.nix#171) and the guest

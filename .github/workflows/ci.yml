@@ -439,6 +439,10 @@ jobs:
           # store paths. The default daemon gives its queue only ~60 s to
           # drain at job end, and a 3 GB zoom upload failed a green build.
           useDaemon: false
+          # Skip build-only inputs: dependency bundles and downloaded
+          # archives are refetchable and only needed when the built output
+          # is missing. A path still goes up inside another's closure.
+          pushFilter: '(-pnpm-deps|-vendor|-vendor-staging|cargo-vendor-dir|\.deb|\.zip|\.AppImage|\.tar\.gz|\.tgz)$'
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         env:
           TMPDIR: /mnt/tmp
@@ -545,6 +549,10 @@ jobs:
           # store paths. The default daemon gives its queue only ~60 s to
           # drain at job end, and a 3 GB zoom upload failed a green build.
           useDaemon: false
+          # Skip build-only inputs: dependency bundles and downloaded
+          # archives are refetchable and only needed when the built output
+          # is missing. A path still goes up inside another's closure.
+          pushFilter: '(-pnpm-deps|-vendor|-vendor-staging|cargo-vendor-dir|\.deb|\.zip|\.AppImage|\.tar\.gz|\.tgz)$'
       - name: Verify KVM
         if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: |

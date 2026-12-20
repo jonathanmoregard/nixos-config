@@ -79,12 +79,16 @@ in
 
   systemd.services."microvm@scraper".restartTriggers = [ researchAgentSrc ];
 
+  imports = [ ./microvm-store-disk.nix ];
+
   microvm.vms.scraper = {
     config = { config, pkgs, ... }: {
       imports = [ ./scraper-egress.nix ];
 
       microvm = {
         hypervisor = "qemu";
+        # Built at VM start by microvm-store-disk.nix, so no closure carries it.
+        storeDisk = lib.mkForce "/var/lib/microvm-store-disks/scraper.erofs";
         vcpu = 2;
         # Chromium with one page open holds ~600-900 MB resident; leave
         # comfortable headroom for OS + virtiofs + a second concurrent
