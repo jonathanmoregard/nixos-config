@@ -372,14 +372,11 @@
         vm-security-batch = mkLane ./tests/security-batch.nix;
         vm-unit-failure = mkLane ./tests/unit-failure.nix;
         vm-sandbox-seccomp = mkLane ./tests/sandbox-seccomp.nix;
-        # In ci.yml's vm-minimal matrix. Gates credential handling and the
-        # sudo password rule.
-        vm-klaffat-infra = mkLane ./tests/klaffat-infra.nix;
 
         # Not a VM lane: an eval-time assertion, because that is when the
-        # fault would land. dellan is the machine holding the root-only
-        # klaffat provisioning credentials, and jonathan's sudo password
-        # is the single gate in front of them — so a published default
+        # fault would land. jonathan's sudo password is the single gate
+        # between an agent running as jonathan and root (and the
+        # host-key-only secrets, secrets/secrets.nix) — so a published default
         # like profiles/base.nix' old `initialPassword = "changeme"` must
         # never apply to this host again. Throwaway hosts (hosts/vm,
         # tests/lib/common.nix, feature-vm) keep theirs and are not
@@ -393,8 +390,8 @@
           in
           nixpkgs.lib.throwIf (ip != null) ''
             hosts/dellan: users.users.jonathan.initialPassword is ${builtins.toJSON ip}, must be null.
-            dellan holds the root-only klaffat provisioning secrets and jonathan's sudo
-            password is the only gate in front of them; a literal in the config is a
+            jonathan's sudo password is the only gate between an agent running as
+            jonathan and root; a literal in the config is a
             world-readable /nix/store fact. Set a real password with `passwd`, or supply
             `hashedPasswordFile` — do not put a plaintext default back in profiles/base.nix.
           ''
@@ -428,7 +425,7 @@
           nixpkgs.lib.throwIf (offenders != { }) ''
             nix.settings.post-build-hook is set on ${builtins.concatStringsSep ", " (builtins.attrNames offenders)}.
             A global post-build-hook pushes EVERY local build to the public cachix cache,
-            including private flakes (Klaffat). CI's push:main run is the
+            including private flakes. CI's push:main run is the
             only cache writer.
           ''
             (pkgsLinux.runCommand "no-global-cache-push" { } "touch $out");

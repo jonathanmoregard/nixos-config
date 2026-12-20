@@ -19,8 +19,7 @@
 #   Metadata:          Read-only (mandatory)
 # Everything else (contents, checks, workflows, administration, …): No access.
 # No webhook, no user authorization. Installable on "Any account" (one App,
-# two owners), installed on "All repositories" for both jonathanmoregard and
-# the klaffat org.
+# any number of owners), installed on "All repositories" for jonathanmoregard.
 #
 # Provisioned: the private key is the agenix secret
 # `github-dependency-health-app-key`, declared in
@@ -37,7 +36,6 @@ let
     id = 5578924;
     installations = {
       jonathanmoregard = 177815240;
-      klaffat = 177815386;
     };
   };
   keySecret = "github-dependency-health-app-key";

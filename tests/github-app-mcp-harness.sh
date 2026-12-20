@@ -45,7 +45,7 @@ EOF
         "export INSTALLATION_ID='456'   " \
         "export KEY_PATH=\"\$HOME/.config/github-app/app.pem\"   " \
         "TOKEN_ROOT=$home_dir/.cache/gh-tokens   " \
-        "export ORG_INSTALLATIONS='KLAFFAT=987 other=654'   " \
+        "export ORG_INSTALLATIONS='KESTREL=987 other=654'   " \
         > "$home_dir/.config/github-app/config"
     }
 
@@ -114,7 +114,7 @@ EOF
     org_capture="$PWD/org-capture"
     mkdir -p "$org_capture"
     HOME="$home_dir" CAPTURE_DIR="$org_capture" \
-      "$tool" --owner KlAfFaT --toolsets repos > org-success.log 2>&1 < /dev/null \
+      "$tool" --owner kEsTrEl --toolsets repos > org-success.log 2>&1 < /dev/null \
       || fail "org installation invocation failed"
     echo "123 987 --toolsets repos" > expected-org-header
     cmp expected-org-header "$org_capture/header" \
@@ -132,9 +132,9 @@ EOF
     expect_failure missing-owner-value "--owner requires a non-empty <login>" \
       env HOME="$home_dir" "$tool" --owner
     expect_failure equals-owner "must use the form --owner <login>" \
-      env HOME="$home_dir" "$tool" --owner=klaffat
+      env HOME="$home_dir" "$tool" --owner=kestrel
     expect_failure misplaced-owner "must be the first two arguments" \
-      env HOME="$home_dir" "$tool" --toolsets repos --owner klaffat
+      env HOME="$home_dir" "$tool" --toolsets repos --owner kestrel
 
     unset_org_home=$(make_home unset-org)
     write_config "$unset_org_home" 123 456
@@ -144,16 +144,16 @@ EOF
     mv "$unset_org_home/.config/github-app/config.tmp" \
       "$unset_org_home/.config/github-app/config"
     expect_failure unset-org "is not listed in ORG_INSTALLATIONS" \
-      env HOME="$unset_org_home" "$tool" --owner klaffat
+      env HOME="$unset_org_home" "$tool" --owner kestrel
 
     duplicate_home=$(make_home duplicate-org)
-    write_config "$duplicate_home" 123 456 "klaffat=987 KLAFFAT=988"
+    write_config "$duplicate_home" 123 456 "kestrel=987 KESTREL=988"
     expect_failure duplicate-owner "contains duplicate entries" \
-      env HOME="$duplicate_home" "$tool" --owner klaffat
+      env HOME="$duplicate_home" "$tool" --owner kestrel
 
     malformed_home=$(make_home malformed-org)
-    write_config "$malformed_home" 123 456 "klaffat=not-a-number other=654"
+    write_config "$malformed_home" 123 456 "kestrel=not-a-number other=654"
     expect_failure malformed-owner "must have a numeric installation id" \
-      env HOME="$malformed_home" "$tool" --owner klaffat
+      env HOME="$malformed_home" "$tool" --owner kestrel
 
     touch "$out"
