@@ -80,10 +80,6 @@ pkgs.testers.runNixOSTest {
     systemd.services."install-microvm-scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm@scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm-virtiofsd@scraper".wantedBy = lib.mkForce [ ];
-    # microvms.target still queues microvm@<vm>, and with it the store-disk
-    # build, which would run ~80 s at every boot; lanes start it explicitly.
-    systemd.services."microvm-store-disk-research-agent".requiredBy = lib.mkForce [ ];
-    systemd.services."microvm-store-disk-scraper".requiredBy = lib.mkForce [ ];
   };
 
   # The research-agent guest's egress policy, run for real. Same module
@@ -220,6 +216,29 @@ pkgs.testers.runNixOSTest {
             "journalctl -u microvm-store-disk-research-agent.service "
             "| grep -q 'is current for'"
         )
+        # A VM that offline-ai keeps down gets no build either.
+        stamp = f"{disk}.closure"
+        workstation.succeed(f"echo stale > {stamp}")
+        workstation.succeed("mkdir -p /run/memory-reserve && touch /run/memory-reserve/offline-ai")
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        assert workstation.succeed(f"stat -c %Y.%i {disk}").strip() == before
+        assert workstation.succeed(f"cat {stamp}").strip() == "stale"
+        workstation.succeed("rm /run/memory-reserve/offline-ai")
+        # A stamp from another closure or other flags rebuilds.
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        rebuilt = workstation.succeed(f"stat -c %Y.%i {disk}").strip()
+        assert rebuilt != before, rebuilt
+        # A failed build keeps the image and stamp it had, and its build dir
+        # goes with it.
+        argv = workstation.succeed(
+            "systemctl show -p ExecStart --value microvm-store-disk-research-agent.service "
+            "| sed -n 's/.*argv\\[\\]=\\([^;]*\\) ;.*/\\1/p'"
+        ).split()
+        good_stamp = workstation.succeed(f"cat {stamp}")
+        workstation.fail(f"{argv[0]} {argv[1]} {disk} --no-such-flag")
+        assert workstation.succeed(f"stat -c %Y.%i {disk}").strip() == rebuilt
+        assert workstation.succeed(f"cat {stamp}") == good_stamp
+        workstation.fail("ls -A /var/lib/microvm-store-disks | grep -q '^[.]build[.]'")
 
     # The generated qemu runner must never pass exactly -m 2048: qemu's
     # microvm machine serves a corrupt DSDT when guest RAM ends exactly

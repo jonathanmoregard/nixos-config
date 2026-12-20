@@ -4,7 +4,7 @@
 #
 # usage: microvm-store-disk CLOSURE_FILE IMAGE [MKFS_EROFS_FLAG...]
 #   CLOSURE_FILE  writeClosure output: one store path per line
-#   IMAGE         image to (re)build; IMAGE.closure stamps what it holds
+#   IMAGE         image to (re)build; IMAGE.closure stamps what it was built from
 set -euo pipefail
 
 closure=$1
@@ -16,14 +16,22 @@ if ! grep -q '^/nix/store/' "$closure"; then
   exit 1
 fi
 
+# Everything the image depends on, as upstream's derivation hash would cover
+# it: the contents, the mkfs.erofs build and its flags.
+key=$(printf '%s\n' "$closure" "$(command -v mkfs.erofs)" "$@")
 stamp="$image.closure"
-if [[ -f $image && -f $stamp && "$(cat "$stamp")" == "$closure" ]]; then
+if [[ -f $image && -f $stamp && "$(cat "$stamp")" == "$key" ]]; then
   echo "store disk $image is current for $closure"
   exit 0
 fi
 
 dir=$(dirname "$image")
-work=$(mktemp -d "$dir/.build.XXXXXX")
+name=$(basename "$image")
+# A build killed outright (SIGKILL, OOM, power loss) skips the EXIT trap.
+# systemd runs one start of this image's unit at a time, so any build dir of
+# this image is a leftover.
+find "$dir" -maxdepth 1 -name ".build.$name.*" -exec rm -rf -- {} +
+work=$(mktemp -d "$dir/.build.$name.XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/store"
 
@@ -45,7 +53,12 @@ if ! grep -qx 'ID_FS_TYPE=erofs' <<<"$probe" || ! grep -qx 'ID_FS_LABEL=nix-stor
   exit 1
 fi
 
+# On disk before either rename, so a crash cannot leave a stamp naming an
+# image whose blocks never landed.
 chmod 0644 "$work/image"
+sync "$work/image"
 mv -f "$work/image" "$image"
-printf '%s\n' "$closure" > "$stamp.tmp"
+printf '%s\n' "$key" > "$stamp.tmp"
+sync "$stamp.tmp"
 mv -f "$stamp.tmp" "$stamp"
+sync "$dir"

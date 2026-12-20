@@ -125,10 +125,6 @@ let
     systemd.services."install-microvm-scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm@scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm-virtiofsd@scraper".wantedBy = lib.mkForce [ ];
-    # microvms.target still queues microvm@<vm>, and with it the store-disk
-    # build, which would run ~80 s at every boot; lanes start it explicitly.
-    systemd.services."microvm-store-disk-research-agent".requiredBy = lib.mkForce [ ];
-    systemd.services."microvm-store-disk-scraper".requiredBy = lib.mkForce [ ];
   };
 
   # Minimal node — base profile + agenix scaffolding only. Lanes opt in
