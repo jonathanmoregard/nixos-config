@@ -29,6 +29,8 @@ in
   # which a share-source bump does not.
   systemd.services."microvm@research-agent".restartTriggers = [ researchAgentSrc ];
 
+  imports = [ ./microvm-store-disk.nix ];
+
   microvm.vms.research-agent = {
     # Fully-declarative VM (`config` set inline below). The host's
     # `microvm.nixosModules.host` already injects the guest microvm
@@ -44,6 +46,8 @@ in
 
       microvm = {
         hypervisor = "qemu";
+        # Built at VM start by microvm-store-disk.nix, so no closure carries it.
+        storeDisk = lib.mkForce "/var/lib/microvm-store-disks/research-agent.erofs";
         vcpu = 2;
         # NOT 2048: qemu's microvm machine type serves a corrupt DSDT
         # when guest RAM ends exactly at the 2 GiB split boundary

@@ -80,6 +80,10 @@ pkgs.testers.runNixOSTest {
     systemd.services."install-microvm-scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm@scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm-virtiofsd@scraper".wantedBy = lib.mkForce [ ];
+    # microvms.target still queues microvm@<vm>, and with it the store-disk
+    # build, which would run ~80 s at every boot; lanes start it explicitly.
+    systemd.services."microvm-store-disk-research-agent".requiredBy = lib.mkForce [ ];
+    systemd.services."microvm-store-disk-scraper".requiredBy = lib.mkForce [ ];
   };
 
   # The research-agent guest's egress policy, run for real. Same module
@@ -183,6 +187,39 @@ pkgs.testers.runNixOSTest {
         "systemctl cat microvm@research-agent.service "
         "| grep -q 'Description='"
     )
+
+    # The store disk is host state built at VM start, never a store path:
+    # no closure carries it, so no cachix push uploads it.
+    with subtest("store disk is built at VM start, outside the store"):
+        workstation.fail(
+            "nix-store -q --requisites /run/current-system "
+            "| grep -E -- '-microvm-store-disk[.](erofs|squashfs)$'"
+        )
+        disk = "/var/lib/microvm-store-disks/research-agent.erofs"
+        workstation.succeed(
+            f"grep -qF 'file={disk},' "
+            "/var/lib/microvms/research-agent/current/bin/microvm-run"
+        )
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        probe = workstation.succeed(f"blkid -p -o udev {disk}")
+        assert "ID_FS_TYPE=erofs" in probe and "ID_FS_LABEL=nix-store" in probe, probe
+        assert workstation.succeed(f"stat -c '%a %U' {disk}").strip() == "644 root"
+        assert workstation.succeed(
+            "stat -c '%a %U' /var/lib/microvm-store-disks"
+        ).strip() == "755 root"
+        # The image holds the guest system the runner boots.
+        toplevel = workstation.succeed("readlink -f /var/lib/microvms/research-agent/toplevel").strip()
+        workstation.succeed(f"mkdir -p /mnt/sd && mount -o loop,ro -t erofs {disk} /mnt/sd")
+        workstation.succeed(f"test -x /mnt/sd/{toplevel.removeprefix('/nix/store/')}/init")
+        workstation.succeed("umount /mnt/sd")
+        # A restart with the same guest reuses the image.
+        before = workstation.succeed(f"stat -c %Y.%i {disk}").strip()
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        assert workstation.succeed(f"stat -c %Y.%i {disk}").strip() == before
+        workstation.succeed(
+            "journalctl -u microvm-store-disk-research-agent.service "
+            "| grep -q 'is current for'"
+        )
 
     # The generated qemu runner must never pass exactly -m 2048: qemu's
     # microvm machine serves a corrupt DSDT when guest RAM ends exactly
