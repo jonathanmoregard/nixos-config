@@ -89,7 +89,10 @@ in
     postInstall = (old.postInstall or "") + ''
       install -Dm444 ${claude-config-src}/runtime/skills/advice-refine-test-loop/verdict-schema.json \
         $out/skills/advice-refine-test-loop/verdict-schema.json
+      # makeWrapper never checks its flags, and a hook whose node exits 1 on
+      # a missing module fails open, so a renamed entry must fail the build.
       for entry in artl-record status-flush agent-dispatch; do
+        test -f $out/share/commit-status-mcp/$entry.mts
         makeWrapper ${prev.nodejs_22}/bin/node $out/bin/claude-$entry \
           --add-flags $out/share/commit-status-mcp/$entry.mts
       done
