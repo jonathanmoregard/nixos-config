@@ -1616,6 +1616,12 @@ in
         "mkdir -p $root/home/.local/share/claude/versions; "
         "printf \"#!/bin/sh\\n\" > $root/home/.local/share/claude/versions/9.9.9; "
         "ln -s $root/home/.local/share/claude/versions/9.9.9 $root/home/.local/bin/claude; "
+        # Wispr Flow's installer link: the same kind of exception, for that
+        # exact name only, so another link to the AppImage still reports.
+        "mkdir -p $root/home/.local/share/wispr-flow; "
+        "printf \"#!/bin/sh\\n\" > $root/home/.local/share/wispr-flow/WisprFlow.AppImage; "
+        "ln -s $root/home/.local/share/wispr-flow/WisprFlow.AppImage $root/home/.local/bin/wispr-flow; "
+        "ln -s $root/home/.local/share/wispr-flow/WisprFlow.AppImage $root/home/.local/bin/renamed-wispr; "
         # Codium Claude config directory (home/claude-codium-config.nix): the
         # writable declared surface whose live layer nothing else reports on.
         # Deliberately built at the probe's DEFAULT paths — $XDG_STATE_HOME/
@@ -1712,6 +1718,12 @@ in
     local_bin = drift_section("Entries outside /nix/store in ~/.local/bin")
     assert "claude" not in local_bin, (
         f"Claude Code native installer reported as drift:\n{drift_report}"
+    )
+    assert "wispr-flow" not in local_bin, (
+        f"Wispr Flow installer link reported as drift:\n{drift_report}"
+    )
+    assert "renamed-wispr" in local_bin, (
+        f"a link to Wispr's AppImage under another name went unreported:\n{drift_report}"
     )
 
     # Codium skills live layer. The promotion queue is the point: a skill
