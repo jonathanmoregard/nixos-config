@@ -3,8 +3,9 @@
 #
 # appimage-run unpacks every AppImage it runs into
 # $XDG_CACHE_HOME/appimage-run/<sha256 of the file> and never removes one.
-# Wispr Flow and Beeper replace their AppImage on every self-update, so each
-# update strands a full extraction (~0.5 GB).
+# Wispr Flow replaces its AppImage on every self-update, so each update
+# strands a full extraction (~0.5 GB). (Beeper's launcher, home/beeper.nix,
+# runs its image without appimage-run, so it leaves nothing here.)
 #
 # Extractions of one app share the name of the .desktop entry at their root.
 # unsquashfs keeps file times from the image, so that entry's mtime is the
