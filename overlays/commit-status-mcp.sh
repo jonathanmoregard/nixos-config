@@ -33,7 +33,7 @@ install_commit_status() {
 # tuxedo's toplevel, which contains this package, so a server that would die
 # at startup or run the session's bwrap and git fails CI instead.
 check_commit_status() {
-  local request reply wrapped tool dir expected found
+  local request reply decoy wrapped tool dir expected found
   local -a dirs
   request='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"install-check","version":"0"}}}'
   reply=$(printf '%s\n' "$request" | timeout 30 "$out/bin/commit-status-mcp" 2>&1) || true
@@ -45,7 +45,15 @@ check_commit_status() {
       ;;
   esac
   # A preload prints the PATH node starts with and exits before server.mts runs.
-  wrapped=$(NODE_OPTIONS='--import=data:text/javascript,console.log(process.env.PATH);process.exit(0)' \
+  # A decoy bwrap and git sit first on the caller's PATH, as a session's own
+  # would, so only a wrapper that puts the package's copies ahead passes.
+  decoy=$(mktemp -d)
+  for tool in bwrap git; do
+    printf '#!/bin/sh\nexit 1\n' > "$decoy/$tool"
+    chmod +x "$decoy/$tool"
+  done
+  wrapped=$(PATH="$decoy:$PATH" \
+    NODE_OPTIONS='--import=data:text/javascript,console.log(process.env.PATH);process.exit(0)' \
     "$out/bin/commit-status-mcp")
   for tool in bwrap git; do
     expected=
