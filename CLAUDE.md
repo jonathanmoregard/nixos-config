@@ -214,7 +214,7 @@ YT6801 Ethernet had no bound driver even on the installer's Linux 7.2; Wi-Fi onl
 until that is solved. The `klaffat-*` secrets are encrypted to dellan's host
 key only and do not decrypt here until re-encrypted by root on dellan.
 
-Use Radeon 890M Vulkan through `whisper-cpp-vulkan` as the first local Voquill
+Use Radeon 890M Vulkan through `whisper-cpp-vulkan` as the first local speech-to-text
 benchmark. Do not enable XRT/FastFlowLM merely because `amdxdna` loads; require
 an end-to-end workload and review memlock/device permissions first. Keep hostile
 honeypot agents inside the existing microVM + bubblewrap boundary with remote

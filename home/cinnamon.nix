@@ -97,12 +97,6 @@ in
     X-GNOME-Autostart-enabled=true
   '';
 
-  # Voquill autostart intentionally NOT declared here: its only launcher is
-  # systemd.user.services.voquill (home/router-services.nix), which execs
-  # `pkgs.voquill` directly. A previous cinnamon autostart entry here pointed at
-  # a stale locally-built binary and raced with the systemd unit on every login
-  # (proposals/2026-05-05-voquill-autostart-race.md).
-  #
   # Wispr Flow writes its own autostart entry while its "Launch at login"
   # setting is on, so none is declared for it.
 
@@ -180,7 +174,7 @@ in
       toolkit-accessibility = false;
       clock-use-24h = true;
       font-name = "Ubuntu 10";
-      # Middle mouse is held to dictate (Voquill). The X11 primary-selection
+      # Middle mouse is held to dictate. The X11 primary-selection
       # paste would otherwise fire into whatever is under the pointer.
       # Cinnamon's XSettings exports this key (not org/gnome's) as
       # Gtk/EnablePrimaryPaste, which GTK apps and Chrome obey.

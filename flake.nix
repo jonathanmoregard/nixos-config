@@ -28,32 +28,6 @@
     prose-decorate.url = "github:jonathanmoregard/prose-decorate";
     prose-decorate.inputs.nixpkgs.follows = "nixpkgs";
 
-    # Voquill voice-typing, built by its own flake, on THIS flake's nixpkgs.
-    #
-    # Voquill's binary and the libraries it loads must come from ONE nixpkgs —
-    # the previous setup built it in Voquill's devShell (its own, older pin) and
-    # injected this flake's newer libs via LD_LIBRARY_PATH; when the two pins
-    # drifted the app died with `GLIBC_2.43 not found`, and a nix GC then
-    # removed that glibc entirely (exit 127, ~19k restart loop).
-    #
-    # That "one nixpkgs" must be THIS one, not Voquill's. A self-consistent
-    # closure is necessary but not sufficient: the GPU driver is not in any
-    # closure. `/run/opengl-driver` is system-global, built from the nixpkgs
-    # below, and GLVND loads its mesa EGL vendor into the app's process at
-    # runtime. On Voquill's own (older) pin that load silently finds no usable
-    # vendor — EGL client extension string comes back empty, eglInitialize
-    # fails, and WebKit treats a missing EGL display as fatal:
-    #   Could not create default EGL display: EGL_BAD_PARAMETER. Aborting...
-    # The WebKitWebProcess aborts ~3s after start, so the window renders grey
-    # and the React frontend never mounts — which also means it never calls
-    # `start_key_listener`, so the hotkey is dead and the pill never appears.
-    # Measured on tuxedo 2026-11-08: host glibc+GLVND -> EGL ok; Voquill's
-    # pinned glibc or GLVND, either one alone -> eglInitialize fails.
-    #
-    # So any app that touches GL/EGL/Vulkan builds on the host's nixpkgs.
-    voquill.url = "github:jonathanmoregard/voquill";
-    voquill.inputs.nixpkgs.follows = "nixpkgs";
-
     # Anthropic ships an official Linux app since 2026-06-30, but not
     # via nixpkgs. `aaddrick/claude-desktop-debian` repackages the
     # upstream Linux app as `.deb`/`.rpm`/AppImage plus a Nix flake
@@ -203,7 +177,7 @@
   };
 
   outputs = flakeInputs@{ self, nixpkgs, home-manager, agenix, agenix-rekey, microvm,
-              tts-tool, substack-url-tool, prose-decorate, claude-desktop, voquill,
+              tts-tool, substack-url-tool, prose-decorate, claude-desktop,
               codex-cli-nix,
               aggregator-src, pyproject-nix, uv2nix, pyproject-build-systems,
               research-agent-src, claude-config-src,
@@ -291,7 +265,6 @@
         })
         claude-desktop.overlays.default
         (final: prev: {
-          voquill = voquill.packages.${linuxSystem}.default;
           tts-tool = tts-tool.packages.${linuxSystem}.default;
           substack-url-tool = substack-url-tool.packages.${linuxSystem}.default;
           prose-decorate = prose-decorate.packages.${linuxSystem}.default;
@@ -508,6 +481,17 @@
           worktreeSweepTimer = primaryConfig
             .home-manager.users.jonathan
             .systemd.user.timers.worktree-sweep.Timer;
+        };
+        # Not a VM lane: contract harness for the appimage-run cache pruner
+        # (home/appimage-cache-prune-script.nix): an app's older extraction
+        # goes, its newest, one still in use and one still unpacking stay.
+        # Cheap runCommand; seconds.
+        appimage-cache-prune = import ./tests/appimage-cache-prune.nix {
+          pkgs = pkgsLinux;
+          pruneScript = import ./home/appimage-cache-prune-script.nix { pkgs = pkgsLinux; };
+          deployedExecStart = primaryConfig
+            .home-manager.users.jonathan
+            .systemd.user.services.appimage-cache-prune.Service.ExecStart;
         };
         # Not a VM lane: runtime-invocation harness for the kitty
         # session save/restore scripts (home/kitty.nix) — single-line

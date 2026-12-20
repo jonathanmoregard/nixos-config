@@ -490,6 +490,7 @@ in
     ./session-reflect-backfill.nix
     ./worktree-sweep.nix
     ./cargo-target-sweep.nix
+    ./appimage-cache-prune.nix
     ./router-services.nix
     ./meetily.nix
     ./claude-services.nix
