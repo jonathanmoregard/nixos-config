@@ -2,21 +2,22 @@ set -euo pipefail
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
-[ "$deployedMenuExec" = "@launcher@/bin/beeper %U" ] \
-  || fail "the menu entry runs $deployedMenuExec, not the launcher under test"
+grep -qxF "Exec=@launcher@/bin/beeper %U" "$deployedMenu" \
+  || fail "the menu entry does not run the launcher under test: $(grep '^Exec=' "$deployedMenu")"
 grep -qxF "Exec=@launcher@/bin/beeper" <<<"$deployedAutostart" \
   || fail "the autostart entry does not run the launcher under test"
 
 export HOME=$PWD/home
-dir=$HOME/.local/share/beeper
-img=$dir/Beeper.AppImage
-icon=$dir/icon.png
+img=$HOME/@image@
+icon=$HOME/@icon@
+dir=${img%/*}
 export CALLS=$PWD/calls
-mkdir -p "$dir"
+mkdir -p "$dir" "${icon%/*}"
 
 # The stand-in image. With --appimage-extract PATTERN it writes
 # squashfs-root/PATTERN under the current directory, as the real runtime
-# does, holding $FAKE_ICON, or fails when FAKE_EXTRACT_FAILS is set. Any
+# does, holding $FAKE_ICON, or fails when FAKE_EXTRACT_FAILS is set; with
+# FAKE_LOCKED set it also leaves a directory that cannot be emptied. Any
 # other call records its arguments and NIX_LD_LIBRARY_PATH.
 cat > "$img" <<'EOF'
 #!@runtimeShell@
@@ -25,6 +26,11 @@ if [ "${1:-}" = --appimage-extract ]; then
   [ -z "${FAKE_EXTRACT_FAILS:-}" ] || exit 1
   mkdir -p "squashfs-root/${2%/*}"
   echo "$FAKE_ICON" > "squashfs-root/$2"
+  if [ -n "${FAKE_LOCKED:-}" ]; then
+    mkdir squashfs-root/locked
+    : > squashfs-root/locked/file
+    chmod 555 squashfs-root/locked
+  fi
   exit 0
 fi
 echo "run $*" >> "$CALLS"
@@ -37,8 +43,12 @@ launch() {
   beeper "$@" 2> "$PWD/stderr"
 }
 
+leftovers() {
+  find "${icon%/*}" -name '.icon.*'
+}
+
 no_leftovers() {
-  [ -z "$(find "$dir" -name '.icon.*')" ] || fail "$1: a temporary icon directory was left behind"
+  [ -z "$(leftovers)" ] || fail "$1: a temporary icon directory was left behind"
 }
 
 # A first start takes the icon, stamped with the image's mtime, and runs
@@ -54,8 +64,11 @@ case "$libs" in
   /nix/store/*-beeper-appimage-libs/lib:/prev) ;;
   *) fail "first start: NIX_LD_LIBRARY_PATH is $libs" ;;
 esac
-# The library Beeper failed on without the launcher.
-[ -e "${libs%%:*}/libglib-2.0.so.0" ] || fail "the library directory has no libglib-2.0.so.0"
+# The library Beeper failed on without the launcher, and the gcc runtime its
+# dlopened modules need when no nix-ld list is inherited.
+for lib in libglib-2.0.so.0 libstdc++.so.6 libgcc_s.so.1; do
+  [ -e "${libs%%:*}/$lib" ] || fail "the library directory has no $lib"
+done
 no_leftovers "first start"
 
 # Up to date: no extraction, and no stray separator without nix-ld's own list.
@@ -78,6 +91,13 @@ grep -q '^run' "$CALLS" || fail "failed extraction: Beeper did not start"
 [ "$(cat "$icon")" = v2 ] || fail "failed extraction: old icon not kept"
 grep -q 'could not take the icon' "$PWD/stderr" || fail "failed extraction: not reported"
 no_leftovers "failed extraction"
+
+# The temporary directory cannot be removed: Beeper still starts.
+touch -d @5000 "$img"
+FAKE_LOCKED=1 FAKE_ICON=v4 launch || fail "locked leftover: the launcher exited $?"
+[ -n "$(leftovers)" ] || fail "locked leftover: the stand-in left nothing to remove"
+grep -q '^run' "$CALLS" || fail "locked leftover: Beeper did not start"
+leftovers | xargs chmod -R u+w
 
 echo "beeper-launch contract: ok"
 touch "$out"

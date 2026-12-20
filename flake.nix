@@ -497,9 +497,9 @@
         beeper-launch = import ./tests/beeper-launch.nix {
           pkgs = pkgsLinux;
           launcher = import ./home/beeper-launcher.nix { pkgs = pkgsLinux; };
-          deployedMenuExec = primaryConfig
+          deployedMenu = primaryConfig
             .home-manager.users.jonathan
-            .xdg.desktopEntries.beeper.exec;
+            .xdg.dataFile."applications/Beeper.desktop".source;
           deployedAutostart = primaryConfig
             .home-manager.users.jonathan
             .home.file.".config/autostart/beeper.desktop".text;

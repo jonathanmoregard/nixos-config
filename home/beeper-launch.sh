@@ -8,8 +8,8 @@
 # reach Beeper's process tree only, which includes the restart Beeper does
 # itself after a self-update.
 
-img="$HOME/.local/share/beeper/Beeper.AppImage"
-icon="$HOME/.local/share/beeper/icon.png"
+img="$HOME/@image@"
+icon="$HOME/@icon@"
 icon_in_image=usr/share/icons/hicolor/512x512/apps/beepertexts.png
 
 # Electron sets no window icon, so the panel takes Beeper's from the menu
@@ -29,7 +29,7 @@ refresh_icon() {
 }
 
 if [ "$img" -nt "$icon" ]; then
-  refresh_icon
+  refresh_icon || true
 fi
 
 export NIX_LD_LIBRARY_PATH="@libs@${NIX_LD_LIBRARY_PATH:+:$NIX_LD_LIBRARY_PATH}"
