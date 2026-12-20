@@ -79,22 +79,24 @@ in
     '';
   });
 
-  # The artl_verdict MCP server plus the three hooks that witness it and post
-  # commit statuses (claude-config runtime/mcps/commit-status). The hooks are
-  # entry points of the same package, so they get bins beside the server's;
-  # settings.json runs them from /run/current-system/sw/bin. server.mts reads
-  # the verdict schema at ../../skills/... relative to itself, so the package
-  # ships it at that path.
+  # The artl_verdict MCP server plus the hooks that witness it and post
+  # commit statuses (claude-config runtime/mcps/commit-status). Each hook is a
+  # top-level entry <name>.mts of the same package, installed as
+  # claude-<name> beside the server's bin; settings.json runs them from
+  # /run/current-system/sw/bin. The bins come from the entry files, not from a
+  # list kept here: claude-config's commit-status-settings test pins every
+  # settings.json reference to an entry file, both ways. server.mts reads the
+  # verdict schema at ../../skills/... relative to itself, so the package ships
+  # it at that path.
   commit-status-mcp = (mkTsMcp "commit-status").overrideAttrs (old: {
     postInstall = (old.postInstall or "") + ''
       install -Dm444 ${claude-config-src}/runtime/skills/advice-refine-test-loop/verdict-schema.json \
         $out/skills/advice-refine-test-loop/verdict-schema.json
-      # makeWrapper never checks its flags, and a hook whose node exits 1 on
-      # a missing module fails open, so a renamed entry must fail the build.
-      for entry in artl-record status-flush agent-dispatch; do
-        test -f $out/share/commit-status-mcp/$entry.mts
+      for file in $out/share/commit-status-mcp/*.mts; do
+        entry=$(basename "$file" .mts)
+        [ "$entry" = server ] && continue
         makeWrapper ${prev.nodejs_22}/bin/node $out/bin/claude-$entry \
-          --add-flags $out/share/commit-status-mcp/$entry.mts
+          --add-flags "$file"
       done
       # The server runs every git inside bubblewrap and refuses without it,
       # so both come from the package, not from the session's PATH.
