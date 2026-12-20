@@ -149,10 +149,11 @@
       url = "github:jonathanmoregard/research-agent/6bd53594e05b78a491964ec58fda6a692aba6eb6";
       flake = false;
     };
-    # github-mux's server.py and its PEP 723 lock. The served checkout keeps
-    # deploying the rest of claude-config; this rev only decides github-mux.
+    # The packaged servers: github-mux's server.py and its PEP 723 lock, and
+    # commit-status-mcp. The served checkout keeps deploying the rest of
+    # claude-config; this rev decides only those two.
     claude-config-src = {
-      url = "github:jonathanmoregard/claude-config/df5692f750c4c1b1e4c44bf64800e02379bb3179";
+      url = "github:jonathanmoregard/claude-config/55604c874c5eb1a54fbab3255c3dc1d620d1fa66";
       flake = false;
     };
 
