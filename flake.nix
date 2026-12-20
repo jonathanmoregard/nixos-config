@@ -686,6 +686,9 @@
         agent-e2e-broker-scrub = import ./tests/agent-e2e-broker-scrub.nix {
           pkgs = pkgsLinux;
         };
+        mcp-wrappers-start = import ./tests/mcp-wrappers-start.nix {
+          pkgs = pkgsLinux;
+        };
         # Not a VM lane: the research-agent security sweep's verdict logic
         # (modules/nixos/security-batch/research-agent.sh) against fake
         # vulnix / systemd-analyze — seed, new CVE, accepted, score

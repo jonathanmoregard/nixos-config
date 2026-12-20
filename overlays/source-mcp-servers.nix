@@ -95,7 +95,6 @@ in
   git-broker-mcp = mkTsMcp "git-broker-mcp" "git-broker" "";
   jobs-broker-mcp = mkTsMcp "jobs-broker-mcp" "jobs-broker" "";
   agent-e2e-broker-mcp = mkTsMcp "agent-e2e-broker-mcp" "agent-e2e-broker" "";
-  github-mux-mcp = mkTsMcp "github-mux-mcp" "github-mux" "";
   # config.json ships in the tree and names the child binary and the excluded
   # tools; server.mts requires --config.
   github-mux = mkTsMcp "github-mux" "github-mux"
