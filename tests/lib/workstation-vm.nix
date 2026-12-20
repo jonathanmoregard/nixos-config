@@ -69,8 +69,7 @@ in
   #
   # It removes no coverage a guest could give — voquill needs an audio device,
   # a GPU and a real X session. The unit itself is still built and installed
-  # here; only its autostart is dropped. The real host keeps
-  # WantedBy=graphical-session.target. The unbounded error loop is an upstream
+  # here; only its autostart is dropped. The unbounded error loop is an upstream
   # voquill bug, reported separately; the guest only made it visible.
   home-manager.users.jonathan.systemd.user.services.voquill.Install.WantedBy =
     lib.mkForce [ ];

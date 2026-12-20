@@ -120,6 +120,7 @@
       # modules/nixos/local-stt.nix).
       CPUWeight = 500;
     };
-    Install.WantedBy = [ "graphical-session.target" ];
+    # Not started at login: Wispr Flow replaced Voquill for dictation. To
+    # switch back, restore Install.WantedBy = [ "graphical-session.target" ].
   };
 }

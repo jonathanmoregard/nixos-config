@@ -220,7 +220,7 @@ in
     workstation.wait_for_unit("home-manager-jonathan.service")
     workstation.wait_for_unit("default.target", "jonathan")
 
-    # Voquill must NOT have a cinnamon autostart entry — it is launched by
+    # Voquill must NOT have a cinnamon autostart entry — its only launcher is
     # systemd.user.services.voquill (home/router-services.nix); a duplicate
     # autostart entry raced with the systemd unit on every login
     # (proposals/2026-05-05-voquill-autostart-race.md).

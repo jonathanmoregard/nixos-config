@@ -235,7 +235,6 @@
       # import without this flag.
       config.android_sdk.accept_license = true;
       overlays = [
-        (import ./overlays/beeper.nix)
         (import ./overlays/auphonic-cli.nix)
         (import ./overlays/coderabbit-cli.nix)
         (import ./overlays/lumo.nix)
@@ -765,9 +764,6 @@
         };
       };
 
-    # `nix run .#update-beeper` — rewrites overlays/beeper.nix to the latest
-    # upstream Beeper release. Wired into .github/workflows/update-beeper.yml.
-    #
     # `nix run .#check-signal-expiry` — reports how many days remain before
     # the currently-locked signal-desktop hits its 90-day build expiry and
     # starts refusing to connect. Wired into
@@ -780,7 +776,6 @@
     # dellan's PATH via environment.systemPackages in profiles/workstation/default.nix;
     # smoke-tested via checks.x86_64-linux.add-secret-smoke.
     packages.${linuxSystem} = {
-      update-beeper = pkgsLinux.beeper-update;
       check-signal-expiry = pkgsLinux.signal-expiry-check;
       add-secret = import ./home/add-secret.nix { pkgs = pkgsLinux; };
       inherit (pkgsLinux) mcp-server-reddit ha-mcp-unwrapped github-mux;

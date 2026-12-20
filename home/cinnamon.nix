@@ -1,4 +1,4 @@
-{ pkgs, lib, ... }:
+{ config, pkgs, lib, ... }:
 let
   desaturateApplet = pkgs.fetchgit {
     url = "https://github.com/linuxmint/cinnamon-spices-applets.git";
@@ -60,12 +60,16 @@ in
     X-GNOME-Autostart-enabled=true
   '';
 
-  # Beeper autostart
+  # Beeper autostart. Beeper installs and updates itself as an AppImage at this
+  # version-less path (CLAUDE.md, "Known gaps / manual steps"), but its own
+  # open-at-login setting does nothing on Linux, so the entry lives here.
+  # TryExec skips it until the AppImage is there.
   home.file.".config/autostart/beeper.desktop".text = ''
     [Desktop Entry]
     Type=Application
     Name=Beeper
-    Exec=beeper
+    Exec=${config.home.homeDirectory}/.local/share/beeper/Beeper.AppImage
+    TryExec=${config.home.homeDirectory}/.local/share/beeper/Beeper.AppImage
     Hidden=false
     X-GNOME-Autostart-enabled=true
   '';
@@ -93,11 +97,14 @@ in
     X-GNOME-Autostart-enabled=true
   '';
 
-  # Voquill autostart intentionally NOT declared here: it is launched by
+  # Voquill autostart intentionally NOT declared here: its only launcher is
   # systemd.user.services.voquill (home/router-services.nix), which execs
   # `pkgs.voquill` directly. A previous cinnamon autostart entry here pointed at
   # a stale locally-built binary and raced with the systemd unit on every login
   # (proposals/2026-05-05-voquill-autostart-race.md).
+  #
+  # Wispr Flow writes its own autostart entry while its "Launch at login"
+  # setting is on, so none is declared for it.
 
   # Cinnamon applet configs — written as real files (not symlinks) so applets can read/write them
   home.activation.cinnamonAppletConfigs = lib.hm.dag.entryAfter ["writeBoundary"] (import ../lib/script.nix ./activation-cinnamon-applet-configs.sh {
@@ -384,6 +391,9 @@ in
       "video/mpeg" = "vlc.desktop";
       "inode/directory" = "nemo.desktop";
       "x-scheme-handler/magnet" = "org.qbittorrent.qBittorrent.desktop";
+      # Sign-in returns from the browser through this scheme. Wispr's
+      # installer cannot register it itself: this file is read-only.
+      "x-scheme-handler/wispr-flow" = "ai.wispr.Flow.desktop";
       "application/x-bittorrent" = "org.qbittorrent.qBittorrent.desktop";
     };
   };

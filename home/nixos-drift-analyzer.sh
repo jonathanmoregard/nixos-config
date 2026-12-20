@@ -67,6 +67,11 @@
             "$HOME"/.local/share/claude/versions/*)
               [ "$name" = claude ] \
                 || printf '%s\n' "$name" >> "$scratch/local-bin" ;;
+            # Same for Wispr Flow's installer, which links its self-updating
+            # AppImage here (CLAUDE.md, "Known gaps / manual steps").
+            "$HOME"/.local/share/wispr-flow/WisprFlow.AppImage)
+              [ "$name" = wispr-flow ] \
+                || printf '%s\n' "$name" >> "$scratch/local-bin" ;;
             *) printf '%s\n' "$name" >> "$scratch/local-bin" ;;
           esac
         done < "$scratch/local-bin-entries"

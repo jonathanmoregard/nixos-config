@@ -8,8 +8,7 @@
 # signal-desktop 8.8.0, whose 90-day window had closed. Signal was
 # unusable on dellan until nixpkgs was bumped (8.21.0).
 #
-# Unlike Beeper (overlays/beeper.nix), we do NOT repackage Signal here.
-# Beeper is an AppImage — version + hash is the whole build. signal-desktop
+# We do NOT repackage Signal here. signal-desktop
 # is a real nixpkgs electron build whose expression changes across releases,
 # so pinning our own version would mean maintaining that build. Instead we
 # keep Signal from nixpkgs and treat *nixpkgs staleness* as the thing to
@@ -43,8 +42,8 @@ final: prev:
   # the condition this tool exists to report, not a tool failure. Exit 1
   # only when the expiry genuinely could not be read.
   #
-  # writeShellScriptBin (not writeShellApplication), matching
-  # overlays/beeper.nix: grep/sed/date/nix come from the caller's PATH
+  # writeShellScriptBin (not writeShellApplication):
+  # grep/sed/date/nix come from the caller's PATH
   # rather than the closure, so this stays buildable on a GitHub runner
   # even when the nixpkgs revision has drifted ahead of the binary cache.
   signal-expiry-check = prev.writeShellScriptBin "check-signal-expiry" (builtins.readFile ./check-signal-expiry.sh);
