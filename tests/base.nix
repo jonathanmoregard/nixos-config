@@ -436,8 +436,10 @@ in
     # The App key broker talks to a fake API instead of GitHub
     # (tests/lib/fake-github-api.py): it verifies every JWT against the
     # fixture key, mints tokens naming the installation and repository, and
-    # knows the personal (456) and klaffat (789) installations the profile's
-    # allowedOwners admit, plus one on an account it does not (999).
+    # knows the personal (456) installation the profile's allowedOwners
+    # admit, an org one (789) this lane adds to them so the multi-owner path
+    # stays covered, plus one on an account they do not (999).
+    services.githubAppBroker.allowedOwners = [ "kestrel" ];
     services.githubAppBroker.apiUrl = "http://127.0.0.1:${toString fakeGithubApiPort}";
     systemd.services.fake-github-api = {
       wantedBy = [ "multi-user.target" ];
@@ -445,7 +447,7 @@ in
         ExecStart = "${pkgs.python3}/bin/python3 ${./lib/fake-github-api.py} "
           + "${githubAppKeyFixture}/app.pub.pem ${toString fakeGithubApiPort} "
           + "${pkgs.openssl}/bin/openssl /run/fake-github-api/requests "
-          + "456=jonathanmoregard 789=klaffat 999=stranger";
+          + "456=jonathanmoregard 789=kestrel 999=stranger";
         RuntimeDirectory = "fake-github-api";
       };
     };
@@ -648,6 +650,15 @@ in
     assert "password is required" in out, (
         f"expected the second sudo to demand a password, got {out!r}"
     )
+    # security.pam.sshAgentAuth makes nixpkgs emit a global
+    # `env_keep+=SSH_AUTH_SOCK`, handing jonathan's agent to every root
+    # command; check the whole file, not one module's line.
+    sudoers = workstation.succeed("cat /etc/sudoers")
+    ssh_sock_lines = [
+        ln.strip() for ln in sudoers.splitlines()
+        if "env_keep" in ln and "SSH_AUTH_SOCK" in ln
+    ]
+    assert ssh_sock_lines == [], f"sudoers keeps SSH_AUTH_SOCK: {ssh_sock_lines!r}"
 
     # This lane runs longer than OnBootSec. Keep default network sync from
     # racing fixture-controlled service invocations near test end.
@@ -4613,7 +4624,7 @@ in
     gh_tokens = "/home/jonathan/.cache/gh-tokens"
     host_dir = gh_tokens + "/host"
     host_token = host_dir + "/token"
-    org_token = host_dir + "/klaffat/token"
+    org_token = host_dir + "/kestrel/token"
     sandbox_dir = gh_tokens + "/vm-sandbox"
     gh_app_config = "/home/jonathan/.config/github-app/config"
     socat = "${pkgs.socat}/bin/socat"
@@ -4631,7 +4642,7 @@ in
     workstation.succeed(
         "su - jonathan -c 'install -d -m 700 /home/jonathan/.config/github-app"
         f" && printf \"%s\\n\" APP_ID=123 INSTALLATION_ID=456"
-        f" \"ORG_INSTALLATIONS=\\\"klaffat=789\\\"\" > {gh_app_config}"
+        f" \"ORG_INSTALLATIONS=\\\"kestrel=789\\\"\" > {gh_app_config}"
         f" && install -d -m 700 {sandbox_dir} && printf 42 > {sandbox_dir}/repo_id'"
     )
 
@@ -4864,10 +4875,10 @@ in
     workstation.succeed(f"rm -f {decoy} {decoy_cfg}")
 
     # Multi-owner: one App installation covers one owner. host/<owner>/token
-    # (tmpfiles declares the klaffat org's dir) is picked for that owner's
+    # (mint-gh-token created the org's dir above) is picked for that owner's
     # repos; other owners, and an org with no token file yet, get host/token;
     # a STALE org token fails closed rather than falling back to personal.
-    org_dir = host_dir + "/klaffat"
+    org_dir = host_dir + "/kestrel"
     org_token = org_dir + "/token"
     assert workstation.succeed(f"stat -c %a {org_dir}").strip() == "700", (
         "org token dir must be private to jonathan"
@@ -4877,7 +4888,7 @@ in
     workstation.succeed(
         f"su - jonathan -c 'install -D -m 0755 ${ghTokenProbe} {probe_dir}/gh-probe"
         f" && git init -q {org_repo}"
-        f" && git -C {org_repo} remote add origin git@github.com:Klaffat/klaffat.git"
+        f" && git -C {org_repo} remote add origin git@github.com:Kestrel/app.git"
         f" && umask 077 && printf vm-personal-token > {host_token}"
         f" && printf vm-org-token > {org_token}'"
     )
@@ -4896,8 +4907,8 @@ in
         return workstation.succeed(cmd) if ok else workstation.fail(cmd)
 
     for label, got, want in [
-        ("-R picks the org token", gh_probe("-R klaffat/klaffat"), "vm-org-token"),
-        ("--repo= picks the org token", gh_probe("--repo=klaffat/klaffat"), "vm-org-token"),
+        ("-R picks the org token", gh_probe("-R kestrel/app"), "vm-org-token"),
+        ("--repo= picks the org token", gh_probe("--repo=kestrel/app"), "vm-org-token"),
         ("cwd origin picks the org token", gh_probe("", cwd=org_repo), "vm-org-token"),
         ("-R beats the cwd origin",
          gh_probe("-R jonathanmoregard/agent-test", cwd=org_repo), "vm-personal-token"),
@@ -4924,26 +4935,26 @@ in
 
     for label, got, want in [
         ("api repos/OWNER picks the org token",
-         gh_cmd("api repos/klaffat/klaffat/rulesets"), "vm-org-token"),
+         gh_cmd("api repos/kestrel/app/rulesets"), "vm-org-token"),
         ("api /repos/OWNER with flags picks the org token",
-         gh_cmd("api -X GET /repos/Klaffat/klaffat/pulls"), "vm-org-token"),
-        ("api orgs/OWNER picks the org token", gh_cmd("api orgs/klaffat"), "vm-org-token"),
+         gh_cmd("api -X GET /repos/Kestrel/app/pulls"), "vm-org-token"),
+        ("api orgs/OWNER picks the org token", gh_cmd("api orgs/kestrel"), "vm-org-token"),
         ("api on a personal repo is personal, even from an org cwd",
          gh_cmd("api repos/jonathanmoregard/x", cwd=org_repo), "vm-personal-token"),
         ("api user is personal", gh_cmd("api user"), "vm-personal-token"),
         ("api path beats GH_REPO",
-         gh_cmd("api repos/klaffat/klaffat", env="GH_REPO=jonathanmoregard/x"),
+         gh_cmd("api repos/kestrel/app", env="GH_REPO=jonathanmoregard/x"),
          "vm-org-token"),
         ("-R beats the api path",
-         gh_cmd("-R jonathanmoregard/x api repos/klaffat/klaffat"), "vm-personal-token"),
+         gh_cmd("-R jonathanmoregard/x api repos/kestrel/app"), "vm-personal-token"),
         ("repo list OWNER picks the org token",
-         gh_cmd("repo list --limit 5 klaffat"), "vm-org-token"),
+         gh_cmd("repo list --limit 5 kestrel"), "vm-org-token"),
         ("repo list of a personal owner is personal, even from an org cwd",
          gh_cmd("repo list jonathanmoregard", cwd=org_repo), "vm-personal-token"),
     ]:
         assert got == want, f"gh wrapper owner selection, {label}: got {got!r}"
     # git sends path= because jonathan.nix sets useHttpPath for github.com.
-    assert "password=vm-org-token" in cred_for("klaffat/klaffat.git"), (
+    assert "password=vm-org-token" in cred_for("kestrel/app.git"), (
         "credential helper did not pick the org token by path"
     )
     assert "password=vm-personal-token" in cred_for("jonathanmoregard/agent-test.git"), (
@@ -4952,8 +4963,8 @@ in
 
     # No org token file yet (org installation not configured): personal.
     workstation.succeed(f"rm {org_token}")
-    assert gh_probe("-R klaffat/klaffat") == "vm-personal-token"
-    assert "password=vm-personal-token" in cred_for("klaffat/klaffat.git")
+    assert gh_probe("-R kestrel/app") == "vm-personal-token"
+    assert "password=vm-personal-token" in cred_for("kestrel/app.git")
 
     # Stale org token: fail closed for that owner, no personal fallback; the
     # personal owner is unaffected.
@@ -4961,16 +4972,16 @@ in
         f"su - jonathan -c 'umask 077; printf vm-org-token > {org_token}'"
         f" && touch -d '2 hours ago' {org_token}"
     )
-    gh_out = gh_probe("-R klaffat/klaffat", ok=False)
+    gh_out = gh_probe("-R kestrel/app", ok=False)
     assert "stale" in gh_out and org_token in gh_out and "vm-" not in gh_out, (
         f"gh wrapper did not fail closed on a stale org token:\n{gh_out}"
     )
     gh_out = gh_probe("", cwd=org_repo, ok=False)
     assert "stale" in gh_out and org_token in gh_out, gh_out
-    gh_out = gh_cmd("api repos/klaffat/klaffat/rulesets", ok=False)
+    gh_out = gh_cmd("api repos/kestrel/app/rulesets", ok=False)
     assert "stale" in gh_out and org_token in gh_out and "vm-" not in gh_out, gh_out
     assert gh_cmd("api user") == "vm-personal-token"
-    git_out = cred_for("klaffat/klaffat.git", ok=False)
+    git_out = cred_for("kestrel/app.git", ok=False)
     assert "told us to quit" in git_out and "password=" not in git_out, (
         f"credential helper did not fail closed on a stale org token:\n{git_out}"
     )
@@ -5335,48 +5346,6 @@ in
         f"claude-marketplace-pull.service leaves an unexpanded %h in "
         f"Environment= — systemd does not expand specifiers there, so the "
         f"script would receive a relative path and pull nothing:\n{mkt_env}"
-    )
-
-    # klaffat-pull — reuse the fail-closed Claude puller for Klaffat's main
-    # checkout. Klaffat development happens in dedicated worktrees, so this
-    # checkout must remain a clean, current main rather than accumulating
-    # local commits or changes. The script enforces that contract through the
-    # expected-branch and require-clean environment seams; this lane proves
-    # the rendered unit passes those exact values.
-    for prop, expected in [("is-enabled", "enabled"), ("is-active", "active")]:
-        got = workstation.succeed(
-            "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-            f"systemctl --user {prop} klaffat-pull.timer'"
-        ).strip()
-        assert got == expected, (
-            f"klaffat-pull.timer {prop}={got!r}, expected {expected!r} "
-            f"— /home/jonathan/Repos/klaffat would stop tracking current main"
-        )
-
-    klaffat_service = workstation.succeed(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "systemctl --user cat klaffat-pull.service'"
-    )
-
-    klaffat_env = [
-        line
-        for line in klaffat_service.splitlines()
-        if line.startswith("Environment=")
-    ]
-    for assignment in [
-        "CLAUDE_PULL_REPO=/home/jonathan/Repos/klaffat",
-        "CLAUDE_PULL_EXPECT_BRANCH=main",
-        "CLAUDE_PULL_EXPECT_UPSTREAM=origin/main",
-        "CLAUDE_PULL_REQUIRE_CLEAN=1",
-        "CLAUDE_PULL_UNIT=klaffat-pull",
-    ]:
-        assert f"Environment={assignment}" in klaffat_env, (
-            f"klaffat-pull.service lost exact environment assignment "
-            f"{assignment!r}:\n{klaffat_env}"
-        )
-    assert not any("%h" in line for line in klaffat_env), (
-        f"klaffat-pull.service leaves an unexpanded %h in Environment=; "
-        f"systemd would pass it literally:\n{klaffat_env}"
     )
 
     # claude-proposals-push — the same split, the other direction.
@@ -7420,13 +7389,13 @@ in
     # entirely. The user unit that used to need this override is retired; what
     # replaced it is asserted earlier in this lane (store-pinned ExecStart,
     # User=claude-deploy, and the wrapper driven end to end). Both halves still
-    # matter here: this path is how the OLD discovery broke, and the two
-    # sibling pullers (marketplaces, klaffat) still reach their scripts this
-    # way and still name their repositories explicitly.
+    # matter here: this path is how the OLD discovery broke, and the
+    # sibling puller (marketplaces) still reaches its script this
+    # way and still names its repository explicitly.
     workstation.fail(
         "test -e /home/jonathan/.config/systemd/user/claude-pull.service"
     )
-    for sibling in ["claude-marketplace-pull", "klaffat-pull"]:
+    for sibling in ["claude-marketplace-pull"]:
         unit = workstation.succeed(
             f"cat /home/jonathan/.config/systemd/user/{sibling}.service"
         )

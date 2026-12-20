@@ -105,7 +105,7 @@ fi
 pr_rc=0
 pr_feedback="$(timeout 600 rsi-pr-feedback --gh @ghApp@/bin/gh \
   --login jonathanmoregard \
-  --owner jonathanmoregard --owner klaffat \
+  --owner jonathanmoregard \
   --since "$(date -u -d '24 hours ago' +%Y-%m-%dT%H:%M:%SZ)")" || pr_rc=$?
 if [ "$pr_rc" -ne 0 ]; then
   if [ "$pr_rc" -ne 3 ]; then

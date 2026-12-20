@@ -8,7 +8,7 @@ key=@fixture@/app.pem
 log="$PWD/github-requests"
 : > "$log"
 python3 @fake_github_api_py@ @fixture@/app.pub.pem @port@ \
-  @openssl@/bin/openssl "$log" 456=jonathanmoregard 789=klaffat 999=stranger \
+  @openssl@/bin/openssl "$log" 456=jonathanmoregard 789=kestrel 999=stranger \
   458=jonathanmoregard:contents=read,metadata=read 459=jonathanmoregard:issues=write &
 for _ in $(seq 100); do
   curl -s -o /dev/null http://127.0.0.1:@port@/ && break
