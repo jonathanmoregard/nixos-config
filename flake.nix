@@ -154,7 +154,7 @@
     # checkout keeps deploying the rest of claude-config; this rev decides only
     # the packaged servers. Same bump rule: edit the rev, then `nix flake lock`.
     claude-config-src = {
-      url = "github:jonathanmoregard/claude-config/8d9f50b37564c44896034d7c02b307bec0bafc1f";
+      url = "github:jonathanmoregard/claude-config/295e6fabb84fcf04b43be1dbf1d9bd6eddafa6a9";
       flake = false;
     };
 
