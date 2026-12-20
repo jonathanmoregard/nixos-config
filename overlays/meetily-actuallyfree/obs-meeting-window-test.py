@@ -365,16 +365,27 @@ class XServer(unittest.TestCase):
     """Against the X server in DISPLAY (xvfb-run). It has no window manager,
     so the test sets the root's _NET_CLIENT_LIST itself, as one would."""
 
+    # One connection for the class: the X server resets when its last client
+    # disconnects, refusing whoever connects meanwhile, and requests on one
+    # connection are handled in order, so each test's cleanup lands before
+    # the next test reads.
+    @classmethod
+    def setUpClass(cls):
+        cls.d = display.Display()
+        cls.root = cls.d.screen().root
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.d.close()
+
     def setUp(self):
-        self.d = display.Display()
-        self.root = self.d.screen().root
         self.made = []
 
     def tearDown(self):
         for win in self.made:
             win.destroy()
         self.root.delete_property(self.d.intern_atom("_NET_CLIENT_LIST"))
-        self.d.close()
+        self.d.sync()
 
     def window(self, title=None, wm_name=None, wm_class=None):
         win = self.root.create_window(0, 0, 100, 100, 0, X.CopyFromParent)
