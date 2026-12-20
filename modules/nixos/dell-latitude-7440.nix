@@ -97,7 +97,9 @@
     # machine below is also built to stay correct with bursty delivery.
     environment.logSink = "SYSLOG";
     unitConfig.StartLimitBurst = 0;
-    serviceConfig.RestartSec = "5s";
+    # mkForce: upstream v4l2-relayd.nix now sets RestartSec = "1s" itself,
+    # and two plain definitions made dellan fail to evaluate.
+    serviceConfig.RestartSec = pkgs.lib.mkForce "5s";
     serviceConfig.ExecStartPost = [
       "-${pkgs.writeShellApplication {
         name = "v4l2-relayd-ipu6-prime";
