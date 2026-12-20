@@ -57,9 +57,10 @@ in
         command = "${pkgs.jobs-broker-mcp}/bin/jobs-broker-mcp";
         timeout = 600000;
       };
-      # The ARTL close-out review: git read in a bwrap jail, then the advisor
-      # claude run, outside the Bash sandbox (claude-config PR 153).
-      artl_broker = served "artl-broker" 2700000;
+      # The advisor's and the smoke tester's verdict tools. The commit-status
+      # hooks record what they submit and post the artl/smoke commit statuses.
+      # Replaces artl_broker (claude-config PR 153, never merged).
+      artl_verdict.command = "${pkgs.commit-status-mcp}/bin/commit-status-mcp";
       # Opens long text (commands, message drafts) in Xed as an unsaved
       # document.
       xed_draft.command = "${pkgs.xed-draft-mcp}/bin/xed-draft-mcp";
@@ -81,4 +82,9 @@ in
       "https://api.anthropic.com/v1/pages/mcp"
     ];
   };
+
+  # The commit-status hooks (claude-artl-record, claude-status-flush,
+  # claude-agent-dispatch): claude-config settings.json runs them from
+  # /run/current-system/sw/bin, and skips them while they are absent.
+  environment.systemPackages = [ pkgs.commit-status-mcp ];
 }

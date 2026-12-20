@@ -79,6 +79,23 @@ in
     '';
   });
 
+  # The artl_verdict MCP server plus the three hooks that witness it and post
+  # commit statuses (claude-config runtime/mcps/commit-status). The hooks are
+  # entry points of the same package, so they get bins beside the server's;
+  # settings.json runs them from /run/current-system/sw/bin. server.mts reads
+  # the verdict schema at ../../skills/... relative to itself, so the package
+  # ships it at that path.
+  commit-status-mcp = (mkTsMcp "commit-status").overrideAttrs (old: {
+    postInstall = (old.postInstall or "") + ''
+      install -Dm444 ${claude-config-src}/runtime/skills/advice-refine-test-loop/verdict-schema.json \
+        $out/skills/advice-refine-test-loop/verdict-schema.json
+      for entry in artl-record status-flush agent-dispatch; do
+        makeWrapper ${prev.nodejs_22}/bin/node $out/bin/claude-$entry \
+          --add-flags $out/share/commit-status-mcp/$entry.mts
+      done
+    '';
+  });
+
   research-agent-mcp = final.callPackage ./research-agent-mcp.nix {
     venv = researchAgentVenv;
     # The microvm shares drop this path's context. Under lazy trees
