@@ -67,17 +67,17 @@
     "claude-config-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1797764564,
-        "narHash": "sha256-UemHMaeEgX7iSA/ZixBpVevynKuEE+mbqmZD9LAqnNw=",
+        "lastModified": 1797766236,
+        "narHash": "sha256-cjuleL2k14pfxedXAQGQpx7e0CRFlcfYzwZPAOyT0Yc=",
         "owner": "jonathanmoregard",
         "repo": "claude-config",
-        "rev": "cea67784d439ea6c4da1ae7b23167c1fbf1ddf14",
+        "rev": "e247a0665c3956be6c85801ef16a3c29a36a522e",
         "type": "github"
       },
       "original": {
         "owner": "jonathanmoregard",
         "repo": "claude-config",
-        "rev": "cea67784d439ea6c4da1ae7b23167c1fbf1ddf14",
+        "rev": "e247a0665c3956be6c85801ef16a3c29a36a522e",
         "type": "github"
       }
     },
