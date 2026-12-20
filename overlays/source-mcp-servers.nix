@@ -1,7 +1,8 @@
-# MCP servers that used to run from a writable checkout through `uv run`,
-# built from pinned source inputs with uv2nix from each repo's own uv.lock.
-# Rationale (uv2nix, wheels, bump procedure): overlays/aggregator.nix.
-# Interpreters follow each repo's .python-version, which is what uv ran.
+# MCP servers built from pinned source inputs instead of run from a writable
+# checkout. Python ones with uv2nix from each repo's own uv.lock (rationale,
+# wheels, bump procedure: overlays/aggregator.nix; interpreters follow each
+# repo's .python-version, which is what uv ran). The TypeScript ones from
+# claude-config's runtime/mcps npm lock, below.
 { pyproject-nix, uv2nix, pyproject-build-systems, research-agent-src
 , claude-config-src }:
 final: prev:
@@ -34,50 +35,71 @@ let
     };
   };
 
-  # TypeScript servers on the official MCP SDK, each built from its own
-  # package-lock.json by the template the building-mcp-servers skill ships.
-  mkTsMcp = dir:
-    let src = "${claude-config-src}/runtime/mcps/${dir}"; in
-    import "${claude-config-src}/runtime/skills/building-mcp-servers/template/package.nix" {
-      pkgs = prev;
-      inherit src;
-      pname = "${dir}-mcp";
-      inherit (lib.importJSON "${src}/package.json") version;
+  # The TypeScript servers on the official MCP SDK: one npm package
+  # (runtime/mcps: package.json, package-lock.json, lib/ beside one directory
+  # per server), installed once. Node refuses to strip types under
+  # node_modules, so the tree lives in share/, laid out as runtime/ is: the
+  # servers open ../../scripts and ../../hooks relative to their server.mts.
+  mcpsSrc = "${claude-config-src}/runtime/mcps";
+  mcpsPackage = lib.importJSON "${mcpsSrc}/package.json";
+  mcpsLock = lib.importJSON "${mcpsSrc}/package-lock.json";
+  nodejs = prev.nodejs_22;
+  claude-mcps = prev.stdenv.mkDerivation {
+    pname = mcpsPackage.name;
+    inherit (mcpsPackage) version;
+    src = mcpsSrc;
+    # Dev dependencies (the compiler and its per-platform binaries) are
+    # never run here, so they are neither fetched nor installed.
+    npmDeps = prev.importNpmLock {
+      npmRoot = mcpsSrc;
+      package = removeAttrs mcpsPackage [ "devDependencies" ];
+      packageLock = mcpsLock // {
+        packages = lib.filterAttrs (_: p: !(p.dev or false))
+          (mcpsLock.packages // { "" = removeAttrs mcpsLock.packages."" [ "devDependencies" ]; });
+      };
     };
+    nativeBuildInputs = [ nodejs prev.importNpmLock.npmConfigHook ];
+    dontBuild = true;
+    installPhase = ''
+      runHook preInstall
+      root=$out/share/claude-config
+      mkdir -p $root/mcps
+      cp -r ./. $root/mcps/
+      install -Dm555 ${claude-config-src}/runtime/scripts/record-user-unit-failure \
+        $root/scripts/record-user-unit-failure
+      install -Dm444 ${claude-config-src}/runtime/scripts/agent-e2e/agent_e2e.py \
+        $root/scripts/agent-e2e/agent_e2e.py
+      install -Dm444 ${claude-config-src}/runtime/hooks/secret_redaction.py \
+        $root/hooks/secret_redaction.py
+      runHook postInstall
+    '';
+  };
+
+  # One wrapper per server, so a profile gets bin/<name> and not the tree.
+  mkTsMcp = name: dir: flags:
+    prev.runCommand name
+      {
+        nativeBuildInputs = [ prev.makeWrapper ];
+        passthru.tree = claude-mcps;
+        meta.mainProgram = name;
+      } ''
+      makeWrapper ${nodejs}/bin/node $out/bin/${name} \
+        --add-flags "${claude-mcps}/share/claude-config/mcps/${dir}/server.mts ${flags}"
+    '';
 in
 {
-  xed-draft-mcp = mkTsMcp "xed-draft";
-  flash-broker-mcp = mkTsMcp "flash-broker";
-  smarthome-ssh-mcp = mkTsMcp "smarthome-ssh";
-  git-broker-mcp = mkTsMcp "git-broker";
-  # Not an MCP server, but packaged the same way: the debounce proxy.
-  egress-sink =
-    let src = "${claude-config-src}/runtime/egress-sink"; in
-    import "${claude-config-src}/runtime/skills/building-mcp-servers/template/package.nix" {
-      pkgs = prev;
-      inherit src;
-      pname = "egress-sink";
-      inherit (lib.importJSON "${src}/package.json") version;
-    };
-  # ExecStopPost runs the failure recorder from ../../scripts relative to
-  # server.mts, so the package ships it at that path.
-  jobs-broker-mcp = (mkTsMcp "jobs-broker").overrideAttrs (old: {
-    postInstall = (old.postInstall or "") + ''
-      install -Dm555 ${claude-config-src}/runtime/scripts/record-user-unit-failure \
-        $out/scripts/record-user-unit-failure
-    '';
-  });
-  # The broker runs its post-campaign scrub from ../../scripts/agent-e2e
-  # relative to server.mts, and the scrub loads its redaction client from
-  # ../../hooks relative to itself, so the package ships both at those paths.
-  agent-e2e-broker-mcp = (mkTsMcp "agent-e2e-broker").overrideAttrs (old: {
-    postInstall = (old.postInstall or "") + ''
-      install -Dm444 ${claude-config-src}/runtime/scripts/agent-e2e/agent_e2e.py \
-        $out/scripts/agent-e2e/agent_e2e.py
-      install -Dm444 ${claude-config-src}/runtime/hooks/secret_redaction.py \
-        $out/hooks/secret_redaction.py
-    '';
-  });
+  inherit claude-mcps;
+  xed-draft-mcp = mkTsMcp "xed-draft-mcp" "xed-draft" "";
+  flash-broker-mcp = mkTsMcp "flash-broker-mcp" "flash-broker" "";
+  smarthome-ssh-mcp = mkTsMcp "smarthome-ssh-mcp" "smarthome-ssh" "";
+  git-broker-mcp = mkTsMcp "git-broker-mcp" "git-broker" "";
+  jobs-broker-mcp = mkTsMcp "jobs-broker-mcp" "jobs-broker" "";
+  agent-e2e-broker-mcp = mkTsMcp "agent-e2e-broker-mcp" "agent-e2e-broker" "";
+  github-mux-mcp = mkTsMcp "github-mux-mcp" "github-mux" "";
+  # config.json ships in the tree and names the child binary and the excluded
+  # tools; server.mts requires --config.
+  github-mux = mkTsMcp "github-mux" "github-mux"
+    "--config ${claude-mcps}/share/claude-config/mcps/github-mux/config.json";
 
   research-agent-mcp = final.callPackage ./research-agent-mcp.nix {
     venv = researchAgentVenv;
@@ -86,17 +108,4 @@ in
     # placeholder; a derivation's output path is real under any evaluator.
     src = prev.runCommand "research-agent-src" { } "cp -r ${research-agent-src} $out";
   };
-
-  # config.json ships inside the package and names the child binary and
-  # the excluded tools; server.mts requires --config.
-  github-mux =
-    let mux = mkTsMcp "github-mux"; in
-    prev.runCommand "github-mux"
-      {
-        nativeBuildInputs = [ prev.makeWrapper ];
-        passthru.mcp = mux;
-      } ''
-      makeWrapper ${mux}/bin/github-mux-mcp $out/bin/github-mux \
-        --add-flags "--config ${mux}/share/github-mux-mcp/config.json"
-    '';
 }

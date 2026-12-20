@@ -2523,20 +2523,6 @@ in
 
     workstation.succeed("modprobe -r dummy_hcd")
 
-    # egress-sink (home/egress-sink.nix): the packaged TS proxy resolves its
-    # node_modules, listens on 127.0.0.1:9464 and routes: a non-sink path and
-    # an unregistered slug both get the proxy's own 404, never a forward.
-    workstation.wait_for_unit("egress-sink.service", "jonathan")
-    workstation.wait_until_succeeds(
-        "curl -s -o /tmp/es-root -w '%{http_code}' http://127.0.0.1:9464/ | grep -qx 404",
-        timeout=60,
-    )
-    workstation.succeed("grep -q 'not a sink path' /tmp/es-root")
-    workstation.succeed(
-        "curl -s -o /tmp/es-slug -w '%{http_code}' http://127.0.0.1:9464/s/nope/x | grep -qx 404"
-    )
-    workstation.succeed("grep -q 'no sink registered' /tmp/es-slug")
-
     # corne-miss-beep (home/corne-miss-beep.nix): with no Corne attached the
     # user service waits and rescans instead of crash-looping, and the
     # listener plays its sound for a miss report ('Q' 'M' 0x01) and for
@@ -4772,6 +4758,20 @@ in
     )
     workstation.wait_until_succeeds("pgrep -u github-app -f bin/github-mcp-server", timeout=30)
     workstation.fail("pgrep -u jonathan -f bin/github-mcp-server")
+    # The registered `github` server (claude-mcp-servers.nix) is the packaged
+    # TS mux with the config it ships: it relays that wrapper's tools, with
+    # the config's exclusions applied.
+    mux_out = workstation.succeed(
+        "su - jonathan -c '(cat ${mcpToolsListJsonl}; sleep 10) | timeout 60 ${pkgs.github-mux}/bin/github-mux'"
+    )
+    mux_tools = [
+        tool["name"]
+        for line in mux_out.splitlines() if line.strip()
+        for msg in [_broker_json.loads(line)] if msg.get("id") == 2
+        for tool in msg["result"]["tools"]
+    ]
+    assert "list_pull_requests" in mux_tools, mux_out
+    assert "merge_pull_request" not in mux_tools, "excluded tool offered: " + str(mux_tools)
     # Only the policy flags cross the socket: one that would point the
     # key-holding server elsewhere is refused before it starts.
     _, refused_out = workstation.execute(

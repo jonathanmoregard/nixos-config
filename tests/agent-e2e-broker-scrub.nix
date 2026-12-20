@@ -8,5 +8,5 @@
 pkgs.runCommand "agent-e2e-broker-scrub" {
   nativeBuildInputs = [ pkgs.python3 pkgs.secret-redact ];
 } (import ../lib/script.nix ./agent-e2e-broker-scrub.sh {
-  broker = pkgs.agent-e2e-broker-mcp;
+  server_dir = "${pkgs.agent-e2e-broker-mcp.tree}/share/claude-config/mcps/agent-e2e-broker";
 })

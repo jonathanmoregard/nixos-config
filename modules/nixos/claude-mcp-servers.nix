@@ -66,7 +66,10 @@ in
       # Flashes the Corne keyboard from a hex the session compiled in its
       # sandbox, which has no /dev/ttyACM*. Starts a hardened systemd user
       # unit and returns at once; the user presses reset on each half.
-      flash_broker.command = "${pkgs.flash-broker-mcp}/bin/flash-broker-mcp";
+      flash_broker = {
+        command = "${pkgs.flash-broker-mcp}/bin/flash-broker-mcp";
+        timeout = 120000;
+      };
     };
 
     extraAllowedCommands = [

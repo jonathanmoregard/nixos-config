@@ -149,12 +149,12 @@
       url = "github:jonathanmoregard/research-agent/6bd53594e05b78a491964ec58fda6a692aba6eb6";
       flake = false;
     };
-    # The claude-config MCP servers built as Nix packages (overlays/
-    # source-mcp-servers.nix), each from its own package-lock.json. The served
+    # The claude-config MCP servers built as one Nix package (overlays/
+    # source-mcp-servers.nix) from runtime/mcps/package-lock.json. The served
     # checkout keeps deploying the rest of claude-config; this rev decides only
-    # the packaged servers.
+    # the packaged servers. Same bump rule: edit the rev, then `nix flake lock`.
     claude-config-src = {
-      url = "github:jonathanmoregard/claude-config/85f0028a5fd4fa1c1f7fefb3355111a18e15e9bb";
+      url = "github:jonathanmoregard/claude-config/8d9f50b37564c44896034d7c02b307bec0bafc1f";
       flake = false;
     };
 
