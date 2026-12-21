@@ -280,6 +280,13 @@ jobs:
         run: nix build .#checks.x86_64-linux.github-app-mint -L
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.github-app-mcp -L
+      # Packaged TypeScript MCP servers: the e2e broker's credential scrub
+      # (tests/agent-e2e-broker-scrub.nix) and every claude-mcps wrapper
+      # answering initialize + tools/list (mcp-wrappers-start). Seconds each.
+      - if: needs.preflight.outputs.risk != 'TRIVIAL'
+        run: nix build .#checks.x86_64-linux.agent-e2e-broker-scrub -L
+      - if: needs.preflight.outputs.risk != 'TRIVIAL'
+        run: nix build .#checks.x86_64-linux.mcp-wrappers-start -L
       # cache-publisher gate contracts (tests/cache-publisher/test_publisher.py
       # via the cache-publisher-unit runCommand): the visibility, lock-audit,
       # derivation-provenance and queue-transition decisions that keep a
