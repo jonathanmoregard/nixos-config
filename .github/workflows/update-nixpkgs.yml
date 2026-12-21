@@ -1,0 +1,125 @@
+# .github/workflows/update-nixpkgs.yml
+#
+# Daily nixpkgs bump, hands-off. Keeps every nixpkgs app current; for
+# Signal Desktop that matters most, because a Signal build hard-expires
+# 90 days after it is cut and then refuses to connect. A daily bump keeps
+# it far inside that window, so the old runway-measuring update-signal.yml
+# is gone. Its one irreplaceable part stays as this job's last step: it
+# measures the Signal locked on main and turns the run red when fewer
+# than 14 days remain, which is the case no bump can fix (nixpkgs has
+# nothing newer, or the bump PRs keep failing CI).
+#
+# home-manager and microvm move with nixpkgs: both `follows` it and both
+# break evaluation when left behind (see the 2026-08 bump).
+#
+# Uses DeterminateSystems/update-flake-lock, the community-standard
+# action, with the auto-update GitHub App's token: events made with
+# GITHUB_TOKEN start no workflow run, so CI would never run on the PR,
+# and this repo does not let Actions open PRs at all. The PR carries the
+# `auto-update` label and merges itself once the required CI passes
+# (decision 2026-12-21); the main ruleset exempts the App from review,
+# never from CI. A bump that breaks CI stays open, and the next day's run
+# refreshes the same branch.
+name: update-nixpkgs
+
+on:
+  schedule:
+    # 05:23 UTC daily. Off-the-hour to dodge the cron stampede on :00.
+    - cron: '23 5 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: update-nixpkgs
+  cancel-in-progress: true
+
+jobs:
+  update:
+    if: github.repository == 'jonathanmoregard/nixos-config'
+    runs-on: ubuntu-latest
+    # The App's secrets live here; the environment admits main only.
+    environment: auto-update
+    permissions:
+      contents: read  # GITHUB_TOKEN only reads; the branch and PR use the App token
+    steps:
+      - name: Generate App installation token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.AUTO_UPDATE_APP_ID }}
+          private-key: ${{ secrets.AUTO_UPDATE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: DeterminateSystems/determinate-nix-action@7c4cc317e802185875512bfcb68259257279d767 # v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          extra-conf: |
+            access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+
+      - name: Bump nixpkgs and open or refresh the PR
+        id: update
+        uses: DeterminateSystems/update-flake-lock@da03c0f078bc4b2c37ee4f7e072d34bf8f188bb3 # v29
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          inputs: nixpkgs home-manager microvm
+          branch: bot/update-nixpkgs
+          pr-title: "flake: daily nixpkgs bump"
+          pr-labels: |
+            auto-update
+          commit-msg: |
+            flake: daily nixpkgs bump (nixpkgs, home-manager, microvm)
+
+            Automated by .github/workflows/update-nixpkgs.yml.
+
+            Pre-push checklist:
+            - Type: pure-data
+            - Justification: flake.lock pin bump, no Nix code changed
+          pr-body: |
+            Automated by `.github/workflows/update-nixpkgs.yml`: daily bump of `nixpkgs` and the `home-manager` and `microvm` inputs that follow it.
+
+            Merges itself once the required CI passes. If it stays open, CI is red: look there.
+
+            ```
+            {{ env.GIT_COMMIT_MESSAGE }}
+            ```
+
+      - name: Merge once CI passes
+        if: steps.update.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR: ${{ steps.update.outputs.pull-request-number }}
+        run: gh pr merge "$PR" --auto --squash -R "$GITHUB_REPOSITORY"
+
+      # Same agenix-rekey prewarm as ci.yml: check-signal-expiry evaluates
+      # nixosConfigurations.<host>.pkgs, which reaches the per-host rekeyed
+      # dirs through builtins.path.
+      - name: Prewarm rekeyed secret dirs
+        if: always()
+        run: |
+          shopt -s nullglob
+          for dir in secrets/rekeyed/*/; do
+            nix store add-path "${dir%/}"
+          done
+
+      # Measured on main (the checkout; update-flake-lock committed its bump
+      # to the bot branch), i.e. the Signal that is deployed now.
+      - name: Fail when the deployed Signal is about to expire
+        if: always()
+        run: |
+          set -euo pipefail
+          git checkout -q main -- flake.lock
+          out="$(nix run .#check-signal-expiry)"
+          echo "$out"
+          days_left="$(echo "$out" | grep '^days_left=' | cut -d= -f2)"
+          version="$(echo "$out" | grep '^version=' | cut -d= -f2)"
+          if [ "$days_left" -lt 14 ]; then
+            echo "::error::signal-desktop ${version} on main has ${days_left} days before its build expires; the daily bump has not replaced it"
+            exit 1
+          fi
