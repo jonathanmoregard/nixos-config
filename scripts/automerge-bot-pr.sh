@@ -16,7 +16,13 @@ pr="$1"
 repo="${GITHUB_REPOSITORY:?}"
 stale_days="${STALE_DAYS:-3}"
 
-head="$(gh pr view "$pr" -R "$repo" --json headRefName --jq .headRefName)"
+# Rulesets match by branch name only, so a fork's bot/* head would pass the
+# ruleset check while its owner can push to it.
+read -r head cross < <(gh pr view "$pr" -R "$repo" --json headRefName,isCrossRepository --jq '"\(.headRefName) \(.isCrossRepository)"')
+if [[ "$cross" != false ]]; then
+  echo "::error::refusing auto-merge: PR #$pr comes from another repository"
+  exit 1
+fi
 if [[ "$head" != bot/* ]]; then
   echo "::error::refusing auto-merge: PR #$pr is not on a bot/ branch"
   exit 1

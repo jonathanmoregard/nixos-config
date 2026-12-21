@@ -715,6 +715,12 @@
           pkgs = pkgsLinux;
           checkScript = pkgsLinux.signal-expiry-check;
         };
+        # The updater workflows' merge step (scripts/automerge-bot-pr.sh):
+        # each refusal and the stale-PR alarm, against a stubbed gh.
+        automerge-bot-pr = import ./tests/automerge-bot-pr.nix {
+          pkgs = pkgsLinux;
+          mergeScript = ./scripts/automerge-bot-pr.sh;
+        };
       };
 
     # Feature-VM flake apps — a disposable copy of a workstation host

@@ -208,6 +208,11 @@ jobs:
       # silent misparse would go blind at expiry. Tiny runCommand — seconds.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.signal-expiry -L
+      # The updater workflows' merge step refuses non-bot, fork and
+      # unprotected heads, and fails the run on a stale bump PR
+      # (tests/automerge-bot-pr.nix). Tiny runCommand — seconds.
+      - if: needs.preflight.outputs.risk != 'TRIVIAL'
+        run: nix build .#checks.x86_64-linux.automerge-bot-pr -L
       # secret-redact contract (tests/secret-redact.nix): the built CLI
       # with its pinned gitleaks — every gitleaks quirk it handles, every
       # fail-closed exit, and the redaction the ~/.claude output hooks and
