@@ -43,20 +43,6 @@ in
   # builds.
   hardware.tuxedo-drivers.enable = lib.mkForce false;
 
-  # Do not autostart Meetily (home/meetily.nix) in a guest. autoLogin reaches
-  # graphical-session.target, which pulls it in, and it needs a mic, a GPU and
-  # a real X session; its end-to-end check is `nix run .#meetily-actuallyfree-smoke`.
-  # This lives here rather than in tests/lib/common.nix's `node` because
-  # tests/microvm.nix imports THIS file directly and would otherwise keep the
-  # autostart.
-  # The guest also gets a stub package: the real one is a ~40 min source
-  # build, and PR lanes cannot fetch a changed one from the cache, so every
-  # full-host lane would build it in parallel.
-  home-manager.users.jonathan.systemd.user.services.meetily.Install.WantedBy =
-    lib.mkForce [ ];
-  home-manager.users.jonathan.meetily.package =
-    pkgs.writeShellScriptBin "meetily" "exit 0";
-
   # The NixOS test framework turns the manual off for every node
   # (nixos/lib/testing/nixos-test-base.nix, "no-manual"), so
   # system.build.manual does not exist, and modules/nixos/offline-ai.nix
