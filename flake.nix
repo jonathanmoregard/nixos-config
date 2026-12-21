@@ -241,11 +241,6 @@
         # copied '&' or '<' reached Pango unescaped. See
         # overlays/cinnamon-tooltip-markup.nix.
         (import ./overlays/cinnamon-tooltip-markup.nix)
-        # `pkgs.meetily-actuallyfree` — local meeting transcription with
-        # speaker labels, built from source with Linux meeting detection and
-        # an echo-cancelled mic. Started at login by home/meetily.nix. See
-        # overlays/meetily-actuallyfree.nix.
-        (import ./overlays/meetily-actuallyfree.nix)
         # Native Codex CLI package with prebuilt store paths from the
         # codex-cli Cachix cache.
         codex-cli-nix.overlays.default
@@ -492,6 +487,20 @@
           deployedExecStart = primaryConfig
             .home-manager.users.jonathan
             .systemd.user.services.appimage-cache-prune.Service.ExecStart;
+        };
+        # Not a VM lane: contract harness for Beeper's launcher
+        # (home/beeper-launcher.nix) on a stand-in image: icon refresh after
+        # a self-update, a failed extraction never blocking the start, and
+        # the libraries handed to nix-ld. Cheap runCommand; seconds.
+        beeper-launch = import ./tests/beeper-launch.nix {
+          pkgs = pkgsLinux;
+          launcher = import ./home/beeper-launcher.nix { pkgs = pkgsLinux; };
+          deployedMenu = primaryConfig
+            .home-manager.users.jonathan
+            .xdg.dataFile."applications/Beeper.desktop".source;
+          deployedAutostart = primaryConfig
+            .home-manager.users.jonathan
+            .home.file.".config/autostart/beeper.desktop".text;
         };
         # Not a VM lane: runtime-invocation harness for the kitty
         # session save/restore scripts (home/kitty.nix) — single-line
@@ -771,11 +780,6 @@
       check-signal-expiry = pkgsLinux.signal-expiry-check;
       add-secret = import ./home/add-secret.nix { pkgs = pkgsLinux; };
       inherit (pkgsLinux) mcp-server-reddit ha-mcp-unwrapped github-mux;
-      # `nix run .#meetily-actuallyfree-smoke` — Meetily end-to-end check
-      # (detection → consent prompt → recording) in a throwaway profile.
-      # `nix run .#meetily-obs-hook-test` — the OBS video hook, case by case,
-      # against a real OBS in throwaway profiles.
-      inherit (pkgsLinux) meetily-actuallyfree meetily-actuallyfree-smoke meetily-obs-hook-test;
       # `nix run .#security-static [-- --self-test]` — fast offline security
       # scanners, pinned via flake.lock. CI job `security-static`.
       security-static = pkgsLinux.writeShellApplication {
