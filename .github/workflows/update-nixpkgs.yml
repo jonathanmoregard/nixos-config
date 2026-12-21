@@ -96,7 +96,16 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR: ${{ steps.update.outputs.pull-request-number }}
-        run: gh pr merge "$PR" --auto --squash -R "$GITHUB_REPOSITORY"
+        # Auto-merge (which skips review for this App) only on a bot/*
+        # branch: the 'bot branches' ruleset lets nobody else push there.
+        run: |
+          set -euo pipefail
+          head="$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefName --jq .headRefName)"
+          if [[ "$head" != bot/* ]]; then
+            echo "::error::refusing auto-merge: PR #$PR is not on a bot/ branch"
+            exit 1
+          fi
+          gh pr merge "$PR" --auto --squash -R "$GITHUB_REPOSITORY"
 
       # Same agenix-rekey prewarm as ci.yml: check-signal-expiry evaluates
       # nixosConfigurations.<host>.pkgs, which reaches the per-host rekeyed
