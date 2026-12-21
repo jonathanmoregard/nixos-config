@@ -3,24 +3,24 @@
 # Daily nixpkgs bump, hands-off. Keeps every nixpkgs app current; for
 # Signal Desktop that matters most, because a Signal build hard-expires
 # 90 days after it is cut and then refuses to connect. A daily bump keeps
-# it far inside that window, so the old runway-measuring update-signal.yml
-# is gone. Its one irreplaceable part stays as this job's last step: it
-# measures the Signal locked on main and turns the run red when fewer
-# than 14 days remain, which is the case no bump can fix (nixpkgs has
-# nothing newer, or the bump PRs keep failing CI).
+# it far inside that window. The job's last step measures the Signal
+# locked on main and turns the run red when fewer than 14 days remain,
+# the case no bump can fix (nixpkgs has nothing newer, or the bump PRs
+# keep failing CI).
 #
 # home-manager and microvm move with nixpkgs: both `follows` it and both
-# break evaluation when left behind (see the 2026-08 bump).
+# break evaluation when left behind.
 #
 # Uses DeterminateSystems/update-flake-lock, the community-standard
 # action, with a dedicated updater GitHub App's token (UPDATER_APP_*,
 # used by nothing else): events made with GITHUB_TOKEN start no workflow
 # run, so CI would never run on the PR, and this repo does not let Actions
 # open PRs at all. The PR carries the `auto-update` label and merges itself
-# once the required CI passes (decision 2026-12-21). The rulesets are
+# once the required CI passes. The rulesets are
 # described in update-claude-desktop.yml: required CI has no bypass, only
 # that App skips review, and only that App may push to bot/*. A bump that
-# breaks CI stays open, and the next day's run refreshes the same branch.
+# breaks CI stays open, the next day's run refreshes the same branch, and
+# after three days the run fails (scripts/automerge-bot-pr.sh).
 name: update-nixpkgs
 
 on:
@@ -96,16 +96,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR: ${{ steps.update.outputs.pull-request-number }}
-        # Auto-merge (which skips review for this App) only on a bot/*
-        # branch: the 'bot branches' ruleset lets nobody else push there.
-        run: |
-          set -euo pipefail
-          head="$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefName --jq .headRefName)"
-          if [[ "$head" != bot/* ]]; then
-            echo "::error::refusing auto-merge: PR #$PR is not on a bot/ branch"
-            exit 1
-          fi
-          gh pr merge "$PR" --auto --squash -R "$GITHUB_REPOSITORY"
+        run: scripts/automerge-bot-pr.sh "$PR"
 
       # Same agenix-rekey prewarm as ci.yml: check-signal-expiry evaluates
       # nixosConfigurations.<host>.pkgs, which reaches the per-host rekeyed

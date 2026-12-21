@@ -4,8 +4,7 @@
 # `claude-desktop` flake input (aaddrick/claude-desktop-debian), which
 # repackages Anthropic's official Linux .deb (fetched by hash from
 # downloads.claude.ai). flake.nix pins that input to one of aaddrick's
-# RELEASE TAGS, not to `main`, so only deliberate releases reach the host
-# (decision 2026-12-21).
+# RELEASE TAGS, not to `main`, so only deliberate releases reach the host.
 #
 # Daily: read aaddrick's latest release; when its tag differs from the
 # pinned one, move the pin, build the new package, and open (or refresh)
@@ -159,13 +158,4 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           PR: ${{ steps.pr.outputs.pull-request-number }}
-        # Auto-merge (which skips review for this App) only on a bot/*
-        # branch: the 'bot branches' ruleset lets nobody else push there.
-        run: |
-          set -euo pipefail
-          head="$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json headRefName --jq .headRefName)"
-          if [[ "$head" != bot/* ]]; then
-            echo "::error::refusing auto-merge: PR #$PR is not on a bot/ branch"
-            exit 1
-          fi
-          gh pr merge "$PR" --auto --squash -R "$GITHUB_REPOSITORY"
+        run: scripts/automerge-bot-pr.sh "$PR"
