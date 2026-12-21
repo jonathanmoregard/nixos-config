@@ -60,19 +60,7 @@ in
     X-GNOME-Autostart-enabled=true
   '';
 
-  # Beeper autostart. Beeper installs and updates itself as an AppImage at this
-  # version-less path (CLAUDE.md, "Known gaps / manual steps"), but its own
-  # open-at-login setting does nothing on Linux, so the entry lives here.
-  # TryExec skips it until the AppImage is there.
-  home.file.".config/autostart/beeper.desktop".text = ''
-    [Desktop Entry]
-    Type=Application
-    Name=Beeper
-    Exec=${config.home.homeDirectory}/.local/share/beeper/Beeper.AppImage
-    TryExec=${config.home.homeDirectory}/.local/share/beeper/Beeper.AppImage
-    Hidden=false
-    X-GNOME-Autostart-enabled=true
-  '';
+  # Beeper's autostart entry is in home/beeper.nix, beside its launcher.
 
   # CopyQ clipboard manager autostart — without a clipboard manager,
   # gnome-screenshot --clipboard (Print / Shift+Print bindings below)

@@ -490,6 +490,20 @@
             .home-manager.users.jonathan
             .systemd.user.services.appimage-cache-prune.Service.ExecStart;
         };
+        # Not a VM lane: contract harness for Beeper's launcher
+        # (home/beeper-launcher.nix) on a stand-in image: icon refresh after
+        # a self-update, a failed extraction never blocking the start, and
+        # the libraries handed to nix-ld. Cheap runCommand; seconds.
+        beeper-launch = import ./tests/beeper-launch.nix {
+          pkgs = pkgsLinux;
+          launcher = import ./home/beeper-launcher.nix { pkgs = pkgsLinux; };
+          deployedMenu = primaryConfig
+            .home-manager.users.jonathan
+            .xdg.dataFile."applications/Beeper.desktop".source;
+          deployedAutostart = primaryConfig
+            .home-manager.users.jonathan
+            .home.file.".config/autostart/beeper.desktop".text;
+        };
         # Not a VM lane: runtime-invocation harness for the kitty
         # session save/restore scripts (home/kitty.nix) — single-line
         # session stub, pane-0 notice delivery, grid dispatch against

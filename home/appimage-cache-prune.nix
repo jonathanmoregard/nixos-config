@@ -1,6 +1,6 @@
 { pkgs, ... }:
 # At login, remove appimage-run extractions that a self-updated AppImage
-# (Wispr Flow, Beeper; modules/nixos/laptop.nix) left behind. The keep and
+# (Wispr Flow; modules/nixos/laptop.nix) left behind. The keep and
 # remove rules are in home/appimage-cache-prune.sh.
 let
   pruneScript = import ./appimage-cache-prune-script.nix { inherit pkgs; };

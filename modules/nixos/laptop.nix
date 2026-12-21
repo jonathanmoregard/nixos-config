@@ -25,9 +25,11 @@
   programs.nix-ld.enable = true;
 
   # appimage-run behind binfmt, so a vendor AppImage runs when executed.
-  # Wispr Flow and Beeper install and update themselves as AppImages in the
-  # home directory, by choice, not as packages in this flake; Wispr's
-  # installer refuses to start the app until this handler is registered.
+  # Wispr Flow installs and updates itself as an AppImage in the home
+  # directory, by choice, not as a package in this flake; its installer
+  # refuses to start the app until this handler is registered. Beeper does
+  # the same, but its AppImage lacks the magic bytes the handler matches, so
+  # it runs through its own launcher (home/beeper.nix).
   programs.appimage = {
     enable = true;
     binfmt = true;
