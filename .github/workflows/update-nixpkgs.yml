@@ -13,13 +13,14 @@
 # break evaluation when left behind (see the 2026-08 bump).
 #
 # Uses DeterminateSystems/update-flake-lock, the community-standard
-# action, with the auto-update GitHub App's token: events made with
-# GITHUB_TOKEN start no workflow run, so CI would never run on the PR,
-# and this repo does not let Actions open PRs at all. The PR carries the
-# `auto-update` label and merges itself once the required CI passes
-# (decision 2026-12-21); the main ruleset exempts the App from review,
-# never from CI. A bump that breaks CI stays open, and the next day's run
-# refreshes the same branch.
+# action, with a dedicated updater GitHub App's token (UPDATER_APP_*,
+# used by nothing else): events made with GITHUB_TOKEN start no workflow
+# run, so CI would never run on the PR, and this repo does not let Actions
+# open PRs at all. The PR carries the `auto-update` label and merges itself
+# once the required CI passes (decision 2026-12-21). The rulesets are
+# described in update-claude-desktop.yml: required CI has no bypass, only
+# that App skips review, and only that App may push to bot/*. A bump that
+# breaks CI stays open, and the next day's run refreshes the same branch.
 name: update-nixpkgs
 
 on:
@@ -47,8 +48,8 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          app-id: ${{ secrets.AUTO_UPDATE_APP_ID }}
-          private-key: ${{ secrets.AUTO_UPDATE_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.UPDATER_APP_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
 
@@ -84,7 +85,7 @@ jobs:
           pr-body: |
             Automated by `.github/workflows/update-nixpkgs.yml`: daily bump of `nixpkgs` and the `home-manager` and `microvm` inputs that follow it.
 
-            Merges itself once the required CI passes. If it stays open, CI is red: look there.
+            Merges itself once the required CI passes. If it stays open, look at its checks first, then its merge state.
 
             ```
             {{ env.GIT_COMMIT_MESSAGE }}

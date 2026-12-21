@@ -10,14 +10,17 @@
 # Daily: read aaddrick's latest release; when its tag differs from the
 # pinned one, move the pin, build the new package, and open (or refresh)
 # one PR that merges itself once the required CI passes. The owner
-# trusts this vendor channel, so no human review is asked for; the main
-# ruleset exempts the auto-update App from review, never from CI.
+# trusts this vendor channel, so no human review is asked for.
 #
-# The PR is made with the auto-update GitHub App's token (as in
-# auto-update-prs.yml), not GITHUB_TOKEN: events made with GITHUB_TOKEN
-# start no workflow run, so CI would never run on it, and this repo does
-# not let Actions open PRs at all. Every bot PR carries the `auto-update`
-# label, so one GitHub filter lists any that are stuck.
+# The PR is made with a dedicated updater GitHub App's token
+# (UPDATER_APP_*, used by nothing else), not GITHUB_TOKEN: events made
+# with GITHUB_TOKEN start no workflow run, so CI would never run on it,
+# and this repo does not let Actions open PRs at all. Three rulesets make
+# the exemption narrow: 'main' (required CI) has no bypass; 'main: owner
+# review' exempts only that App from review; 'bot branches' lets only that
+# App push to bot/*, so nobody can slip a commit into a PR it will merge.
+# Every bot PR carries the `auto-update` label, so one GitHub filter lists
+# any that are stuck.
 #
 # After merge, nixos-auto-deploy installs it; the app picks the new
 # version up on its next start.
@@ -53,8 +56,8 @@ jobs:
         id: app-token
         uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
         with:
-          app-id: ${{ secrets.AUTO_UPDATE_APP_ID }}
-          private-key: ${{ secrets.AUTO_UPDATE_APP_PRIVATE_KEY }}
+          app-id: ${{ secrets.UPDATER_APP_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
 
@@ -144,7 +147,7 @@ jobs:
 
             Moves the `claude-desktop` input to aaddrick/claude-desktop-debian's latest release, `${{ steps.pin.outputs.tag }}` (Claude Desktop `${{ steps.pin.outputs.version }}`). The job built the package before opening this PR.
 
-            Merges itself once the required CI passes. If it stays open, CI is red: look there.
+            Merges itself once the required CI passes. If it stays open, look at its checks first, then its merge state.
 
       - name: Merge once CI passes
         if: steps.pr.outputs.pull-request-number != ''
