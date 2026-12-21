@@ -491,6 +491,7 @@ in
     ./worktree-sweep.nix
     ./cargo-target-sweep.nix
     ./appimage-cache-prune.nix
+    ./beeper.nix
     ./router-services.nix
     ./claude-services.nix
     ./ai-client-config-sync.nix

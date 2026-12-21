@@ -294,6 +294,15 @@ jobs:
       # machine, this proves the decisions that lane cannot see.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.cache-publisher-unit -L
+      # Beeper launcher contract (tests/beeper-launch.nix), on a stand-in
+      # image: the FHS library dir first on NIX_LD_LIBRARY_PATH with
+      # libglib, libstdc++ and libgcc_s in it, an icon refresh that never
+      # blocks the start, and both deployed entries running the tested
+      # launcher. Beeper's AppImage lacks the magic bytes appimage-run
+      # needs, so a broken launcher means Beeper never starts, and eval
+      # alone cannot see it. Boots nothing, seconds.
+      - if: needs.preflight.outputs.risk != 'TRIVIAL'
+        run: nix build .#checks.x86_64-linux.beeper-launch -L
 
   docs:
     # Validate that every `nix run .#<attr>` reference in this repo's
