@@ -1,0 +1,151 @@
+# .github/workflows/update-claude-desktop.yml
+#
+# Keeps Claude Desktop current. The app comes from the `claude-desktop`
+# flake input (aaddrick/claude-desktop-debian, see flake.nix), which only
+# moves when flake.lock is bumped, so without this job the installed app
+# falls behind Anthropic's releases until someone notices.
+#
+# Daily: bump that one input, and open (or refresh) a PR only when the
+# Claude Desktop VERSION changes. A new upstream commit that leaves the
+# version alone (packaging, CI) is discarded, so this does not generate
+# churn. Only `claude-desktop` and its own transitive nodes move; nixpkgs
+# is untouched (the input `follows` ours).
+#
+# After merge, nixos-auto-deploy installs it; the app picks the new
+# version up on its next start.
+#
+# The PR is closed and reopened after opening: PRs opened with the
+# workflow-default GITHUB_TOKEN don't fire `pull_request` events on the
+# initial open, and ci.yml subscribes to `reopened`.
+name: update-claude-desktop
+
+on:
+  schedule:
+    # 04:41 UTC daily. Off-the-hour to dodge the cron stampede on :00.
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+# Least privilege: nothing at workflow level; the one job below gets
+# exactly what it uses.
+permissions: {}
+
+env:
+  NIX_CONFIG: |
+    access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+
+concurrency:
+  group: update-claude-desktop
+  cancel-in-progress: true
+
+jobs:
+  update:
+    if: github.repository == 'jonathanmoregard/nixos-config'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write       # push the bot/* bump branch
+      pull-requests: write  # open / close+reopen the bump PR
+    steps:
+      # Credentials persist on purpose: a later step pushes the bot/* bump branch.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2 # zizmor: ignore[artipacked]
+        with:
+          fetch-depth: 0
+
+      - uses: DeterminateSystems/determinate-nix-action@7c4cc317e802185875512bfcb68259257279d767 # v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          extra-conf: |
+            access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+
+      # Same agenix-rekey prewarm as update-signal.yml: evaluating
+      # nixosConfigurations.<host>.pkgs reaches the per-host rekeyed dirs
+      # through builtins.path, which a fresh runner has not materialised.
+      - name: Prewarm rekeyed secret dirs
+        run: |
+          shopt -s nullglob
+          for dir in secrets/rekeyed/*/; do
+            nix store add-path "${dir%/}"
+          done
+
+      - name: Bump claude-desktop and compare versions
+        id: bump
+        run: |
+          set -euo pipefail
+          version() {
+            nix eval --raw .#nixosConfigurations.tuxedo.pkgs.claude-desktop.version
+          }
+          old="$(version)"
+          nix flake update claude-desktop
+          if git diff --quiet -- flake.lock; then
+            echo "update-claude-desktop: input already at latest ($old)"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          new="$(version)"
+          if [ "$new" = "$old" ]; then
+            echo "update-claude-desktop: upstream moved but the app is still $old; discarding"
+            git checkout -- flake.lock
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "update-claude-desktop: $old -> $new"
+          {
+            echo "changed=true"
+            echo "old=$old"
+            echo "new=$new"
+          } >> "$GITHUB_OUTPUT"
+
+      # Builds what the PR would deploy, so a bump that no longer builds
+      # fails here, loudly, instead of opening a PR that cannot go green.
+      - name: Build the new Claude Desktop
+        if: steps.bump.outputs.changed == 'true'
+        run: nix build --no-link -L .#nixosConfigurations.tuxedo.pkgs.claude-desktop
+
+      - name: Push branch and open or refresh PR
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OLD_VERSION: ${{ steps.bump.outputs.old }}
+          NEW_VERSION: ${{ steps.bump.outputs.new }}
+        run: |
+          set -euo pipefail
+          branch=bot/update-claude-desktop
+
+          git config user.name 'claude-desktop-update-bot[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+
+          # printf, not a multi-line shell string: see update-signal.yml.
+          msg_file="$(mktemp)"
+          {
+            printf 'flake: bump claude-desktop %s -> %s\n\n' "$OLD_VERSION" "$NEW_VERSION"
+            printf 'Automated by .github/workflows/update-claude-desktop.yml: only the\n'
+            printf 'claude-desktop input and its own transitive nodes move.\n\n'
+            printf 'Pre-push checklist:\n'
+            printf -- '- Type: pure-data\n'
+            printf -- '- Justification: flake.lock pin bump of one input, no Nix code changed\n'
+          } > "$msg_file"
+
+          # Branch off main, force-push so retries overwrite stale state.
+          git checkout -B "$branch"
+          git add flake.lock
+          git commit -F "$msg_file"
+          git push --force origin "$branch"
+
+          title="flake: bump claude-desktop ${OLD_VERSION} -> ${NEW_VERSION}"
+          pr_number=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number' || true)
+          if [ -z "$pr_number" ]; then
+            body_file="$(mktemp)"
+            {
+              printf 'Automated by `.github/workflows/update-claude-desktop.yml`.\n\n'
+              printf 'Claude Desktop `%s` -> `%s`. Only `flake.lock` changes: the `claude-desktop` input and its own transitive nodes. The job built the new package before opening this PR.\n\n' \
+                "$OLD_VERSION" "$NEW_VERSION"
+              printf 'After merge, auto-deploy installs it; restart Claude Desktop to pick it up.\n'
+            } > "$body_file"
+            gh pr create --head "$branch" --base main --title "$title" --body-file "$body_file"
+            pr_number=$(gh pr list --head "$branch" --state open --json number --jq '.[0].number')
+          else
+            gh pr edit "$pr_number" --title "$title"
+          fi
+
+          # close+reopen to fire pull_request events on a workflow-token PR.
+          gh pr close "$pr_number" --comment 'closing to refresh CI triggers'
+          gh pr reopen "$pr_number"
