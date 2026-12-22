@@ -1,22 +1,9 @@
 # vm-security-batch: the services.securityBatch module
 # (modules/nixos/security-batch.nix) with a fixture runner whose behaviour
-# the test sets through /run/sb-fixture/mode. Invariants:
-#
-#   exit 0                    → no unit-failures record; latest = previous = this run
-#   exit 1                    → record, readable by jonathan, summary filtered to
-#                               counts/IDs; previous stays on the last pass
-#   summary.txt symlinked to a root-only file → its content never reaches the record
-#   offline                   → skip, not a failure; record and links untouched
-#   next pass                 → record cleared
-#   runner past `timeout`     → reaped, record says it did not finish
-#   runner exit 75            → reported as a tool error (3), not as a skip
-#   runs > 90 days            → pruned, except what latest/previous point at
-#   two starts at once        → one run
-#   sandbox                   → the runner reaches its credential via
-#                               $CREDENTIALS_DIRECTORY but not the root-only
-#                               source file; nix-store queries the daemon and
-#                               systemd-analyze security reads D-Bus (what the
-#                               research-agent runner needs)
+# the test sets through /run/sb-fixture/mode: pass, findings, a planted
+# symlink or FIFO as summary.txt, offline, timeout, exit 75, retention and
+# overlapping starts, plus the runner's sandbox (credential only via
+# $CREDENTIALS_DIRECTORY; nix daemon and D-Bus reachable).
 #
 # Run: nix build .#checks.x86_64-linux.vm-security-batch -L
 { pkgs, inputs }:

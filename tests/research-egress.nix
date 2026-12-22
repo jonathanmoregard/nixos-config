@@ -1,28 +1,20 @@
-# vm-research-egress: the research-agent egress broker, final state, end to end
-# (research-agent docs/egress-broker.md).
-#
-# Four nodes, no external network:
-#   host      plays the workstation: the real research-agent-microvm.nix,
-#             scraper-microvm.nix and research-broker.nix, the real microvm@
-#             units (only their ExecStart replaced), and research
-#             calls made through the real research-agent-mcp wrapper, each
-#             calling the packaged mcp_server.server _run_agent inside
-#             _vm_lock (lane_call.py, via sitecustomize.py).
-#   agent     plays the research VM: the guest's own egress module, sshd,
-#             user agent, the guest's packages, the real run-agent.sh and
-#             shims from the pinned source at /workspace; `claude` is
-#             fake_agent.py, which drives those shims as the CLI would.
-#   scraper   plays the scraper VM: the real scraper/server.py from the pinned
-#             source with Playwright + chromium and the real scraper-egress.nix.
-#   upstream  plays the internet: dnsmasq + one HTTPS stub (test CA).
+# vm-research-egress: the research-agent egress broker end to end
+# (research-agent docs/egress-broker.md). Four nodes, no external network:
+#   host      the workstation: the real research-agent-microvm.nix,
+#             scraper-microvm.nix, research-broker.nix and microvm@ units
+#             (ExecStart replaced); research calls go through the real
+#             research-agent-mcp wrapper (lane_call.py, via sitecustomize.py).
+#   agent     the research VM: the guest's egress module, sshd, user agent,
+#             its packages, run-agent.sh and shims from /workspace; `claude`
+#             is fake_agent.py.
+#   scraper   the scraper VM: the real scraper/server.py with Playwright and
+#             chromium, and scraper-egress.nix.
+#   upstream  the internet: dnsmasq and one HTTPS stub (test CA).
 #
 # SLIRP is emulated on the test vlan: host owns 10.0.2.2 (nft DNAT of
-# :8123/:8124 to its loopback, as SLIRP maps the gateway), upstream owns
-# 10.0.2.3 (SLIRP's DNS), the hostfwds are socat on host loopback (2223 agent
-# ssh, 8123 scraper API). The QEMU user NIC (eth0) is removed from every node.
-#
-# Nothing here boots a real microVM (no nested KVM in CI); after the deploy a
-# real research(depth=normal) on the host is the real-boot proof.
+# :8123/:8124 to its loopback), upstream 10.0.2.3 (SLIRP's DNS), and the
+# hostfwds are socat on host loopback. No node has the QEMU user NIC, and no
+# real microVM boots (no nested KVM in CI).
 { pkgs, inputs }:
 
 let
@@ -47,7 +39,7 @@ let
   # bare LANEKEY- prefix, which fake_agent.py itself carries (KEY_MARK).
   keyValue = n: "LANEKEY-${n}-5b1d";
   # What agenix decrypts on the workstation, by owner: the wrapper's own
-  # inputs (jonathan) and the seven keys only research-broker reads (root).
+  # inputs (jonathan) and the keys only research-broker reads (root).
   # exa-api-key stays jonathan's for the MCP's host-side fast path.
   agenix = (lib.genAttrs keyNames (n: { value = keyValue n; owner = "root"; })) // {
     "exa-api-key" = { value = keyValue "exa-api-key"; owner = "jonathan"; };
@@ -113,7 +105,7 @@ let
 
   python = "${pkgs.python3}/bin/python3";
 
-  # The ONLY change to microvm.nix's units: microvm@<vm> and its virtiofsd
+  # The only change to microvm.nix's units: microvm@<vm> and its virtiofsd
   # run `sleep infinity` instead of qemu and virtiofsd (no nested KVM). The
   # guest nodes boot on their own with the pinned source bound at /workspace.
   laneVmUnits = {

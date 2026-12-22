@@ -1,10 +1,8 @@
-# github-app-mint — scenario harness for mint-gh-token (home/github-app-mint.nix),
-# the jonathan-side token refresher behind gh-token.service. A fake App key
-# broker on a unix socket answers `<app_id> <installation_id> [<repo_id>]`
-# with tok-<installation>[-<repo>] (installations listed in ./fail answer like
-# a GitHub refusal), so nothing here touches a key, the network or a real
-# token cache. vm-base drives the real broker end to end.
-# Boots nothing; runs in seconds.
+# github-app-mint: scenario harness for mint-gh-token (home/github-app-mint.nix),
+# the token refresher behind gh-token.service. A fake App key broker on a unix
+# socket answers `<app_id> <installation_id> [<repo_id>]` with
+# tok-<installation>[-<repo>] (installations listed in ./fail answer like a
+# GitHub refusal), so nothing touches a key, the network or a real token cache.
 #
 # Run: nix build .#checks.x86_64-linux.github-app-mint -L
 { pkgs }:

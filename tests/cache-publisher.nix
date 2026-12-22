@@ -1,13 +1,7 @@
-# vm-cache-publisher: wiring of modules/nixos/cache-publisher.nix + the
-# global pre-push enqueue body. The gates themselves are covered by the
-# cache-publisher-unit check; this lane proves the privilege split and the
-# fail-closed behaviour with GitHub unreachable (the VM has no network):
-#
-#   jonathan cannot read the Cachix token, and cannot list the spool
-#   jonathan's pre-push hook drops `owner/repo sha` for GitHub remotes only
-#   the publisher runs as cache-publisher and consumes the spool
-#   GitHub unreachable → entry kept for retry, nothing pushed
-#   malformed spool entry → dropped
+# vm-cache-publisher: wiring of modules/nixos/cache-publisher.nix and the global
+# pre-push enqueue hook. The gates themselves are covered by the
+# cache-publisher-unit check; this lane proves the privilege split and that the
+# publisher fails closed with GitHub unreachable (the VM has no network).
 #
 # Run: nix build .#checks.x86_64-linux.vm-cache-publisher -L
 { pkgs, inputs }:

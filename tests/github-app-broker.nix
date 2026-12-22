@@ -1,18 +1,10 @@
-# github-app-broker — request-handling harness for the two programs behind
-# the GitHub App key broker's sockets (modules/nixos/github-app-broker/
-# programs.nix). Each connection's bytes arrive on stdin exactly as systemd
-# hands them over (Accept=yes), so the harness pipes requests in directly.
-# A fake GitHub API on loopback (tests/lib/fake-github-api.py) verifies
-# every JWT against the fixture key and knows three installations: 456
-# (jonathanmoregard), 789 (kestrel) and 999 (stranger, not allowed).
-#
-# Covers the strict request grammar (anything else refused before GitHub is
-# asked), the configured App id, the owner restriction, the permission cap
-# sent with every token request, forced MCP lockdown and the MCP flag
-# allowlist, against a fake
-# github-mcp-server that records its argv and stdin. Socket permissions, the
-# key's file mode and the real MCP server are vm-base's.
-# Boots nothing; runs in seconds.
+# github-app-broker: request-handling harness for the two programs behind the
+# GitHub App key broker's sockets (modules/nixos/github-app-broker/programs.nix).
+# Each connection's bytes arrive on stdin as systemd hands them over
+# (Accept=yes), so requests are piped in directly. A fake GitHub API on loopback
+# (tests/lib/fake-github-api.py) verifies every JWT against the fixture key and
+# knows installations 456 and 789, and 999 of an owner not allowed. Socket
+# permissions, the key's file mode and the real MCP server are vm-base's.
 #
 # Run: nix build .#checks.x86_64-linux.github-app-broker -L
 { pkgs }:

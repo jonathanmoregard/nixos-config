@@ -1,48 +1,16 @@
 # vm-sandbox-seccomp: srt's Unix-socket filter is real, not declared.
 #
-# `allowAllUnixSockets = false` is implemented by one helper binary,
-# `apply-seccomp`, and nixpkgs' sandbox-runtime ships without it. When it is
-# missing srt emits a single debug-level line —
-#
-#   [Sandbox Linux] apply-seccomp binary not available - unix socket blocking
-#   disabled.
-#
-# — and runs with no filter at all. That state held on this host for weeks:
-# `ssh-add -l` listed the ED25519 key from inside the sandbox in both arms of a
-# deny/allow probe, byte for byte identical. overlays/sandbox-runtime.nix fixes
-# it by building the helper from the package's own vendored C source.
-#
-# A green build cannot detect a return to that state, because the package
-# builds either way. So this lane asserts behaviour, in two halves that need
-# each other:
-#
-#   FILTER  — apply-seccomp, run directly, really does deny socket(AF_UNIX).
-#   WIRING  — srt resolves THAT binary and says it is applying the filter.
-#
-# The halves are separate because an earlier version of this lane only had the
-# first, and the first alone cannot fail for the reason the lane exists. srt's
-# own resolution is what broke: getApplySeccompBinaryPath() searches
-# vendor/seccomp/<arch>/apply-seccomp relative to its dist/ directory and then
-# a global npm install, and returns null — fails open, one debug line — when it
-# finds nothing. Invoking the helper by its store path proves the binary works
-# while saying nothing about whether srt can find it, which is the question.
-#
-# Why WIRING reads srt's debug log rather than running a probe through srt:
-# end-to-end, srt enters a user namespace via bwrap and apply-seccomp then
-# creates a NESTED one. This test VM refuses that nesting —
-# `apply-seccomp: write /proc/self/uid_map: Operation not permitted` — where
-# the host permits it, so a probe driven through srt in here fails for an
-# environmental reason in every arm, including the one where blocking is
-# switched off. That is the same "cannot tell protection from a sandbox that
-# never started" ambiguity that already keeps this lane out of a runCommand.
-# The debug lines are emitted during setup, before the workload runs, so they
-# survive it; the arms below therefore assert on log content and deliberately
-# do not assert the exit status. End-to-end composition is verified on the
-# host instead, and recorded in the PR that introduced these arms.
-#
-# Why a VM rather than a runCommand at all: a GitHub Actions runner refuses
-# even the un-nested namespace (`write /proc/self/setgroups ... caller must
-# provide CAP_SYS_ADMIN`), so the FILTER half cannot run there.
+# `allowAllUnixSockets = false` needs the helper `apply-seccomp`, which
+# nixpkgs' sandbox-runtime ships without: srt then logs one debug line and
+# runs unfiltered. overlays/sandbox-runtime.nix builds it. The package builds
+# either way, so this lane checks behaviour, in two halves:
+#   FILTER  apply-seccomp, run directly, denies socket(AF_UNIX).
+#   WIRING  srt finds that binary and says it applies the filter.
+# WIRING reads srt's debug log instead of probing through srt: apply-seccomp
+# nests a user namespace inside bwrap's, which this VM refuses, so a probe
+# fails in every arm; the arms assert on log content, not exit status. A VM,
+# not a runCommand, because a GitHub Actions runner refuses even the
+# un-nested namespace.
 #
 # Run: nix build .#checks.x86_64-linux.vm-sandbox-seccomp -L
 { pkgs, inputs }:
@@ -51,10 +19,8 @@ let
     "${pkgs.sandbox-runtime}/lib/node_modules/@anthropic-ai/sandbox-runtime"
     + "/vendor/seccomp/x64/apply-seccomp";
 
-  # The same package WITHOUT overlays/sandbox-runtime.nix applied — i.e. the
-  # exact state this host shipped in for weeks. It is the negative control for
-  # the WIRING arm: without it, "srt found the helper" could be asserted
-  # against a log line that srt prints no matter what, and nobody would know.
+  # The same package without overlays/sandbox-runtime.nix: the negative
+  # control for WIRING, so a log line srt prints regardless cannot pass.
   unpatched = inputs.nixpkgs.legacyPackages.${pkgs.stdenv.hostPlatform.system}.sandbox-runtime;
 
   probe = pkgs.writeText "af-unix-probe.py" ''
@@ -113,10 +79,8 @@ in
   name = "vm-sandbox-seccomp";
   extraModules = [
     {
-      # bubblewrap and socat are srt's own runtime dependencies: it builds a
-      # bwrap command line and proxies egress through socat. Without them srt
-      # fails before it reaches the seccomp stage, and the WIRING arms would
-      # report nothing rather than a resolution.
+      # srt's own runtime dependencies (it builds a bwrap command line and
+      # proxies through socat); without them it fails before the seccomp stage.
       environment.systemPackages = [
         pkgs.sandbox-runtime
         pkgs.python3

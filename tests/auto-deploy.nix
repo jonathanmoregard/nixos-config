@@ -1,57 +1,15 @@
-# vm-auto-deploy: the CD path cannot wedge forever, a failed fetch is
-# handled cleanly, success/failure bookkeeping lands in `last-good`, and
-# the fetch/apply privilege split (issue #389) actually holds.
+# vm-auto-deploy: the CD path cannot wedge forever, a failed fetch is handled
+# cleanly, success and failure bookkeeping lands in `last-good`, and the
+# fetch/apply privilege split holds.
 #
-# Guards the 2026-06-14 incident: nixos-deploy's `git fetch` stalled on
-# a half-open ssh connection (no ConnectTimeout / keepalive / overall
-# timeout), the oneshot had no TimeoutStartSec, so the unit sat in
-# "activating (start)" for 17h holding the flock. Every later timer
-# tick hit `flock -n` and silently no-op'd — so a merged PR (the camera
-# fix, #125) never reached the host and looked like the fix "didn't
-# work".
+# A fetch stalled on a half-open ssh connection would hold the flock, and every
+# later timer tick would silently no-op. The VM cannot model a real network
+# stall or GitHub's TLS identity, so that a hung fetch is aborted rests on the
+# `timeout <positive>` wraps, asserted statically, and on coreutils semantics.
 #
-# Coverage, honest about its limits:
-#   - STATIC (presence): the unit carries TimeoutStartSec; the rendered
-#     fetch script carries ssh ConnectTimeout + ServerAlive*, and wraps
-#     the fetch in `timeout <positive>` (the regex rejects `timeout 0`,
-#     which would disable the bound); root's ref read is bounded the same
-#     way.
-#   - BEHAVIOURAL (runs the REAL rendered script): point the deploy at a
-#     missing origin and run the actual nixos-deploy script; assert it
-#     exits non-zero, returns promptly (no hang), and does NOT latch the
-#     (never-computed) SHA as poisoned.
-#   - BEHAVIOURAL (success/failure bookkeeping): re-run the rendered
-#     script against a REAL local origin with ONLY the `nixos-rebuild
-#     switch` invocation stubbed (`true` / `false` / `exit 75`); assert
-#     the success tail records the deployed SHA in `last-good` (and
-#     migrates away the pre-rename `last-deployed-sha` file), and that a
-#     failed deploy latches without advancing `last-good`.
-#   - BEHAVIOURAL (privilege split, #389). Each of these fails if the
-#     property it names is lost, not merely if a unit goes missing:
-#       a. the fetch half is NOT root: an origin readable only by root
-#          cannot be fetched by it (a fetch that regained root would read
-#          it and the deploy would go through), and everything it writes
-#          is owned by nixos-fetch;
-#       b. root does not apply what the fetch half hands it: a hostile
-#          fetch stage (ExecStartPost running as the fetch user, inside
-#          its real unit) advances its own branch tip to a commit that
-#          descends from the real target. Root must deploy the SHA it
-#          resolved itself, and the hostile commit must not even reach
-#          root's object store;
-#       c. the fetch user cannot write the tree root builds from, and
-#          root refuses to build a tree that any other uid owns.
-#
-# What the VM canNOT model: a genuine network *stall* to github (the
-# literal incident) and GitHub's TLS identity. That a hung fetch is
-# aborted rests on the `timeout <positive>` wraps (asserted statically)
-# + coreutils `timeout` semantics, and is verified on the live host at
-# deploy time.
-#
-# mkMinimalTest + the module under test enabled with a no-secret config
-# (sshKeyFile null, webhook off, notifyUser null) so the unit renders
-# without agenix. workingDir and remote are redirected to scratch repos
-# so the real script runs without touching a real /etc/nixos clone or
-# the network.
+# The module runs with a no-secret config (sshKeyFile null, webhook off,
+# notifyUser null) so the unit renders without agenix; workingDir and remote
+# point at scratch repos, so the real script runs without network.
 #
 # Run: nix build .#checks.x86_64-linux.vm-auto-deploy -L
 { pkgs, inputs }:
@@ -96,9 +54,9 @@ in
 
       environment.etc."deploy-hostile-fetch".source = hostileFetch;
 
-      # Keep the real deploy service in its start phase while a candidate
-      # configuration changes its unit. This reproduces the production
-      # self-update path without running a nested rebuild from the test unit.
+      # Keeps the real deploy service in its start phase while a candidate
+      # configuration changes its unit: the production self-update path,
+      # without a nested rebuild from the test unit.
       systemd.services.nixos-deploy.serviceConfig.ExecStartPre =
         "${pkgs.coreutils}/bin/sleep 300";
 

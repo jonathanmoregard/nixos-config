@@ -1,14 +1,6 @@
-# vm-keyring: gnome-keyring PAM wiring.
-#
-# Guarantees `passwd` re-keys the login keyring instead of leaving
-# Chrome stuck on the old encryption pw. lightdm substacks login,
-# so login is the load-bearing file. `use_authtok` on the password
-# line is what propagates the new pw into the keyring at passwd time.
-#
-# Uses mkMinimalTest — only profiles/base.nix + profiles/keyring.nix
-# are in the closure, so this lane's derivation hash is independent
-# of HM, Cinnamon, kitty, claude services, etc. Edits to those files
-# cache-hit on cachix instead of triggering a full vm rerun.
+# vm-keyring: `passwd` re-keys the login keyring, so Chrome is not left on the
+# old password. lightdm substacks login, so /etc/pam.d/login is the file that
+# matters, and `use_authtok` on its password line passes the new password on.
 #
 # Run: nix build .#checks.x86_64-linux.vm-keyring -L
 { pkgs, inputs }:

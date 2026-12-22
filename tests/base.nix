@@ -1,48 +1,22 @@
-# vm-base: boot + HM activation smoke test.
-#
-# Asserts the absolute minimum every other lane inherits:
-#   - multi-user.target reached
-#   - home-manager activation completed for jonathan
-#   - systemd --user (via linger) reached default.target for jonathan
-#   - X server up (autoLogin path; catches LightDM regressions in
-#     the lightest lane before they trip the heavier ones)
-#   - kindle udev rule does not clear ID_MEDIA_PLAYER (PR #108 regression)
-#     (vm-base-only by design: this is the lane that imports the full
-#     primary host config via mkTest, and we only need to verify the
-#     payload once per build — mkMinimalTest / mkFeatureTest lanes
-#     don't include kindle.nix)
-#   - a QMK bootloader (Corne) is openable read-write by the seat user,
-#     and an unrelated USB device is not
-#
+# vm-base: boot, home-manager activation and host-wide checks that need the
+# full primary host config; the other lanes lack modules such as kindle.nix.
 # Run: nix build .#checks.x86_64-linux.vm-base -L
 { pkgs, inputs }:
 let
   tuxedoProfileContract = import ./tuxedo-profile.nix { inherit pkgs inputs; };
 
-  # Offline probe for the gh wrapper's per-owner token choice: installed as a
-  # local gh extension, it prints the GH_TOKEN gh handed it. Unlike
-  # `gh auth token` it accepts -R/--repo, and it needs no network.
+  # Installed as a local gh extension, it prints the GH_TOKEN gh handed it.
+  # Unlike gh auth token it accepts -R/--repo, and it needs no network.
   ghTokenProbe = pkgs.writeShellScript "gh-probe" ''
     printf '%s\n' "''${GH_TOKEN:-}"
   '';
 
-  # Stand-in for claude-config's runtime/scripts/claude-pull.sh, so this lane
-  # can drive modules/nixos/claude-runtime-deploy.nix's wrapper END TO END,
-  # offline. The real puller lives in the other repository and is tested there;
-  # what this lane owns is the half that only exists here - bootstrapping the
-  # clone, refusing to execute anything jonathan could have written, and the
-  # environment handed over. The stub records that environment.
+  # Stand-in for claude-config's claude-pull.sh; records what it is handed.
   claudePullerStub = pkgs.writeShellScript "claude-pull-stub" (builtins.readFile ./claude-pull-stub.sh);
 
-  # VSCodium settings fixtures. Kept as store files rather than printf'd
-  # into the guest: JSONC inside a python string inside a shell string
-  # inside Nix needs four layers of escaping, and the quoting is where that
-  # goes wrong silently.
-  #
-  # Both "live" fixtures carry a comment, because the merge home/vscodium.nix
-  # relies on parses JSON5 — a plain-JSON fixture would pass while proving
-  # nothing about the file VSCodium actually leaves behind once a hand-edit
-  # has introduced one.
+  # Store files, because JSONC inside Python inside shell inside Nix needs four
+  # layers of escaping. The "live" fixtures carry a comment because
+  # home/vscodium.nix parses JSON5; plain JSON would pass without testing that.
   vscodiumLiveEdited = pkgs.writeText "vm-base-vscodium-live-edited.json" ''
     {
       // a comment the Settings UI preserved
@@ -58,11 +32,8 @@ let
       "editor.formatOnSave" = true;
       "git.autofetch" = true;
     });
-  # Two undeclared keys, one cosmetic and one under a sensitive prefix, so
-  # the report has to SPLIT them rather than file both as promotion
-  # candidates. `security.workspace.trust.enabled` is the sharpest case: the
-  # merge preserves an undeclared key, so a false here would outlast every
-  # deploy and silently disarm workspace trust.
+  # Two undeclared keys, one cosmetic and one under a sensitive prefix, so the
+  # report must split them.
   vscodiumLiveFixture = pkgs.writeText "vm-base-vscodium-live-fixture.json" ''
     {
       // a comment the Settings UI preserved
@@ -71,9 +42,8 @@ let
       "git.autofetch": false
     }
   '';
-  # `report` only reads this record; computing it is `record`'s job, which
-  # the activation assertions above exercise for real. Planted here so the
-  # fixture covers the reporting path on its own.
+  # Planted so `report`, which only reads this record, is tested apart from
+  # `record`, which computes it.
   vscodiumOverriddenFixture =
     pkgs.writeText "vm-base-vscodium-overridden-fixture.json" (builtins.toJSON {
       "git.autofetch" = {
@@ -96,10 +66,9 @@ let
     {"jsonrpc":"2.0","id":2,"method":"tools/list"}
   '';
 
-  # Dependency-free stand-in for mcp_server.server. The production wrapper
-  # runs this through its real bootstrap path, so the probe observes the
-  # actual argv, stdio, environment and /proc policy without contacting any
-  # provider or copying the wrapper's implementation into the test.
+  # Dependency-free stand-in for mcp_server.server, run through the wrapper's
+  # real bootstrap so it sees the actual argv, stdio, environment and /proc
+  # policy.
   researchAgentMcpProbePy = pkgs.writeText "vm-base-research-agent-mcp-probe.py" ''
     import os
     from pathlib import Path
@@ -157,36 +126,15 @@ let
 
   worktreeWorkflowSources = {
     claude = pkgs.writeText "workflow-CLAUDE.md" (builtins.readFile ../CLAUDE.md);
-    # The nixos-* skills are absent on purpose: claude-config owns them, so
-    # this repo cannot read their text, and the equivalent prose gate lives in
-    # that repo's tests/enforced/test_skill_worktree_prose.py.
+    # The nixos-* skills are absent: claude-config owns and tests them.
     jonathan = pkgs.writeText "workflow-jonathan.nix"
       (builtins.readFile ../home/jonathan.nix);
   };
 
-  # TLS trust-store probe for aggregator-ingest.service.
-  #
-  # Installed as an ExecStart drop-in on the REAL unit, so it runs inside
-  # that unit's own execution environment — [Service] Environment= merged by
-  # systemd, nothing re-derived by hand. The claim under test is not "the
-  # module mentions a variable" but "the process systemd starts can load a
-  # non-empty set of CA certificates", which is precisely what was missing on
-  # 2026-08-15 (unit had no SSL_CERT_FILE; uv's python-build-standalone
-  # CPython falls back to cafile=/etc/ssl/cert.pem, absent on NixOS, and
-  # capath=/etc/ssl/certs, which holds symlinks rather than an OpenSSL hashed
-  # CA dir → zero trusted roots → every HTTPS source reporting
-  # CERTIFICATE_VERIFY_FAILED "self-signed certificate in certificate chain").
-  #
-  # Note the VM's own pkgs.python3 CANNOT reproduce that fallback: it is
-  # compiled with cafile=/etc/ssl/certs/ca-certificates.crt, which NixOS does
-  # provide, so `ssl.create_default_context()` would hold 172 CAs here even
-  # with the fix reverted. That is why the probe reads the environment
-  # variables explicitly and loads the file they name, instead of asserting
-  # on the default context — the latter would be green on a broken unit.
-  #
-  # Kept in a writeText rather than inlined via `python3 -c`: python is
-  # indentation-sensitive and a multi-line block fights the surrounding `''`
-  # indent-strip (same trap documented in tests/kitty.nix).
+  # Runs as an ExecStart drop-in on aggregator-ingest.service. uv's standalone
+  # CPython finds no trusted roots on NixOS without SSL_CERT_FILE, and the VM's
+  # python3 has a built-in cafile, so the probe loads the file the variables
+  # name.
   aggregatorCaProbePy = pkgs.writeText "vm-base-aggregator-ca-probe.py" ''
     import os
     import ssl
@@ -237,9 +185,8 @@ let
     print("[ca-probe] OK")
   '';
 
-  # Anonymous-memory pressure fixture for the behavioral OOMD assertion. VM
-  # lowers only ram-heavy.slice's runtime threshold before launching this;
-  # production thresholds remain untouched.
+  # Anonymous-memory hog for the OOMD check; the test lowers only
+  # ram-heavy.slice's threshold for it.
   oomdHogPy = pkgs.writeText "vm-base-oomd-hog.py" ''
     import time
 
@@ -268,29 +215,9 @@ let
     }
   '';
 
-  # Stand-in for a hand-edited ~/.claude/dcg.toml inside the VM.
-  #
-  # NOT a copy of the real file, and deliberately no longer claimed to be
-  # one. The real file lives in the ~/.claude repo, which this flake does
-  # not contain and cannot read at eval time — so a "copied verbatim"
-  # claim is one this lane has no way to keep, and the previous revision
-  # had already drifted (its reason string was a truncation of the real
-  # one) with nothing able to notice. What this fixture is FOR is proving
-  # the mkOutOfStoreSymlink live-edit property: written straight to the
-  # link's target with no rebuild, it must take effect on the very next
-  # dcg invocation.
-  #
-  # The one thing that IS verbatim-checkable is home/dcg-fallback.toml —
-  # it is in this flake, so the lane byte-compares the seeded copy against
-  # it below (`cmp`) instead of asserting a promise about a file it cannot
-  # see.
-  #
-  # `curl -X DELETE` is the probe because dcg's built-in packs do NOT
-  # block it (measured: with no user config it is allowed, while `rm -rf /`
-  # is denied by core.filesystem). Attribution is then nailed down
-  # positively — the deny document must carry this exact reason string and
-  # must carry NO ruleId/packId, which is how dcg distinguishes an
-  # `[overrides]` match from a pack match.
+  # Stand-in for a hand-edited ~/.claude/dcg.toml, written to the link target
+  # with no rebuild. curl -X DELETE is the probe because dcg's built-in packs
+  # allow it; an [overrides] match denies with this reason and no ruleId/packId.
   dcgVmBlockReason = "vm-base fixture rule, planted at the link target with no rebuild";
   dcgVmConfig = pkgs.writeText "vm-base-dcg-config.toml" ''
     [general]
@@ -323,43 +250,22 @@ let
     ]
   '';
 
-  # Deliberately broken TOML, for the malformed-config arm. `x=` is the
-  # minimal input that makes dcg's loader report `invalid`; the shape that
-  # actually happens in practice is a git conflict marker landing in a
-  # hand-edited file, which produces the same status.
+  # Broken TOML for the malformed-config arm: `x=` is the smallest input dcg's
+  # loader reports as `invalid`, the status a git conflict marker also gives.
   dcgBrokenConfig = pkgs.writeText "vm-base-dcg-broken.toml" ''
     x=
   '';
 
-  # An OLDER revision of home/dcg-fallback.toml, for the refresh arm (i).
-  #
-  # A store path cannot change inside a running VM, so that arm stages the
-  # "the seed moved" state from the other end: it moves the TARGET
-  # backwards to a fallback that is no longer the current one. Built by
-  # APPENDING to the tracked file rather than by copying its text, so it
-  # cannot drift away from the real fallback, stays valid TOML, and keeps
-  # every rule in it — including the `self_heal_hook = false` pin, which
-  # matters because a denying probe runs while this is planted at the link
-  # target.
+  # An older home/dcg-fallback.toml for refresh arm (i), since a store path
+  # cannot change in a running VM. Appended to the tracked file so
+  # self_heal_hook = false survives while a denying probe runs.
   dcgStaleFallback = pkgs.runCommand "vm-base-dcg-stale-fallback.toml" { } ''
     cat ${../home/dcg-fallback.toml} > $out
     echo "# an older revision of home/dcg-fallback.toml, planted by vm-base" >> $out
   '';
 
-  # POSITIVE CONTROL for the self-heal arm (h). Identical in shape to the
-  # seeded fallback in the only respect that arm is about, except that it
-  # DELIBERATELY OMITS `self_heal_hook` under [general] — so it takes
-  # dcg's upstream default of true.
-  #
-  # DO NOT ADD `self_heal_hook` TO THIS FILE. Its whole job is to be the
-  # config that lets dcg rewrite settings.json, which is what proves the
-  # negative assertion in (h) is capable of failing. Set the key here and
-  # both arms go green while asserting nothing.
-  #
-  # It is a separate fixture rather than a reuse of dcgVmConfig on
-  # purpose: dcgVmConfig exists to prove the mkOutOfStoreSymlink live-edit
-  # property, so a future edit could reasonably add the key to it, and the
-  # control would then silently stop controlling.
+  # Positive control for arm (h): without self_heal_hook, dcg's default lets it
+  # rewrite settings.json. Adding the key makes (h) unable to fail.
   dcgSelfHealReason = "vm-base self-heal CONTROL fixture, self_heal_hook deliberately unset";
   dcgSelfHealConfig = pkgs.writeText "vm-base-dcg-selfheal-control.toml" ''
     [general]
@@ -372,23 +278,9 @@ let
     ]
   '';
 
-  # Stand-in for the operator's ~/.claude/settings.json inside the VM, for
-  # the self-heal arm (h).
-  #
-  # THE PLANT IS LOAD-BEARING. dcg's self-heal only rewrites a
-  # settings.json that ALREADY EXISTS — measured on v0.12.5 with
-  # self_heal_hook left at its upstream default of true and the file
-  # absent, a denying bare-`dcg` invocation creates nothing
-  # (cli.rs:13602). The ~/.claude repo is not cloned in the VM, so an arm
-  # that skipped installing this would hash a file that was never there
-  # and pass on a host where dcg rewrites everything it can reach.
-  #
-  # Shaped like the real thing in the one way that decides the outcome:
-  # dcg is registered INDIRECTLY, through bash-guard.py under a "Bash"
-  # matcher. The entry ensure_hook_registered() hunts for — matcher
-  # "Bash|PowerShell", command equal to the running binary's own absolute
-  # path — is therefore absent, which is what arms the repair branch. An
-  # entry it inserts lands at PreToolUse[0], ahead of this one.
+  # Stand-in settings.json for arm (h); self-heal only rewrites an existing
+  # file. dcg is registered through bash-guard.py, so the entry
+  # ensure_hook_registered() wants is missing and lands at PreToolUse[0].
   dcgVmSettings = pkgs.writeText "vm-base-claude-settings.json" ''
     {
       "hooks": {
@@ -407,10 +299,9 @@ let
     }
   '';
 
-  # Opens a device node read-write, as avrdude (tty) and libusb (usbfs) do
-  # when flashing. Prints the errno name on failure so the caller can tell a
-  # refused open (EACCES) from a node that is not there (ENOENT). O_NONBLOCK
-  # because a CDC-ACM tty open otherwise waits for carrier.
+  # Opens a device node read-write, as avrdude and libusb do when flashing, and
+  # prints the errno name (EACCES vs ENOENT). O_NONBLOCK because a CDC-ACM tty
+  # open otherwise waits for carrier.
   devOpenProbe = pkgs.writers.writePython3 "dev-open-probe" { } ''
     import errno
     import os
@@ -433,12 +324,9 @@ in
       desktopReserve = 2 * 1024 * 1024 * 1024;
     };
 
-    # The App key broker talks to a fake API instead of GitHub
-    # (tests/lib/fake-github-api.py): it verifies every JWT against the
-    # fixture key, mints tokens naming the installation and repository, and
-    # knows the personal (456) installation the profile's allowedOwners
-    # admit, an org one (789) this lane adds to them so the multi-owner path
-    # stays covered, plus one on an account they do not (999).
+    # The broker talks to tests/lib/fake-github-api.py, which knows
+    # installations 456 (personal, admitted by the profile), 789 (org, admitted
+    # here) and 999 (not admitted).
     services.githubAppBroker.allowedOwners = [ "kestrel" ];
     services.githubAppBroker.apiUrl = "http://127.0.0.1:${toString fakeGithubApiPort}";
     systemd.services.fake-github-api = {

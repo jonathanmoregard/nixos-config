@@ -1,30 +1,11 @@
 # vm-unit-failure: the shared failure record (lib/unit-failure.nix), driven
-# through real system and user units that call the helper exactly as the
-# production modules do. Invariants:
-#
-#   system unit exits non-zero  → /var/lib/unit-failures/<unit>.json, root-owned
-#                                 0644 in a 0755 dir, this run's invocation id,
-#                                 the helper's summary, no temp file left
-#   SuccessExitStatus,          → record left as it was (proves nothing)
-#     ExecCondition skip
-#   stopped or restarted        → record left as it was: systemd fails the
-#     while activating (SIGTERM,  oneshot with result=signal, but a shutdown,
-#     or trapped and exit 143)    logout or deploy restart is no verdict
-#   exit 141, no stop requested → recorded (a pipefail SIGPIPE is a failure)
-#   TimeoutStartSec kill        → recorded (result=timeout)
-#   system unit exits 0         → record cleared
-#   system record written       → the graphical session toasts it once, not
-#                                 again on a later directory change, and not
-#                                 lost when it lands before the session, while
-#                                 the toaster is busy or down, or while no
-#                                 notification daemon answers (retried).
-#                                 Counted where the toast lands: a stand-in
-#                                 daemon (unit-failure-notifyd.py) logs each.
-#   user unit exits non-zero    → ~/.local/state/claude-unit-failures/<unit>.json,
-#     (sandboxed home)            0600 in a 0700 dir, in the REAL home; offline
-#                                 toast suppressed when the helper asks for it
-#   user unit exits 0           → record cleared
-#   failed record write         → no temp file, no record
+# through real system and user units that call the helper as the production
+# modules do. A failing run (including exit 141 and a TimeoutStartSec kill)
+# writes /var/lib/unit-failures/<unit>.json, or for a user unit
+# ~/.local/state/claude-unit-failures/<unit>.json in the real home. A skip,
+# or a stop or restart mid-run (shutdown, logout, deploy), leaves the record
+# as it was; a clean run clears it. The graphical session toasts each record
+# once, counted where it lands by a stand-in daemon (unit-failure-notifyd.py).
 #
 # Run: nix build .#checks.x86_64-linux.vm-unit-failure -L
 { pkgs, inputs }:

@@ -1,59 +1,21 @@
-# vm-kitty: kitty session save/restore end-to-end.
+# vm-kitty: kitty session save/restore end to end, catching what the no-op
+# path masks: socket-path mismatches, invalid session-file directives,
+# wrapper-detection bugs, missing --session injection on first launch.
 #
-# Catches every silent-fail mode the no-op path masks: socket-path
-# mismatches, invalid session-file directives, wrapper-detection bugs,
-# and missing --session injection on first launch.
-#
-# Phases:
-#   1. Launch kitty + 3 extra panes (4 total in a 2x2 grid)
-#   2. Save snapshot.json + last.session, verify directives valid
-#   3. Kill all kitty processes
-#   4. Relaunch via wrapper — must auto-inject --session
-#   5. Assert restored topology matches (4 windows, cwds, foreground cmdlines)
-#
-# Uses mkFeatureTest with home/_test-kitty.nix — only home/jonathan.nix
-# + home/kitty.nix in the HM closure. Edits to home/cinnamon.nix,
-# home/desktop-apps.nix, home/claude-services.nix etc. leave this lane's
-# drvPath unchanged.
-#
-# extraModules: lightdm + autoLogin (need X for the kitty session
-# restore phase) and jq/findutils on the system PATH (the testScript
-# runs them as root).
+# Uses home/_test-kitty.nix, so only home/jonathan.nix and home/kitty.nix are
+# in the HM closure and other home edits leave this lane's drvPath unchanged.
 #
 # Run: nix build .#checks.x86_64-linux.vm-kitty -L
 { pkgs, inputs }:
 let
-  # Phase A — TUI hanging-indent unwrap regression. Drives the EXACT
-  # shell pipeline the ctrl+shift+c binding invokes (see home/kitty.nix),
-  # with xclip replaced by a file sink. Reason for file: xclip in the
-  # bare-xterm test VM daemonises waiting for a paste-request that
-  # never arrives and hangs the pipe-parent indefinitely. xclip is
-  # kitty's already-stable primitive — what we changed is the SHELL
-  # TRANSFORM (`| kitty-copy-unwrap`), which is fully sink-independent.
-  #
-  # PAYLOAD below is the VERBATIM mangled clipboard contents from a
-  # 2026-05-22 session: a single-line PCI rebind command that the
-  # claude-code TUI wrapped across 5 physical rows with a 2-space
-  # hanging indent, copied raw with the prior "preserve newlines"
-  # binding, pasted into a shell, and exploded into 5 broken sub-
-  # commands. EXPECTED is the original single line the AI typed.
-  #
-  # Fails if the unwrap heuristic regresses: kitten algorithm misdetects K,
-  # rstrip dropped, or block join switches from ' '.join to ''.join.
-  #
-  # Lives outside the testScript so its multi-line payload doesn't
-  # fight the Nix `''` indent-strip — the original inline-heredoc form
-  # broke the generated test-script with a Python "unexpected indent"
-  # lint error because the shebang at column 0 forced strip-width = 0,
-  # leaving the surrounding 4-space test-script indent in place.
+  # Phase A: TUI hanging-indent unwrap. Runs the exact pipeline the
+  # ctrl+shift+c binding invokes (home/kitty.nix) with xclip replaced by a
+  # file: as a sink in this VM, xclip daemonises and hangs the pipe.
   testCopyPipeline = pkgs.writeShellScript "vm-kitty-test-copy-pipeline" (builtins.readFile ./vm-kitty-test-copy-pipeline.sh);
 
-  # Shared by the two behavioural key phases below. Poll, never sleep for a
-  # fixed span: every wait in them is for a condition a loaded CI runner can
-  # reach late, and a fixed sleep turns late into a flake instead of into a
-  # slower pass. $1 = tenths of a second to keep trying; the rest is the
-  # condition, re-evaluated on each attempt, so it must arrive as a string
-  # `eval` can run and not as an already-expanded value.
+  # Poll, never sleep a fixed span: a loaded CI runner reaches conditions late.
+  # $1 = tenths of a second to keep trying; the rest is the condition as a
+  # string, re-run through `eval` on each attempt.
   waitForSh = ''
     wait_for() {
       tries=$1
@@ -68,20 +30,10 @@ let
     }
   '';
 
-  # Shared by Phase A3 and A4, which both press a real key at a pane. XTEST
-  # delivers to the FOCUSED window, so focus has to be established and then
-  # CHECKED rather than assumed: a keypress sent to the wrong window would
-  # read as a missing interrupt, i.e. as the exact regression these phases
-  # exist to catch.
-  #
-  # The window count is POLLED rather than asserted once, because a phase that
-  # just finished may still be tearing its own kitty down. A window that has
-  # not appeared yet and one that has not gone yet are both transient, and
-  # demanding "exactly one, right now" turns either into a flake.
-  #
-  # A plain loop, not wait_for: the predicate needs a command substitution
-  # evaluated per attempt, and deferring one through `eval` costs more
-  # legibility than the four lines it saves.
+  # Shared by Phase A3 and A4. XTEST delivers to the focused window, so focus
+  # is set and then checked: a key sent to the wrong window would read as a
+  # missing interrupt. The window count is polled because the previous phase
+  # may still be tearing its kitty down.
   focusKittySh = ''
     focus_one_kitty() {
       n=0
@@ -116,18 +68,10 @@ let
     }
   '';
 
-  # Phase A3 — the ctrl+c INTERRUPT, behaviourally. The config probe compares
-  # the resolved chain, which catches a reordering or a dropped action but not
-  # a kitty release that changes what a chain MEANS: whether the interrupt
-  # survives rests entirely on copy_or_noop's return value and on
-  # dispatch_action's `if passthrough is not True` protocol, neither of which
-  # is config. A terminal that quietly stops interrupting is a worse
-  # regression than a missed image paste, and this PR had a behavioural phase
-  # only for the cheaper of the two.
-  #
-  # Deliberately a real X keypress. `kitty @ send-key` does not re-enter the
-  # keymap (measured), so it would bypass the binding under test and assert
-  # nothing about it.
+  # Phase A3: the ctrl+c interrupt, behaviourally: whether it survives depends
+  # on copy_or_noop's return value and dispatch_action's passthrough protocol,
+  # not on config. A real X keypress, because `kitty @ send-key` does not
+  # re-enter the keymap.
   interruptObserverPy = pkgs.writeText "vm-kitty-interrupt-observer.py" ''
     """Records whether a real SIGINT arrived, the way any ordinary program
     would see one.
@@ -174,30 +118,11 @@ let
     interruptObserverPy = interruptObserverPy;
   });
 
-  # Phase A4 — the OTHER half of the interrupt guarantee: that
-  # `clear_selection` stops a stale selection from swallowing the next ctrl+c.
-  # Phase A3 covers the no-selection case; this covers the sequence a user
-  # actually performs, copy then interrupt:
-  #
-  #   press 1, with a selection -> consumed by the copy, must NOT interrupt
-  #   press 2, selection cleared -> must interrupt
-  #
-  # Without the clear_selection clause the second press is swallowed too, and
-  # stays swallowed until something else clears the selection. Measured on the
-  # host with the clause removed as the control: press1=0 press2=0, against
-  # press1=0 press2=1 for the real chain. That is a reachable bug, not a
-  # theoretical one, which is why this is worth a phase rather than only the
-  # chain comparison in the config probe.
-  #
-  # This lane twice declined drag automation as brittle, and the reason it is
-  # not brittle here is that the selection is CONFIRMED through `kitty @
-  # get-text --extent selection` before any key is pressed. A drag that
-  # selects nothing is then reported as a failed drag rather than as a broken
-  # binding, so the phase cannot produce a false verdict about the keymap --
-  # only a clearly-labelled instrument failure. The drag is also
-  # window-relative (`mousemove --window`), because absolute screen
-  # coordinates only work on a bare X server that happens to place the window
-  # at 0,0; the VM session has a window manager.
+  # Phase A4: `clear_selection` stops a stale selection from swallowing the
+  # next ctrl+c. Press 1, with a selection, is consumed by the copy; press 2
+  # must interrupt. The selection is confirmed with `kitty @ get-text --extent
+  # selection` first, so a failed drag reads as an instrument failure. The
+  # drag is window-relative because the VM session has a window manager.
   selectObserverPy = pkgs.writeText "vm-kitty-select-observer.py" ''
     """Prints selectable text, then counts the SIGINTs that arrive.
 
@@ -243,35 +168,11 @@ let
     selectObserverPy = selectObserverPy;
   });
 
-  # Phase A2 — the ctrl+v DECISION, behaviourally. The config assertions in
-  # configParseProbe prove the binding points at a runnable decider; they say
-  # nothing about which way it decides. Without this, an edit to the script's
-  # TARGETS predicate could invert image and text and CI would stay green.
-  #
-  # Drives the decider exactly as kitty does -- `launch --type=background
-  # --allow-remote-control`, so it gets the same per-launch fd channel -- and
-  # observes the result in the pane with a raw-mode reader that has itself
-  # negotiated the kitty keyboard protocol, which is what claude-code does.
-  # A delivered keypress therefore arrives as the bytes \x1b[118;5u and a
-  # paste as the token: one channel, two unambiguous outcomes.
-  #
-  # The observer is NOT `cat -v`, which was the first attempt and failed for
-  # an instructive reason: `cat` leaves the tty in canonical mode, where the
-  # line discipline claims ctrl+V as VLNEXT (literal-next) and consumes it
-  # before any program can see it. The pane showed ^] and no ^V. Measuring a
-  # ctrl+v delivery requires a reader that has taken the terminal out of
-  # canonical mode, which is also the only configuration the real consumer
-  # ever runs in.
-  #
-  # Its own kitty instance on its own socket, started and stopped here, so it
-  # cannot disturb the session save/restore phases that follow (they glob
-  # /tmp/kitty.sock-* and count windows).
-  #
-  # On xclip: an earlier draft of this lane abandoned clipboard automation
-  # because "xclip daemonises waiting forever". That is true when xclip is a
-  # SINK being read back, which is why Phase A uses a file instead. As a
-  # clipboard OWNER the daemonising is the point -- it is what serves the
-  # selection to kitty -- so it is backgrounded here deliberately.
+  # Phase A2: the ctrl+v decision, behaviourally (configParseProbe only proves
+  # the binding reaches a runnable decider). Drives it as kitty does and reads
+  # the pane with a raw-mode reader that negotiated the kitty keyboard
+  # protocol: a delivered key arrives as \x1b[118;5u, a paste as the token.
+  # Not `cat -v`: in canonical mode the line discipline eats ctrl+V as VLNEXT.
   pasteObserverPy = pkgs.writeText "vm-kitty-paste-observer.py" ''
     """Raw-mode reader that records what the pane actually receives.
 
@@ -359,26 +260,16 @@ let
     pasteObserverPy = pasteObserverPy;
   });
 
-  # Config-parse probe, run through `kitty +runpy` so the check uses
-  # kitty's OWN loader (and therefore the deployed kitty version's
-  # notion of every option's type) rather than a reimplementation.
-  #
-  # MUST call the raw kitty binary, as pasteDecisionTest above also does.
-  # `/etc/profiles/per-user/jonathan/bin/kitty` is the session-restoring bash
-  # wrapper from home/kitty.nix; handed `+runpy` it does not pass the argument
-  # through — it proceeds to open a terminal and blocks until the 3600s test
-  # timeout.
+  # Run through `kitty +runpy` so kitty's own loader checks the options. Must
+  # call the raw kitty binary: the session-restoring wrapper does not pass
+  # `+runpy` through and opens a terminal until the test times out.
   configParseProbe = pkgs.writeShellScript "vm-kitty-config-parse-probe" (import ../lib/script.nix ./vm-kitty-config-parse-probe.sh {
     coreutils = pkgs.coreutils;
     kitty = pkgs.kitty;
     configParseProbePy = configParseProbePy;
   });
 
-  # Kept in a writeText and passed as `"$(cat …)"` rather than inlined:
-  # Python is indentation-sensitive and an embedded multi-line block
-  # fights the surrounding `''` indent-strip — the same trap documented
-  # above testCopyPipeline. The config path arrives via $KITTY_CONF to
-  # keep the shell quoting flat.
+  # The config path arrives via $KITTY_CONF to keep the shell quoting flat.
   configParseProbePy = pkgs.writeText "vm-kitty-config-parse-probe.py" ''
     import os
     import sys
@@ -690,8 +581,7 @@ let
     }
   '';
 
-  # Headless subagent stand-in. Its basename and real argv reproduce the
-  # proposal scorer that inherited the interactive Codex pane's PTY.
+  # Stand-in for a headless Claude subagent sharing the Codex pane's PTY.
   testClaude = pkgs.writeCBin "claude" ''
     #include <signal.h>
     #include <unistd.h>

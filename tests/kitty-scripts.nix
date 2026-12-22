@@ -1,27 +1,6 @@
-# kitty-scripts: runtime-invocation harness for the kitty session
-# save/restore SCRIPTS (home/kitty.nix). Not a VM lane — it boots
-# nothing, drives the real derivations with fixture snapshots, and runs
-# in seconds. The VM lane (tests/kitty.nix) proves the topology comes
-# back under a real X session; this one proves the file formats and the
-# arithmetic that lane cannot see.
-#
-# Reproduces the 2026-09-04 incident chain, one phase per link:
-#
-#   A. emit_stub wrote the restore notice into /tmp/kitty-stub-session
-#      with shlex.quote, which PRESERVES real newlines. A kitty session
-#      file is LINE-ORIENTED (kitty/session.py: `for line in
-#      raw.splitlines()`), so a claude pane 0 carrying a real notice
-#      turned one `launch` directive into 75 lines. kitty then failed
-#      the unterminated launch and opened a `kitten __show_error__`
-#      window instead of the user's claude.
-#   B. The notice is a private state file and only an unsent constant
-#      pickup draft reaches the TUI after SessionStart target preflight.
-#   C. That extra error window then shifted kitty-pane-add's 2x2 grid
-#      dispatch by one step (count started at 2, not 1), so every
-#      restored pane stacked into one column.
-#   D. The 60s save timer then overwrote the good 6-pane snapshot with
-#      the degraded one, three relaunches running, and the good state
-#      became unrecoverable.
+# Runs the kitty session save/restore scripts (home/kitty.nix) against
+# fixture snapshots, without a VM. tests/kitty.nix checks the topology under
+# a real X session; this checks the file formats and arithmetic.
 #
 # Run: nix build .#checks.x86_64-linux.kitty-scripts -L
 { pkgs, hmPackages, deployedZshrc, deployedZshenv }:
@@ -29,10 +8,8 @@
 let
   lib = pkgs.lib;
 
-  # Drift gate: the scripts under test are the ones the primary host actually
-  # installs, pulled out of home-manager's package set by name. A
-  # rename in home/kitty.nix fails this lookup at eval time rather
-  # than silently testing nothing.
+  # The scripts under test are the ones the primary host installs, looked up
+  # by name in home-manager's packages, so a rename fails at eval time.
   pick = name:
     lib.findFirst (p: (p.name or "") == name)
       (throw ("tests/kitty-scripts.nix: no package named '" + name
@@ -50,8 +27,8 @@ let
       "kitty-session-save"
       "kitty-panes-reflow"
       "claude-kitty-pane-record"
-      # The session-restoring `kitty` wrapper itself, so the stub path
-      # it READS can be checked against the one the writer emits.
+      # The session-restoring `kitty` wrapper, so the stub path it reads can be
+      # checked against the one the writer emits.
       "kitty-with-session"
     ];
   };
@@ -139,14 +116,9 @@ let
     sys.stdout.write(sid)
   '';
 
-  # Count a session file's directives the way kitty's own parser does.
-  #
-  # kitty/session.py:249 is `for line in raw.splitlines()`, so the
-  # parser's notion of a line break IS str.splitlines()'s: it breaks on
-  # ten code points, not just \n. `wc -l` sees only \n and therefore
-  # cannot see U+0085, U+2028/9 or \x1c-\x1e — which is exactly how a
-  # sanitiser that misses one of them passes a wc -l assertion while
-  # kitty still mis-parses the file into extra windows.
+  # Count a session file's directives the way kitty's parser does: with
+  # str.splitlines(), which also breaks on U+0085, U+2028/9 and \x1c-\x1e,
+  # none of which `wc -l` sees.
   mkLineCheck = pkgs.writeText "kitty-scripts-linecheck.py" ''
     import sys
 
@@ -172,13 +144,10 @@ let
         sys.exit(1)
   '';
 
-  # Become pane 0 exactly the way kitty does: shlex-split the stub's
-  # single `launch` line the same way kitty/session.py does, take the
-  # argv from the executable that precedes --exec-pane0, and execvp it.
-  #
-  # execvp, not subprocess: the process under test then IS this process,
-  # so a `timeout` around the harness's python kills the thing that is
-  # looping instead of orphaning it.
+  # Become pane 0 the way kitty does: shlex-split the stub's `launch` line,
+  # take the argv from the executable before --exec-pane0, and execvp it.
+  # execvp, not subprocess, so a `timeout` around this python kills the
+  # looping process instead of orphaning it.
   mkStubExec = pkgs.writeText "kitty-scripts-stub-exec.py" ''
     import os
     import shlex
@@ -216,11 +185,9 @@ let
         json.dump(toks[toks.index("--exec-pane0") - 1:], sys.stdout)
   '';
 
-  # One snapshot per code point str.splitlines() treats as a line
-  # break, plus one carrying all of them at once. Each puts the
-  # character everywhere a session file will quote it: the pane's cwd,
-  # its title and its argv. A path component may hold any byte but '/'
-  # and NUL, so every one of these is a legal cwd.
+  # One snapshot per code point str.splitlines() breaks on, plus one with all
+  # of them, each placed in the pane's cwd, title and argv. A path component
+  # may hold any byte but '/' and NUL, so each is a legal cwd.
   mkBreakFixtures = pkgs.writeText "kitty-scripts-breaks.py" ''
     import json
     import os
@@ -257,11 +224,8 @@ let
         sys.stdout.write(label + "\n")
   '';
 
-  # `kitty @ ls` payloads for the grid-dispatch phase. Each is one tab
-  # whose window list mixes real panes with the kitty-internal overlay
-  # windows kitty spawns on its own behalf (boss.py builds them as
-  # `[kitten_exe(), '__show_error__', ...]` and
-  # `run_kitten_with_metadata('ask', ...)`).
+  # `kitty @ ls` payloads for the grid-dispatch phase: one tab each, mixing
+  # real panes with overlay windows kitty spawns itself.
   mkGridFixtures = pkgs.writeText "kitty-scripts-grid.py" ''
     import json
     import os
@@ -443,16 +407,13 @@ let
             json.dump(data, fh)
   '';
 
-  # Snapshot generator for the retention phase: N real panes, plus an
-  # optional kitty-internal overlay so the phase can prove the pane
-  # count that drives retention is the REAL one.
+  # Snapshot generator for the retention phase: N real panes, plus an optional
+  # kitty-internal overlay.
   #
   # Usage: mkSnapshot <n> <path> [internal|-] [marker]
   #
-  # `marker` is stamped into every pane's cwd so two snapshots can share
-  # a pane COUNT while differing in CONTENT. Retention keyed on the
-  # count alone cannot tell those apart, which is how a days-old
-  # same-size history entry ends up shadowing the live one (phase D10).
+  # `marker` is stamped into every pane's cwd, so two snapshots can share a
+  # pane count but differ in content (phase D10).
   mkSnapshot = pkgs.writeText "kitty-scripts-snapshot.py" ''
     import json
     import sys
@@ -484,22 +445,10 @@ let
         json.dump([{"tabs": [{"layout": "splits", "windows": wins}]}], fh)
   '';
 
-  # `kitty @ ls` payloads for the reflow phase. Unlike the grid
-  # fixtures above these carry the FULL topology kitty really reports —
-  # per-tab `layout_state.pairs` (kitty/tabs.py:1461 ->
-  # layout/splits.py:959) and `groups` (tabs.py:1465) — because that
-  # tree is the only thing kitty-panes-reflow can compare against to
-  # decide it has nothing to do.
-  #
-  # Every serialized tree here is written out by hand from the shapes
-  # observed against real kitty 0.48.2 (tasks/findings.md), NOT
-  # generated by the same helper the script uses. A fixture that
-  # recomputed the expected shape with the implementation's own
-  # function would agree with any bug it contained.
-  #
-  # Note `horizontal` appears only on the vertically-split (stacked)
-  # pairs: Pair.serialize (layout/splits.py:42-45) emits the key only
-  # when it is False.
+  # `kitty @ ls` payloads for the reflow phase, with the `layout_state.pairs`
+  # and `groups` tree reflow compares against. Written by hand from shapes real
+  # kitty reports, not with the script's own helper, which would share its bugs.
+  # `horizontal` appears only on stacked pairs: kitty emits it only when False.
   mkReflowFixtures = pkgs.writeText "kitty-scripts-reflow.py" ''
     import json
     import os

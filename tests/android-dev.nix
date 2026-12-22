@@ -1,13 +1,8 @@
-# vm-android-dev: asserts the primary workstation exposes the Android dev
-# toolchain the intender-app project needs at the system level.
-#
-# Asserts on the prod-toplevel image that JAVA_HOME resolves to a
-# runnable JDK and that ANDROID_HOME points at the composed SDK's real
-# layout (the libexec/android-sdk prefix is an implicit nixpkgs contract).
-#
-# (No adbusers/group assertion — systemd 258 retired programs.adb in
-# favour of systemd-udev's automatic uaccess rules, so the group is
-# no longer provisioned. The android-tools package alone is enough.)
+# vm-android-dev: the primary workstation exposes the Android toolchain the
+# intender-app project needs: JAVA_HOME is a runnable JDK and ANDROID_HOME
+# points at the composed SDK's real layout (the libexec/android-sdk prefix is an
+# implicit nixpkgs contract). There is no adbusers group to check: udev's
+# uaccess rules give device access.
 #
 # Run: nix build .#checks.x86_64-linux.vm-android-dev -L
 { pkgs, inputs }:

@@ -1,40 +1,9 @@
-# vm-claude-egress: behavioural gate for the phase-1 Claude Code egress
-# observer (modules/nixos/claude-egress-observe.nix +
-# home/claude-egress-slice.nix).
+# vm-claude-egress: behavioural gate for the Claude Code egress observer
+# (modules/nixos/claude-egress-observe.nix + home/claude-egress-slice.nix).
+# Every assertion checks behaviour, never a setting read back: settings can all
+# be present and correct while the workflow is broken.
 #
 # Run: nix build .#checks.x86_64-linux.vm-claude-egress -L
-#
-# Every assertion here is behavioural. None of them read a setting back
-# and call that proof — that is the PR #184 lesson, where a green gate, a
-# self-review and a twelve-value read-back all passed while the primary
-# workflow was broken, because every check verified that settings were
-# present and correct rather than that the workflow still worked.
-#
-# Six assertions, in the spec's numbering:
-#
-#   1. Observer captures    — traffic from inside the slice is logged
-#   2. Scoping holds        — identical traffic outside it is NOT
-#   3. Slice absent         — table loads, networking survives, bind exits 0
-#   4. Rebind               — a recreated cgroup is re-bound, not silently dead
-#   5. Launcher resolution  — the zsh function beats a planted ~/.local/bin
-#  5b. GUI spawn path       — claude-egress-launch, called the way the
-#                             VSCodium extension calls it (by name, no
-#                             shell function in sight), still lands in the
-#                             slice, degrades loudly without a user bus,
-#                             and exits 127 when no CLI exists
-#   6. Firewall untouched   — iptables backend still owns the firewall
-#
-# 2 is deliberately ordered AFTER 1 and written as a count DELTA: as a
-# presence check it would pass vacuously whenever the observer is simply
-# broken, which is the one situation it is supposed to catch.
-#
-# Three invariants ride along inside those sections rather than as
-# sections of their own, because each one needs state the section around
-# it has already built:
-#
-#   - the reporter's window spans a REBOOT (inside 3, which reboots)
-#   - an aged-out resolution pair stops matching (inside the report block)
-#   - the launcher does not leak XDG_RUNTIME_DIR (inside 5)
 { pkgs, inputs }:
 let
   nft = "${pkgs.nftables}/bin/nft";
@@ -47,11 +16,9 @@ in
     ../modules/nixos/claude-egress-observe.nix
     {
       services.claudeEgressObserve.enable = true;
-      # Fixture for the reporter's forward-resolution join. The VM has no
-      # DNS, so without a resolvable candidate name section 1 would be
-      # empty for the trivial reason and the join itself would never run.
-      # .98 stands in for a known destination, .99 for an unknown one, and
-      # the report has to sort them into different sections.
+      # The VM has no DNS: without a resolvable candidate name the reporter's
+      # forward-resolution join would never run. .98 stands in for a known
+      # destination, .99 for an unknown one.
       networking.hosts."192.168.1.98" = [ "api.anthropic.com" ];
     }
   ];

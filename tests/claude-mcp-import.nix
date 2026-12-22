@@ -1,10 +1,9 @@
 # vm-claude-mcp-import: the managed /etc/claude-code/mcp-servers.json becomes
 # exactly the mcpServers of ~/.claude.json, and live-only servers and keys go.
 #
-# Offline chain: the real
-# claude-runtime-deploy.service runs against a local remote and its OnSuccess=
-# runs the import. The import is never started by hand, so a broken trigger
-# fails the lane.
+# Offline chain: the real claude-runtime-deploy.service runs against a local
+# remote and its OnSuccess= runs the import. The import is never started by
+# hand, so a broken trigger fails the lane.
 #
 # Run: nix build .#checks.x86_64-linux.vm-claude-mcp-import -L
 { pkgs, inputs }:

@@ -1,37 +1,10 @@
-# vm-microvm: research-agent microvm unit installation + agenix wiring.
+# vm-microvm: microvm unit installation, host state dirs and watchdogs for the
+# research-agent and scraper VMs, and both guests' egress policy at runtime
+# against a fake `upstream`.
 #
-# Asserts:
-#   - install-microvm-research-agent.service exists and runs
-#   - microvm@research-agent.service template lands in /etc/systemd/system
-#   - /var/lib/research-agent/vm-ssh (host-side persisted ssh-host-keys
-#     share) is created via systemd.tmpfiles, owner root mode 700
-#   - /var/lib/research-agent/tool-cache/{prv,bolagsverket} (persistent
-#     jail tool-cache share) created via systemd.tmpfiles, 0777 jonathan
-#   - the guest's egress policy AT RUNTIME (nodes `agent` + `upstream`):
-#     the agent node imports the very module the guest imports
-#     (modules/nixos/research-agent-egress.nix) and resolves through a
-#     fake upstream that serves a rotating CNAME-chain shape (api.ebay.com's
-#     real one, on api.anthropic.com since the keyed hosts left the
-#     allowlist) onto an "edge" address the test rotates. Asserted: a freshly
-#     rotated address is connectable as soon as the agent resolves it;
-#     an address the resolver never handed out is not, even for an
-#     allowlisted name; an unlisted name (A, AAAA, PTR) is answered
-#     NXDOMAIN by the agent's own resolver and the upstream never sees
-#     the query (no DNS-label exfiltration); no guest process but
-#     dnsmasq can query the upstream directly. Final egress-broker state:
-#     the keyed API hosts are NXDOMAIN at the guest, and it reaches the
-#     broker's port on the SLIRP gateway (10.0.2.2:8124), not the
-#     scraper's (:8123); the research VM's runner shares no scraper bearer.
-#   - research-broker's sockets on the workstation: 127.0.0.1:8124 only,
-#     the admin socket 0600 jonathan. (The broker itself runs, with its
-#     sandbox, in vm-research-egress.)
-#
-# Nested-VM gate: starting microvm@research-agent.service would require
-# nested KVM in the outer test QEMU. Some CI / dev hosts don't expose
-# /dev/kvm to nested guests, so this lane asserts that the module
-# evaluates and its systemd unit landed. Full boot+ssh+egress smoke
-# lives in interactive `nix run .#feature-vm` per the SessionStart
-# HARD RULE.
+# Starting the microvms would need nested KVM, which some CI and dev hosts
+# lack, so this lane stops at unit installation; full boot, ssh and egress
+# smoke run in `nix run .#feature-vm`.
 #
 # Run: nix build .#checks.x86_64-linux.vm-microvm -L
 { pkgs, inputs }:
@@ -58,13 +31,9 @@ pkgs.testers.runNixOSTest {
       diskSize = 8192;
     };
 
-    # microvm.nix test-mode overrides. The production host config tells
-    # microvm.vms.research-agent to virtiofs-share three host dirs that
-    # don't exist inside this nested test VM. Without stubs, virtiofsd
-    # blocks ~5min waiting for sources and pushes multi-user.target
-    # behind its timeout. We also disable the inner VM start: this lane
-    # asserts unit *installation*, not boot. Full boot lives in
-    # `nix run .#feature-vm`.
+    # The host config virtiofs-shares host dirs that do not exist here; without
+    # stubs virtiofsd blocks for minutes and delays multi-user.target. The inner
+    # VM start is disabled: this lane asserts installation, not boot.
     systemd.tmpfiles.rules = [
       "d /home/jonathan/Repos 0755 jonathan users -"
       "d /home/jonathan/Repos/research-agent 0755 jonathan users -"
@@ -75,8 +44,7 @@ pkgs.testers.runNixOSTest {
     systemd.services."microvm@research-agent".wantedBy = lib.mkForce [ ];
     systemd.services."microvm-virtiofsd@research-agent".wantedBy =
       lib.mkForce [ ];
-    # Same stubs for the scraper sibling VM. This lane asserts unit
-    # installation only; interactive boot lives in `nix run .#feature-vm`.
+    # Same for the scraper sibling VM.
     systemd.services."install-microvm-scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm@scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm-virtiofsd@scraper".wantedBy = lib.mkForce [ ];
@@ -113,14 +81,11 @@ pkgs.testers.runNixOSTest {
     };
   };
 
-  # Stands in for "the internet": an authoritative-enough resolver plus a
-  # TCP :443 listener on several addresses. api.anthropic.com is served
-  # as a CNAME chain whose final A record (the Akamai edge) the test
-  # rewrites to simulate rotation, api.ebay.com's real shape measured
-  # 2026-10-02 while it was still allowlisted. evil.example is not on the
-  # allowlist. Plain HTTP on :443 is enough: the guest rule is
-  # `tcp dport 443`, TLS is irrelevant to the firewall. log-queries is
-  # the witness for "the upstream never saw it".
+  # Stands in for "the internet": a resolver plus a TCP :443 listener on
+  # several addresses. api.anthropic.com is a CNAME chain whose final A record
+  # (the edge) the test rewrites to simulate rotation. evil.example is not
+  # allowlisted. Plain HTTP on :443 is enough, since the guest rule is
+  # `tcp dport 443`. log-queries is the witness for "the upstream never saw it".
   nodes.upstream = { pkgs, ... }: {
     networking.firewall.enable = false;
     environment.systemPackages = [ pkgs.dig ];

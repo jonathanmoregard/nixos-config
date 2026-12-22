@@ -1,28 +1,13 @@
-# secrets-no-dead-credentials: eval-time guard against re-declaring a
-# credential whose real home is somewhere else.
+# secrets-no-dead-credentials: eval-time guard against declaring, as an
+# agenix secret, a credential whose real home is elsewhere. Such a copy is a
+# snapshot of a value that moves: its owner rotates it (TickTick's OAuth
+# client rewrites ~/.config/todo/env on refresh; gh-token.service mints the
+# GitHub App host token), and the two drift apart silently.
 #
-# The failure this prevents is not a broken build — it is two copies of one
-# credential drifting apart silently. `ticktick-api-token` was declared here
-# (PR #174) before anyone noticed that ~/.claude/todo/backends/ticktick.py
-# already runs a TickTick OAuth client which REWRITES the access token into
-# ~/.config/todo/env every time it refreshes. An agenix copy is a snapshot of
-# a value that moves: the moment the backend refreshes, the two disagree and
-# nothing says which is live. The consumer (the aggregator's ticktick source)
-# now reads the shared store directly.
+# An eval check, not a VM assertion: the test VM has no host key, so
+# "absent from /run/agenix" would pass there for the wrong reason.
 #
-# Same ownership rule applies to GitHub. The GitHub App host token
-# (home/gh-host-token.nix) is minted and rotated by gh-token.service. A
-# github-readonly-pat agenix declaration shadowed the live credential through
-# GH_TOKEN, then expired independently.
-#
-# Deliberately an eval check, not a VM assertion. Asserting "the file is
-# absent from /run/agenix" inside the test VM would pass vacuously — the VM
-# has no host key, so no secret decrypts there and every such assertion is
-# green for the wrong reason. This reads the declaration itself, which is the
-# thing that would actually come back.
-#
-# Adding an entry: only for a credential that genuinely lives elsewhere, with
-# the real location named. This is not a general "secrets we removed" list.
+# Add an entry only for a credential that lives elsewhere, naming where.
 #
 # Run: nix build .#checks.x86_64-linux.secrets-no-dead-credentials -L
 { pkgs, declaredSecrets }:

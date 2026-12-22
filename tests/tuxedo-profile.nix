@@ -23,10 +23,9 @@ let
   };
   cfg = evaluated.config;
 in
-# Option values the module sets are not restated here; evaluating and
-# building this profile is their check. Kept: the kernel-parameter guards
-# (nothing may force these before suspend/GPU stress is measured on the real
-# machine) and the out-of-tree driver build against the profile's kernel.
+# Only the kernel-parameter guards are asserted: nothing may force these
+# before suspend/GPU stress is measured on the real machine. Building the
+# profile, with the out-of-tree driver against its kernel, checks the rest.
 assert !(lib.elem "amd_pstate=active" cfg.boot.kernelParams);
 assert !(lib.elem "amdxdna" cfg.boot.kernelModules);
 pkgs.runCommand "tuxedo-profile-contract"

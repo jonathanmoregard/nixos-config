@@ -1,39 +1,17 @@
-# vm-desktop: Cinnamon screenshot / clipboard plumbing.
+# vm-desktop: Cinnamon session plumbing: the media-key screenshot binding, MIME
+# handlers, the silent X11 bell, the cursor theme, notification-log, lid-guard,
+# tooltip markup, and cinnamon-rescue's detection and escalation.
 #
-# Covers:
-#   - Cinnamon dconf: default media-keys screenshot binding cleared (so
-#     PrtSc doesn't double-fire into both "save to ~/Pictures" and "to
-#     clipboard")
-#   - xdg-mime resolves magnet/.torrent/video types to their handlers
-#   - the X11 bell is actually silent after display-setup-script runs
-#   - lid-guard: lid-close action is suspend by default, "nothing" while
-#     agent hooks report work in flight (turn, subagent, young background
-#     Bash), back to suspend on Stop / dead agent / SessionEnd.
-#   - tooltip markup: the string CopyQ publishes for an empty clipboard
-#     renders without Pango rejecting it, while real markup still renders.
-#   - cinnamon-rescue: a wedged main loop reads as hung and is recovered
-#     after three consecutive failures; an unowned bus name never is; the
-#     cooldown both holds and expires; the failure count does not outlive
-#     the boot; `now` recovers on demand.
-#   - cinnamon-rescue escalation: a replacement that never takes over is
-#     reported as a failed recovery rather than a success; the wedged
-#     process is ended SIGTERM-then-SIGKILL to unblock it; a pid that is
-#     not Cinnamon is never signalled; the blocked replacement is stopped.
-#
-# Uses mkFeatureTest with home/_test-desktop.nix — HM closure is
-# jonathan.nix + cinnamon.nix + desktop-apps.nix (no kitty / claude
-# /autodoro / router-services / etc). extraModules pull in the system
-# Cinnamon module + lightdm + autoLogin so dconf is populated when the
-# Cinnamon session comes up, plus jq for the testScript's grep paths.
+# extraModules add the system Cinnamon module, lightdm and autoLogin so
+# dconf is populated when the session comes up.
 #
 # Run: nix build .#checks.x86_64-linux.vm-desktop -L
 { pkgs, inputs }:
 let
   inherit (pkgs) lib;
 
-  # notification-log fixtures. One `busctl --user monitor --json=short` line
-  # per message, shaped as captured on tuxedo for a real
-  # `notify-send -a probe-app -u critical ...` (2026-11-11):
+  # notification-log fixtures: one `busctl --user monitor --json=short` line
+  # per message, shaped like a real `notify-send -a probe-app -u critical ...`:
   #   {"type":"method_call",...,"sender":":1.11458","destination":":1.58",
   #    "interface":"org.freedesktop.Notifications","member":"Notify",
   #    "payload":{"type":"susssasa{sv}i","data":["probe-app",0,"","probe summary",
@@ -105,26 +83,18 @@ let
   });
 
   # Stands in for gdbus so cinnamon-rescue's branching can be driven without
-  # wedging a real Cinnamon. $FAKE_GDBUS_MODE picks the shape:
-  #   alive   — name owned, the property read answers
-  #   hung    — name owned, the property read times out
-  #   unowned — org.Cinnamon has no owner at all (Cinnamon not running)
-  #
-  # It rejects anything other than the exact call cinnamon-rescue is supposed
-  # to make, so aiming the probe at the wrong name or path fails the lane
-  # rather than passing it. Peer.Ping and Introspect are rejected outright:
-  # GDBus answers both from its worker thread, so a Cinnamon whose main loop
-  # has stopped dispatching still replies to them, and a probe built on them
-  # can never detect the hang this exists to recover from.
+  # wedging a real Cinnamon. $FAKE_GDBUS_MODE: alive (name owned, property read
+  # answers), hung (property read times out), unowned (no owner at all). Any
+  # call other than the exact one cinnamon-rescue should make fails the lane.
+  # Peer.Ping and Introspect are rejected: GDBus answers both from its worker
+  # thread, so a wedged main loop still replies to them.
   fakeGdbus = pkgs.writeScriptBin "fake-gdbus" (import ../lib/script.nix ./fake-gdbus.sh {
     bash = pkgs.bash;
   });
 
-  # Records that a restart was attempted, instead of replacing the window
-  # manager out from under the test session. FAKE_RESTART_TAKES_OVER=1 models
-  # the replacement actually becoming the window manager; left unset it
-  # models the launch blocking in XWindowEvent, which is what a wedged
-  # Cinnamon does to it.
+  # Records a restart attempt instead of replacing the window manager.
+  # FAKE_RESTART_TAKES_OVER=1 models the replacement taking over; unset, the
+  # launch blocks in XWindowEvent, as a wedged Cinnamon makes it.
   fakeRestart = pkgs.writeScriptBin "fake-cinnamon-restart" (import ../lib/script.nix ./fake-cinnamon-restart.sh {
     bash = pkgs.bash;
   });
@@ -164,12 +134,11 @@ let
       os.execv(sys.executable, [name, "-c", body])
     '';
 
-  # Drives the real Tooltip.set_markup path inside the running Cinnamon,
-  # first with the string CopyQ actually publishes when the clipboard is
-  # empty, then with valid markup. Kept in a file because the JS needs
-  # double quotes and the testScript already nests two levels of shell
-  # quoting; the newline is built at runtime because a literal one inside
-  # the JS string would be an uncatchable syntax error.
+  # Drives the real Tooltip.set_markup path inside the running Cinnamon, with
+  # the string CopyQ publishes for an empty clipboard and then valid markup. A
+  # file because the JS needs double quotes inside two levels of shell quoting;
+  # the newline is built at runtime, since a literal one in the JS string is a
+  # syntax error.
   tooltipMarkupProbe = pkgs.writeText "tooltip-markup-probe.js" ''
     var log = [];
     try {

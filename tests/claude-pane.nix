@@ -1,36 +1,13 @@
-# vm-claude-pane: Claude-Code-aware kitty pane disambiguation.
+# vm-claude-pane: two agent panes in the same cwd each get their own session id
+# on the matching window in snapshot.json; otherwise restore's latest-by-mtime
+# fallback collapses both onto the newest .jsonl.
 #
-# Two `claude` panes in the same cwd must each get their own
-# claude_session_id attached to the corresponding window in
-# snapshot.json. Without per-pane id, the latest-by-mtime fallback
-# in maybe_resume_claude collapses both onto whichever .jsonl is
-# newest, yielding a duplicate session on restore instead of the
-# user's two distinct ones.
-#
-# Mechanism: a Claude Code SessionStart hook
-# (`claude-kitty-pane-record`) writes (window_id, agent_kind,
-# session_id, cwd, ts) rows into ~/.cache/kitty-session/pane-sessions.tsv keyed by
-# $KITTY_WINDOW_ID — the same integer kitty puts in `kitty @ ls`'s
-# window `id` field. The enricher joins the TSV into snapshot JSON.
-#
-# This replaces an earlier /proc/<pid>/fd scan, which assumed
-# `claude` keeps its session jsonl fd open. Empirically claude
-# opens/appends/closes per write, so the scan returned None and
-# the snapshot fell through to latest-by-mtime — exactly the bug.
-#
-# Sub-phases:
-#   6a  hook writes TSV rows from JSON-on-stdin + KITTY_WINDOW_ID env
-#   6b  enricher reads TSV and attaches id keyed by kitty window id
-#   6c  pruning — stale TSV entries removed on each enrich pass
-#   6d  production safety — KITTY_ENRICH_TSV ignored without test flag
-#   6e  malformed TSV lines ignored, valid row still wins
-#
-# Uses mkFeatureTest with home/_test-claude-pane.nix — only kitty.nix
-# (which contains claude-kitty-pane-record + kitty-session-enrich) is
-# in the HM closure. Edits to home/cinnamon.nix, home/desktop-apps.nix,
-# home/jonathan.nix, home/claude-services.nix etc. leave this lane's
-# drvPath unchanged → cachix serves across PRs that don't touch the
-# kitty-side claude integration.
+# A SessionStart hook (`claude-kitty-pane-record`) writes (window_id,
+# agent_kind, session_id, cwd, ts) rows into
+# ~/.cache/kitty-session/pane-sessions.tsv keyed by $KITTY_WINDOW_ID, the
+# window `id` in `kitty @ ls`; the enricher joins the TSV into the
+# snapshot. A /proc fd scan cannot work: claude opens, appends and closes
+# the jsonl per write.
 #
 # Run: nix build .#checks.x86_64-linux.vm-claude-pane -L
 { pkgs, inputs }:
@@ -53,15 +30,14 @@ in
 (import ./lib/common.nix { inherit pkgs inputs; }).mkFeatureTest {
   name = "vm-claude-pane";
   hm = ../home/_test-claude-pane.nix;
-  # `jq` on the test driver's PATH (testScript runs commands as root,
-  # not jonathan). The full-host node got jq transitively via
-  # modules/common.nix; the minimal feature node doesn't import it.
+  # `jq` for the test driver, which runs commands as root; the minimal
+  # feature node does not import modules/common.nix.
   extraModules = [
     ({ pkgs, ... }: {
       environment.systemPackages = [
         pkgs.jq
-        # 6g-2 binds a unix-domain socket at /tmp/kitty.sock-fake to
-        # assert the wrapper's wipe MUST NOT fire when a socket exists.
+        # 6g-2 binds a unix socket at /tmp/kitty.sock-fake: the wrapper's
+        # wipe must not fire when a socket exists.
         pkgs.python3Minimal
         fakeCodexParent
       ];
