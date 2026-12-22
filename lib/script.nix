@@ -5,15 +5,12 @@
 #     port = toString cfg.port;
 #   };
 #
-# Scripts live in .sh files rather than '' strings so editors and GitHub
-# highlight and lint them as shell. Each value is interpolated exactly like
-# ${...} in an inline '' string (derivations become store paths, paths are
-# copied to the store), so a script reads back as the same string the inline
-# version was. Pure evaluation: no import-from-derivation.
+# Scripts live in .sh files so editors and GitHub highlight and lint them as
+# shell. Values interpolate like ${...} in a '' string: derivations become
+# store paths, paths are copied to the store. Pure evaluation, no IFD.
 #
-# Placeholders and vars must match both ways, or evaluation stops: a var with
-# no @var@ in the script, or an @word@ left in the script that no var fills
-# (a misspelled or forgotten placeholder).
+# Evaluation stops on a var with no @var@ in the script, or an @word@ in the
+# script that no var fills.
 path: vars:
 let
   names = builtins.attrNames vars;

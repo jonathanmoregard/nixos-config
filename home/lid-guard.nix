@@ -1,36 +1,14 @@
 { pkgs, lib, ... }:
-# lid-guard — closing the lid keeps dellan running only while a Claude Code
-# or Codex pane still has work in flight; otherwise the lid suspends as usual.
+# lid-guard: closing the lid keeps the machine running only while a Claude Code
+# or Codex pane has work in flight; otherwise it suspends as usual. Cinnamon's
+# csd-power holds logind's lid-switch inhibitor, so the dconf keys below
+# decide, not services.logind.
 #
-# Cinnamon's csd-power holds logind's handle-lid-switch inhibitor for the
-# whole session, so the dconf keys below (not services.logind) decide what a
-# lid close does. lid-guard flips them between `idleAction` and "nothing".
-#
-# "Work in flight" (the user's definition: a close proxy to "no work ongoing,
-# delegated work waiting to be picked up included"):
-#   - an open turn: UserPromptSubmit/PostToolUse mark it, Stop/StopFailure/
-#     PermissionRequest/SessionEnd clear it. A permission prompt is idle:
-#     nothing progresses behind a closed lid until someone answers it. An
-#     approved Bash command is still covered while it runs, by the process
-#     scan below (foreground commands also write tasks/*.output).
-#   - a background subagent: SubagentStart .. SubagentStop, one marker each;
-#     its own PermissionRequest clears it, its next PostToolUse restores it
-#   - every marker also lapses after idleTtlMinutes with no hook event for it,
-#     which bounds what no hook reports (an ESC interrupt skips Stop)
-#   - a background Bash command: a process holding the harness's
-#     /tmp/claude-<uid>/<project>/<session>/tasks/<id>.output open, counted
-#     only while younger than bashCapMinutes so a dev server left running
-#     ages out instead of pinning the machine awake
-#
-# Markers live under $XDG_RUNTIME_DIR/agent-activity/<session>/ and record
-# the agent's pid; a dead pid (crashed pane) is ignored and reaped. The hook
-# wiring lives in ~/.claude/settings.json (synced to Codex by
-# ai-client-config) and calls `agent-activity mark` with the hook JSON on
-# stdin. A 30 s timer reconciles for ageing and dead pids; hooks reconcile
-# immediately on every state change. Every failure falls back to
-# `idleAction` — the machine suspends rather than cooks in a bag.
-#
-# Asserted by tests/desktop.nix (vm-desktop).
+# Work in flight: an open turn or background subagent (hook markers, wired in
+# ~/.claude/settings.json, that lapse after idleTtlMinutes without an event, as
+# an ESC interrupt skips Stop), or a harness tasks/<id>.output held open for
+# under bashCapMinutes. A pending permission prompt is idle. Every failure falls
+# back to idleAction: the machine suspends rather than cooks in a bag.
 let
   idleAction = "suspend";
   bashCapMinutes = 45;

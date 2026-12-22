@@ -1,18 +1,11 @@
 { pkgs, relay ? null }:
 
-# github-app-mcp-server — the GitHub MCP server, authenticated as the GitHub
-# App, for jonathan's MCP clients. It never touches the App key: it resolves
-# the installation from ~/.config/github-app/config
-# (home/github-app-installations.nix) and relays stdio to the App key
-# broker's MCP socket (modules/nixos/github-app-broker), where
-# github-mcp-server runs as the key's owner and refreshes its own tokens.
-#
-# Contract: `github-app-mcp-server [--owner <login>] <server args...>`. An
-# optional leading `--owner <login>` selects that owner's App installation
-# and is consumed here; there is no fallback to the personal installation.
-# The remaining args reach the server unchanged and each must be one word;
-# the broker admits only tool-policy flags. MCP toolsets and tool exclusions
-# are policy and live only in ai-client-config, never here.
+# github-app-mcp-server [--owner <login>] <server args...>: the GitHub MCP
+# server as the GitHub App. It never touches the App key: it resolves the
+# installation from ~/.config/github-app/config and relays stdio to the App key
+# broker's MCP socket. --owner has no fallback to the personal installation.
+# The other args pass through, one word each; the broker admits only
+# tool-policy flags. Toolsets and tool exclusions live in ai-client-config.
 let
   sockets = import ../modules/nixos/github-app-broker/sockets.nix;
   installations = import ./github-app-installations.nix { inherit pkgs; };

@@ -1,19 +1,8 @@
 { lib, pkgs, config, ... }:
-# Global git-hook registry.
-#
-# The user's core.hooksPath (set in home/jonathan.nix) is
-# ~/.config/git/hooks, meaning every git repo shares one hook file per
-# event. Multiple consumers therefore cannot each own their own
-# .config/git/hooks/pre-push via home.file — the second module would
-# clobber the first.
-#
-# This module owns the file and exposes homeGitHooks.prePush as a
-# list of { name; repoPath; body; } entries. Consumer modules register
-# a dispatch by adding to the list; this module renders one bash
-# script that runs each entry's body when `git rev-parse
-# --show-toplevel` matches its repoPath. Every entry's body runs
-# under `|| true` and the hook exits 0 unconditionally, so a
-# consumer's failure never blocks the push itself.
+# core.hooksPath (home/jonathan.nix) gives every repo one shared
+# ~/.config/git/hooks, so only one module can own pre-push. This one renders it
+# from homeGitHooks.prePush (matched on the repo toplevel) and prePushAll
+# (every repo). The hook exits 0, so a failing body never blocks the push.
 let
   cfg = config.homeGitHooks;
 

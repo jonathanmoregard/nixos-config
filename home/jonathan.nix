@@ -32,12 +32,11 @@ let
     *.tfstate
     *.tfstate.backup
   '';
-  # Placeholders Claude Code's Bash sandbox mounts (/dev/null devices) at the
-  # session repo root for protected paths that do not exist (measured on
-  # 2.1.330; upstream anthropics/claude-code#81602). "!/x/" re-includes x
-  # when it is a real directory, so a new file under a real .claude/skills
-  # or .vscode still shows. A new untracked regular file x (a first
-  # .mcp.json, say) is hidden too, as is a symlink to a directory.
+  # Placeholders that Claude Code's Bash sandbox mounts (/dev/null devices) at
+  # the repo root for protected paths that do not exist. "!/x/" re-includes x
+  # when it is a real directory, so new files under a real .claude/skills or
+  # .vscode still show; a new untracked regular file x (a first .mcp.json)
+  # stays hidden, as does a symlink to a directory.
   sandboxPlaceholders = [
     ".bash_profile" ".bashrc" ".gitconfig" ".gitmodules" ".idea" ".mcp.json"
     ".profile" ".ripgreprc" ".vscode" ".zprofile" ".zshrc"
@@ -59,9 +58,8 @@ in
     nodejs_22
     pnpm
     gitleaks
-    # `gh` here is the App-token wrapper (home/gh-host-token.nix), not pkgs.gh:
-    # it shadows /run/current-system/sw/bin/gh and fails closed without a
-    # fresh host token.
+    # The App-token wrapper (home/gh-host-token.nix), not pkgs.gh: it shadows
+    # the system gh and fails closed without a fresh host token.
     ghHost.gh
     ghHost.credentialHelper
     # App-only credential wrapper; the pinned server itself stays off PATH.
@@ -71,23 +69,16 @@ in
     # The git-broker MCP (~/.claude/mcps/git-broker) runs every Git op
     # inside bwrap resolved from PATH and fails closed without it.
     bubblewrap
-    # claude-config's agent-e2e grader parses each refused Bash command with
-    # `shfmt` (tests/agent-e2e/_lib/denied.py), so `denied` can tell which
-    # command a flag belongs to.
+    # claude-config's agent-e2e grader parses refused Bash commands with shfmt.
     shfmt
-    # Fonts
     nerd-fonts.jetbrains-mono
-    # Dev toolchains
     rustc
     cargo
     # The agent-e2e broker's runs take this python3 off PATH.
     python3
     uv
     # Editor: see home/vscodium.nix (package, extensions, settings, keys).
-    # Intentionally NOT included (drift-scan 2026-04-19):
-    # - terraform: not used for now
-    # - yt-dlp: not wanted
-    # - virt-manager / libvirtd stack: not needed on this host
+    # Left out on purpose: terraform, yt-dlp, the virt-manager/libvirtd stack.
   ];
 
   programs.git = {
@@ -97,19 +88,16 @@ in
       user.email = "jonathan.more@hotmail.com";
       init.defaultBranch = "main";
       pull.rebase = true;
-      # GitHub App host token, fail closed (home/gh-host-token.nix). Absolute
-      # store path: git runs it as-is, no PATH lookup. The empty entry first
-      # resets any helper configured earlier (system config, a later
-      # `gh auth setup-git`), so nothing can answer for github.com ahead of
-      # the App token. tests/base.nix proves it with a decoy system helper.
+      # GitHub App token, fail closed (home/gh-host-token.nix). The empty entry
+      # first resets helpers configured earlier (system config, `gh auth
+      # setup-git`), so nothing answers for github.com ahead of the App token.
       credential."https://github.com".helper = [ "" "${ghHost.credentialHelper}/bin/gh-app-credential" ];
       # Send path=OWNER/NAME.git to the helper: one App installation covers
       # one owner, so the token is picked per owner (personal or org).
       credential."https://github.com".useHttpPath = true;
-      # GitHub over https only, so every fetch and push (agents' and the
-      # founder's own) goes through the App token above. The founder's SSH
-      # key is not registered on GitHub; these spellings would otherwise
-      # fail instead of reaching the repo.
+      # https only, so every fetch and push goes through the App token. The
+      # founder's SSH key is not on GitHub, so these spellings would fail
+      # anyway.
       url."https://github.com/".insteadOf = [
         "git@github.com:"
         "ssh://git@github.com/"
@@ -120,17 +108,11 @@ in
       core.hooksPath = "~/.config/git/hooks";
       core.excludesfile = "~/.config/git/ignore";
 
-      # ── Hardening ──────────────────────────────────────────────────
-      # Agents author branches on this machine and clone third-party
-      # repos into it, so a repo-local git setting is attacker-supplied
-      # input. Everything below is either an integrity check or a
-      # default-deny; none of it changes how a normal fetch/commit/push
-      # behaves. Behaviour-changing items (pull.ff only, commit signing)
-      # deliberately stay out.
+      # Hardening: agents clone third-party repos here, so repo-local git
+      # config is attacker input. Everything below is an integrity check or a
+      # default-deny and leaves a normal fetch, commit or push unchanged.
 
-      # Object integrity. These are three separate code paths — clone
-      # and fetch (transfer/fetch) and push (receive) — so setting one
-      # does not cover the others.
+      # Separate code paths: setting one does not cover the others.
       transfer.fsckObjects = true;
       fetch.fsckObjects = true;
       receive.fsckObjects = true;
@@ -139,11 +121,9 @@ in
       transfer.bundleURI = false;
       fetch.prune = true;
 
-      # Transport: default-deny, then re-allow only what is used.
-      # git:// is unauthenticated and unencrypted; ext:: executes a
-      # command named in the remote URL. `file` stays at `user` so
-      # direct local clones and worktree operations still work while
-      # submodule/recursive contexts cannot reach it.
+      # Default-deny transports. git:// is unauthenticated; ext:: runs a
+      # command named in the remote URL. `file` stays at `user` so local clones
+      # and worktrees work while submodule contexts cannot reach it.
       protocol.version = 2;
       protocol.allow = "never";
       protocol.https.allow = "always";
@@ -153,10 +133,8 @@ in
       protocol.ext.allow = "never";
       http.sslVerify = true;
 
-      # core.fsmonitor names a command git runs during ordinary status
-      # and diff. A cloned repo can set it repo-locally, which turns
-      # `git status` in that tree into code execution. Nothing here uses
-      # fsmonitor, so pin it off instead of leaving it settable.
+      # core.fsmonitor names a command git runs on status and diff, and a
+      # cloned repo can set it repo-locally. Nothing here uses it.
       core.fsmonitor = false;
       core.protectNTFS = true;
       core.protectHFS = true;
@@ -164,50 +142,29 @@ in
       # CVE-2024-32002: a crafted submodule can write into .git/hooks
       # during a recursive clone. No repo here uses submodules.
       submodule.recurse = false;
-      # Refuse to treat a directory as a bare repo unless GIT_DIR names it.
-      # Stops the embedded-bare-repo trick: a hostile repo commits a bare
-      # repo directory inside itself, git discovery picks it up, and an
-      # ordinary `git status` in that tree runs the attacker's hooks,
-      # core.fsmonitor and diff.external.
-      #
-      # The cost is that `git -C ~/Repos/nixos-config ...` is refused, and
-      # that is how this repo's own change flow used to start. #184 shipped
-      # the setting without moving the callers and broke every worktree
-      # operation, which also turned the daily nixos-worktree-sweep into a
-      # silent no-op. The callers now anchor on the `main` worktree instead:
-      # same refs, same worktree list, no discovery of a bare repo requested.
-      # See the `ncfg` helper below, CLAUDE.md, and the nixos-config-dev
-      # skill. The bare repo itself is unchanged and is still the shared
-      # object store.
-      #
-      # `git worktree add` from a linked worktree is the supported path;
-      # GIT_DIR=<bare> remains the escape hatch for the one bootstrap case
-      # (recreating the `main` worktree itself). tests/base.nix asserts the
-      # workflow rather than the setting, so a future change that breaks the
-      # flow fails the gate whatever it is called.
+      # Refuse a bare repo unless GIT_DIR names it: a hostile repo can commit a
+      # bare repo inside itself, and discovery would run its hooks, fsmonitor
+      # and diff.external on an ordinary `git status`. The cost: `git -C
+      # ~/Repos/nixos-config` is refused, so callers anchor on the `main`
+      # worktree (`ncfg` below); GIT_DIR=<bare> is the escape hatch for
+      # recreating `main`.
       safe.bareRepository = "explicit";
 
-      # Never guess an identity from hostname/username. An agent commit
-      # carries the configured author or it fails loudly, rather than
-      # landing as jonathan@dellan.
+      # Never guess an identity from hostname/username: an agent commit carries
+      # the configured author or fails loudly.
       user.useConfigOnly = true;
 
-      # Forensics. reflogExpireUnreachable governs entries orphaned by
-      # force-push, reset and rebase — the exact history that answers
-      # "what did that get overwritten with" — and defaults to 30 days.
+      # Forensics. reflogExpireUnreachable covers entries orphaned by
+      # force-push, reset and rebase; the default is 30 days.
       gc.reflogExpire = "180.days";
       gc.reflogExpireUnreachable = "90.days";
     };
   };
 
-  # Global gitignore. Second line of defence behind the gitleaks
-  # pre-commit hook below: gitleaks catches secrets by content, this
-  # catches the well-known filenames by shape, in every repo on this
-  # machine including ones an agent clones and commits into.
-  #
-  # Deliberately NOT ignored: .npmrc — pnpm workspaces legitimately
-  # commit one, and silently dropping it from `git add -A` would be a
-  # confusing failure. The gitleaks hook covers the `_authToken=` case.
+  # Second line of defence behind the gitleaks pre-commit hook: gitleaks
+  # catches secrets by content, this catches well-known filenames, in every
+  # repo. .npmrc is not ignored: pnpm workspaces commit one. gitleaks covers
+  # its `_authToken=` case.
   home.file.".config/git/ignore".text = globalGitIgnore;
 
   # Claude's sandboxed Bash points core.excludesFile here (claude-config
@@ -216,15 +173,13 @@ in
   home.file.".config/git/ignore-claude-sandbox".text = globalGitIgnore
     + pkgs.lib.concatMapStrings (p: "/${p}\n!/${p}/\n") sandboxPlaceholders;
 
-  # Husky pre-commit hook helper — loads nvm so node-based hooks find the
-  # right binary regardless of which shell the commit was made from.
+  # Loads nvm so node-based husky hooks find the right binary from any shell.
   home.file.".huskyrc".text = ''
     # Load nvm for husky hooks
     export NVM_DIR="$HOME/.nvm"
     [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
   '';
 
-  # gitleaks pre-commit hook — blocks commits containing secrets
   home.file.".config/git/hooks/pre-commit" = {
     executable = true;
     text = ''

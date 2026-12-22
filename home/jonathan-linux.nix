@@ -1,13 +1,11 @@
 { config, pkgs, lib, ... }:
 let
-  # The wellbeing tracker jobs need python-dateutil (habit-tracker.py)
-  # plus stdlib, as an absolute store path.
+  # The wellbeing tracker jobs need python-dateutil (habit-tracker.py).
   wellbeingPython = pkgs.python3.withPackages (ps: with ps; [ python-dateutil ]);
 
-  # PATH for the scheduled jobs below (what the user crontab used to set).
-  # nix-profile paths first so user-installed binaries win over the
-  # system; /run/wrappers/bin last so a job can't accidentally resolve to
-  # a setuid wrapper ahead of its nix-profile equivalent.
+  # PATH for the scheduled jobs. nix-profile first so user binaries win;
+  # /run/wrappers/bin last so a job never resolves to a setuid wrapper ahead of
+  # its nix-profile equivalent.
   jobPath = lib.concatStringsSep ":" [
     "${config.home.homeDirectory}/.nix-profile/bin"
     "/etc/profiles/per-user/${config.home.username}/bin"
@@ -17,27 +15,10 @@ let
     "/bin"
   ];
 
-  # RSI daily reviewer. Three stacked failures killed the naive
-  # `claude --print --allowedTools "... Write(...)"` cron approach:
-  #   1. path-scoped Write(...) grants passed via --allowedTools never
-  #      register headless (probed 2026-08-01: unscoped "Write" writes,
-  #      "Write(/tmp/x/*)" and "Write(/tmp/x/**)" both deny);
-  #   2. even a registered Write is refused for any path under ~/.claude/
-  #      by Claude Code's built-in sensitive-path gate, which --print
-  #      short-circuits from ask into deny (probed: --allowedTools,
-  #      --settings allow-rule and unscoped grants all lose to it);
-  #   3. `crontab -e` installs were wiped on every rebuild by the
-  #      declared crontab (since replaced by the user timers below).
-  # So the reviewer model runs READ-ONLY (Read/Glob/Grep — which also
-  # means a prompt-injected transcript can't make it write anywhere) and
-  # emits proposals as delimited stdout blocks; a trusted sink parses
-  # and persists them. Proposer emits, pipeline persists.
-  #
-  # The sink enforces: basename-only *.md filenames (no traversal), no
-  # overwrite of existing proposals, content-id dedup against the sink's
-  # ledger, atomic publish, 64 KiB body cap, 10 proposals per run. Model
-  # output is downstream of untrusted transcript content, so every one of
-  # these is a security boundary, not tidiness.
+  # Sink for the RSI daily reviewer, which runs read-only and emits proposals as
+  # delimited stdout blocks: headless Claude cannot write under ~/.claude. Model
+  # output is downstream of untrusted transcripts, so every check below is a
+  # security boundary.
   rsiProposalSink = pkgs.writers.writePython3Bin "rsi-proposal-sink" { } ''
     import datetime
     import hashlib
@@ -340,31 +321,18 @@ let
         sys.exit(2)
   '';
 
-  # Deterministic inputs for the nightly review, computed here rather than
-  # asked of the model. The review runs with Read/Glob/Grep only, and
-  # Glob caps at 100 matches returned oldest-first: over a sessions dir of
-  # thousands it never reached the newest twelve, so every night spent
-  # turns improvising a different (and day-boundary-drifting) workaround
-  # for prompt.md Step 2. This prints a markdown block with
-  #   1. the Step 2 window: top-level <sessions>/<id>/final.json, mtime
-  #      within 24h, newest first, at most 12; oversize (>32 KiB) ones
-  #      listed as skipped instead;
-  #   2. the proposal inventory (path + status, every category, archived
-  #      and rejected included) so dedup is a comparison, not a sweep.
-  # Exit 3 = nothing in the window. The block is still printed, with the
-  # window marked empty, so a run fed only by PR review feedback keeps its
-  # inventory. Manifest eligibility (sessionend complete) stays with the
-  # model per prompt.md Step 2.
+  # Computed here because the reviewer's Glob returns at most 100 matches,
+  # oldest first, and never reaches the newest sessions. Exit 3 = nothing in the
+  # session window; the block is still printed so a run fed only by PR feedback
+  # keeps its inventory.
   rsiReviewInputs = pkgs.writeShellApplication {
     name = "rsi-review-inputs";
     runtimeInputs = [ pkgs.coreutils pkgs.findutils pkgs.gawk ];
     text = builtins.readFile ./rsi-review-inputs.sh;
   };
 
-  # The user's own PR review comments, a second review input. The
-  # script's docstring states what it collects and why PR conversation
-  # comments are left out. Its GitHub identity is the App installation
-  # token, through the gh wrapper passed below as --gh.
+  # The user's own PR review comments, a second review input. Authenticated as
+  # the App installation through the gh wrapper passed as --gh.
   rsiPrFeedback = pkgs.writers.writePython3Bin "rsi-pr-feedback" { }
     (builtins.readFile ./rsi-pr-feedback.py);
   ghApp = (import ./gh-host-token.nix { inherit pkgs; }).gh;
@@ -377,24 +345,12 @@ let
     };
   };
 
-  # Unattended scheduled jobs: systemd user timers, formerly the declared
-  # user crontab. Times are Europe/Stockholm wall clock (the crontab's
-  # CRON_TZ). Unlike cron, a missed tick runs late instead of not at all: one
-  # missed while suspended runs on resume (systemd.timer(5)), and Persistent
-  # does the same for one missed while powered off. Every job is
-  # unattended, so any `claude` it spawns is a machine session that
-  # session-reflect skips: CLAUDE_PIPELINE_INTERNAL=1 is set on all of them.
+  # Unattended scheduled jobs as systemd user timers, Europe/Stockholm wall
+  # clock. A tick missed while suspended runs on resume, and Persistent does
+  # the same for one missed while powered off. CLAUDE_PIPELINE_INTERNAL=1 marks
+  # any `claude` they spawn as a machine session, which session-reflect skips.
+  # No job commits, pushes or merges unreviewed code; that goes through PRs.
   #
-  # Removed on purpose, not to come back as timers:
-  #   - token-optimizer upstream-merge autosync (2026-10-03): merged
-  #     third-party hook code into a live plugin with no human review.
-  #   - aggregator and ~/.claude auto-commit + push (2026-11-23, 2026-08-31):
-  #     ~/.claude is the running configuration, served read-only from a
-  #     deploy clone (modules/nixos/claude-runtime-deploy.nix); an unattended
-  #     author committing whatever a session left half-finished is exactly
-  #     what that replaced. Work reaches master through worktrees and PRs.
-  #   - permission-ledger nightly evaluator (2026-12): deleted from
-  #     claude-config.
   # Exit 0 when the Stockholm wall-clock hour is in [$1, $2).
   withinHours = pkgs.writeShellScript "within-hours" ''
     h=$(TZ=Europe/Stockholm ${pkgs.coreutils}/bin/date +%H)
@@ -433,17 +389,11 @@ let
       exec = "${pkgs.python3}/bin/python3 ${config.home.homeDirectory}/.claude/scripts/upstream-drift.py";
       log = "upstream-drift.log";
     };
-    # Recursive Self-Improvement daily reviewer. Off-peak 03:20 so the
-    # headless `claude --print` subagent doesn't contend with the wellbeing
-    # trackers. The wrapper reads components.daily_review from
-    # ~/.claude/recursive-self-improvement/config/config.json and exits
-    # before spending anything unless it is exactly true, so pausing it is a
-    # JSON edit, not a rebuild. The model runs read-only and emits stdout
-    # proposal blocks a trusted sink persists; see rsiDailyReview above.
-    # A tick missed while suspended is skipped, as under cron, rather than
-    # spending an hour of Opus at morning resume: the run is allowed only
-    # between 03:00 and 05:00. A manual `systemctl --user start` outside that
-    # window is skipped too; run the binary directly instead.
+    # Recursive Self-Improvement daily reviewer. The wrapper exits before spending
+    # anything unless components.daily_review in
+    # ~/.claude/recursive-self-improvement/config/config.json is true. The hours
+    # window skips a tick missed while suspended, and a manual start outside it
+    # too, so run the binary directly.
     rsi-daily-review = {
       description = "Recursive Self-Improvement daily reviewer";
       onCalendar = "*-*-* 03:20:00";
@@ -451,12 +401,10 @@ let
       exec = "${rsiDailyReview}/bin/rsi-daily-review";
       log = "review-agent.log";
     };
-    # Keep the research-agent working copy current for the feature VM, which
-    # bind-mounts this checkout. Production does NOT read it: the research
-    # microvm mounts the pinned research-agent-src store path. To ship a
-    # merged guest fix to production, bump research-agent-src and rebuild.
-    # --ff-only so a dirty or diverged tree fails loudly into the log
-    # instead of fabricating a merge commit in the feature VM's source.
+    # Keeps the research-agent working copy current for the feature VM, which
+    # bind-mounts it. Production mounts the pinned research-agent-src store
+    # path, so a guest fix ships by bumping that and rebuilding. --ff-only: a
+    # dirty or diverged tree fails into the log instead of merging.
     research-agent-pull = {
       description = "Fast-forward the research-agent working copy";
       onCalendar = "*-*-* *:00/30:00";
@@ -498,31 +446,26 @@ in
     ./research-agent-mcp.nix
     ./ha-mcp.nix
     ./aggregator-mcp-backend.nix
-    # Must stay AFTER ./jonathan.nix: it redefines claude()/claudee()
-    # through `programs.zsh.initContent = lib.mkAfter`, and the later
-    # definition is the one the shell keeps.
+    # Must stay after ./jonathan.nix: it redefines claude()/claudee() with
+    # lib.mkAfter, and the later definition wins.
     ./claude-egress-slice.nix
   ];
 
-  # Point Gemini-aware tools at the agenix-decrypted key path. Consumers
-  # (prose-decorate --audio, future Gemini tools) read this env var and
-  # do `Path($GEMINI_API_KEY_FILE).read_text().strip()` — wrapping with
-  # writeShellApplication is unnecessary because home.sessionVariables
-  # reach interactive shells (which is where prose-decorate runs).
+  # Gemini tools read the key from this path. A session variable is enough
+  # because prose-decorate runs from interactive shells.
   home.sessionVariables.GEMINI_API_KEY_FILE = "/run/agenix/gemini-api-key";
 
-  # Offline prompt-injection classifier behind ~/.claude's scan_content.py
-  # (the RSI auto-research pass). Without it that pass reports
-  # "unavailable" and emits samples unscanned.
-  # See overlays/prompt-injection-scan.nix.
+  # prompt-injection-scan: the offline classifier behind ~/.claude's
+  # scan_content.py; without it the RSI auto-research pass emits samples
+  # unscanned.
   # secret-redact: the ~/.claude output hooks call it on every tool result and
-  # withhold the result when it is missing. See overlays/secret-redact.nix.
+  # withhold the result when it is missing.
   home.packages = [ pkgs.prompt-injection-scan pkgs.secret-redact ];
 
-  # Several scheduled jobs append to ~/.claude/logs/; systemd fails a unit
-  # whose StandardOutput file cannot be opened, so the directory must exist.
-  # mkdir via activation rather than a home.file .keep: HM aborts activation
-  # outright if a regular file already sits at the .keep path.
+  # Scheduled jobs append to ~/.claude/logs/, and systemd fails a unit whose
+  # StandardOutput file cannot be opened. Created by activation, not a
+  # home.file .keep: HM aborts activation if a regular file already sits at
+  # that path.
   home.activation.ensureClaudeLogsDir = lib.hm.dag.entryAfter ["writeBoundary"] ''
     mkdir -p "$HOME/.claude/logs"
   '';
@@ -537,7 +480,7 @@ in
       # Outside the window the run is a condition skip, not a failure.
       ExecCondition = "${withinHours} ${toString job.hours.from} ${toString job.hours.until}";
     } // lib.optionalAttrs (job ? log) {
-      # stderr inherits stdout, as the crontab's `>> log 2>&1` did.
+      # stderr inherits stdout.
       StandardOutput = "append:${config.home.homeDirectory}/.claude/logs/${job.log}";
     };
   }) scheduledJobs;
@@ -551,11 +494,8 @@ in
     Install.WantedBy = [ "timers.target" ];
   }) scheduledJobs;
 
-  # router-agent expects ~/.config/router/paths.yaml. Project is cloned
-  # by cloneRepos activation but its config dir lives outside the repo.
-  # Content migrated 1:1 from the prior Mint install (mint-backup-2026-05-05).
-  # Contains no secrets — just Dropbox roots and local-state directory
-  # paths.
+  # router-agent reads ~/.config/router/paths.yaml, which lives outside its
+  # cloned repo. Paths only, no secrets.
   home.file.".config/router/paths.yaml".text = ''
     version: 1
 

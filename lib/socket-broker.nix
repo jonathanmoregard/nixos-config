@@ -1,9 +1,7 @@
-# A key broker's two systemd halves, used by modules/nixos/github-app-broker.
-# The pattern: a secret only `user` can
-# read, used by per-connection service instances running as `user`, reached
-# over a root-owned unix socket that only `clientsGroup` (and root) may
-# connect to. Agents run as a client uid, so they get what the secret is for
-# and never the secret.
+# A key broker's two systemd halves, used by modules/nixos/github-app-broker:
+# a secret only `user` can read, used by per-connection instances running as
+# `user`, behind a root-owned socket only `clientsGroup` and root may connect
+# to. Clients get what the secret is for, never the secret.
 #
 #   brokers = import ../../lib/socket-broker.nix;
 #   systemd.sockets.foo = brokers.brokerSocket { clientsGroup = "foo-clients"; description = "…"; path = "/run/foo/foo.sock"; };
