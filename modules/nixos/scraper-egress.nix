@@ -32,11 +32,10 @@
           172.16.0.0/12,
           192.168.0.0/16
         } counter reject
-        # IPv6: nothing new leaves the guest. It is meant to be IPv4-only,
-        # and SLIRP's v6 reaches host-local ground (fec0::2 = host ::1,
-        # the host's ULA and tailscale addresses). Public egress is
-        # carried by IPv4; chromium falls back on the immediate reject.
-        # TCP/UDP only, so ICMPv6 neighbour discovery is left alone.
+        # IPv6: nothing new leaves. SLIRP's v6 reaches host-local ground
+        # (fec0::2 is the host's ::1); public egress uses IPv4, and chromium
+        # falls back on the immediate reject. TCP/UDP only, so neighbour
+        # discovery still works.
         meta nfproto ipv6 meta l4proto { tcp, udp } counter reject
       }
     '';

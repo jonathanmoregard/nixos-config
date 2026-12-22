@@ -1,39 +1,12 @@
 """VSCodium settings drift: the pre-merge recorder and the hourly report.
 
-Both halves live here, sharing ONE leaf-diff, because the recorder and the
-report must never disagree about what counts as drift. Two copies of this
-comparison would let the hourly report call a key clean that the merge had
-just discarded, which is the "looks observed, isn't" failure this repo
-keeps naming.
+Both share one leaf-diff so they never disagree about what counts as drift.
 
-WHY A RECORDER EXISTS
-
-home-manager's `programs.vscodium.profiles.<p>.mutableUserSettings` merges
-declared settings over whatever is live. The merge is `$dynamic * $static`,
-so DECLARED WINS: a setting changed in the Settings UI that is ALSO
-declared in home/vscodium.nix is silently reverted on the next deploy with
-no trace anywhere. That is the same silent-loss class as the `force = true`
-this change replaced. jq's `*` is worse than it looks for arrays — it
-replaces them wholesale, so one added `textMateRules` entry discards the
-declared list's siblings and then loses the addition too.
-
-The evidence only exists BEFORE the merge runs, so this records it there.
-Afterwards live == declared for every overlapping key and the hourly probe
-can see nothing.
-
-Keys live but NOT declared are the opposite case: the merge preserves them
-across reboot and deploy, which is the whole point of the mutable layer.
-They are reported as the promotion queue.
-
-WHAT THIS TOOL NEVER DOES
-
-It never moves, rewrites or deletes the live settings file. An earlier
-draft quarantined a file it could not parse, so that home-manager's
-`exit 1` could not poison the deploy SHA. That is the wrong trade twice
-over: the deploy is protected at the activation-entry level instead (see
-home/vscodium.nix), and quarantining a file mid-edit during an unattended
-webhook deploy is itself silent loss. An unparseable file is recorded and
-left exactly where it is.
+home-manager's mutableUserSettings merges declared over live with jq `*`, so a
+UI change to a declared key is silently reverted on deploy; `record` captures
+it before the merge. Undeclared live keys survive and are reported as the
+promotion queue. The live file is never moved, rewritten or deleted, even when
+it does not parse.
 """
 
 from __future__ import annotations
@@ -57,34 +30,16 @@ MAX_RECORDED_OVERRIDES = 200
 # extension rewrites on its own schedule. Reporting these would fire on
 # every rebuild without anything having drifted.
 IGNORED_PREFIXES = (
-    # Only the one claudeCode key whose declared value is a store path, NOT
-    # the subtree. `claudeCode.` used to be ignored wholesale, which hid the
-    # extension's own permission settings -- a live
-    # `claudeCode.allowDangerouslySkipPermissions: true` or
-    # `claudeCode.initialPermissionMode: "bypassPermissions"` is undeclared,
-    # so the merge PRESERVES it, so it would have outlasted every deploy
-    # while never appearing in a report. Found in review.
+    # Only the one claudeCode key that is a store path: the rest of the subtree
+    # holds the extension's permission settings, which must be reported.
     "claudeCode.claudeProcessWrapper",
     "rust-analyzer.server.path",
     "nix.serverPath",
 )
 
-# Leaf paths where a wrong value silently removes a guard instead of
-# changing an appearance: what is allowed to run, and what gets verified.
-#
-# Every one of these is declared in home/vscodium.nix, so the merge reverts
-# a live edit to it. This list is for the keys that are NOT -- a sibling
-# setting, a new one from an editor upgrade, one an extension introduces.
-# Those are preserved by the merge and outlast reboot and deploy, exactly
-# like a cosmetic key, which is why they are reported apart from it:
-# "undeclared colour theme" and "undeclared workspace-trust switch" are
-# the same shape on disk and nothing like the same finding.
-#
-# Prefix-matched, so `security.` covers a key that does not exist yet. Erring
-# wide is the right error: `security.` and `telemetry.` also sweep in a few
-# cosmetic toggles (`security.workspace.trust.banner`,
-# `telemetry.feedback.enabled`), which costs one over-escalated line in a
-# report, while a missed prefix costs a guard nobody is told about.
+# Leaf paths where a wrong value removes a guard rather than changing an
+# appearance. The merge reverts declared ones; this flags undeclared ones, and
+# prefix matching covers keys that do not exist yet.
 SENSITIVE_PREFIXES = (
     "security.",
     "task.allowAutomaticTasks",
@@ -97,18 +52,12 @@ SENSITIVE_PREFIXES = (
     "git.confirmForcePush",
     "http.proxy",
     "telemetry.",
-    # Auto-approving an agent's tool calls from the editor's own settings.
-    # The whole `chat.tools.` subtree, not a single key: the editor spells
-    # these `chat.tools.global.autoApprove`,
-    # `chat.tools.terminal.autoApprove`, `chat.tools.edits.autoApprove` and
-    # `chat.tools.terminal.enableAutoApprove` (verified against the deployed
-    # 1.143 build), and the set has been renamed at least once already.
+    # Auto-approving an agent's tool calls. The whole `chat.tools.` subtree:
+    # the editor has several autoApprove keys there and has renamed them
+    # before.
     "chat.tools.",
-    # The Claude Code extension's own permission settings. `bypassPermissions`
-    # is one of initialPermissionMode's enum values, and
-    # allowDangerouslySkipPermissions is the switch that admits it.
-    # environmentVariables is listed because it sets the env of the spawned
-    # claude process.
+    # The Claude Code extension's permission settings; environmentVariables
+    # sets the spawned claude process's env.
     "claudeCode.allowDangerouslySkipPermissions",
     "claudeCode.initialPermissionMode",
     "claudeCode.environmentVariables",
@@ -116,37 +65,20 @@ SENSITIVE_PREFIXES = (
 
 
 class SettingsUnparseable(Exception):
-    """The live file's CONTENT is bad.
-
-    Distinct from every other failure — a missing json5 in our own
-    closure, an unreadable path, a bug in here — because the remedy is
-    opposite. A bad file is the user's to fix and must be reported as
-    such; our own fault must not be dressed up as theirs. An earlier draft
-    conflated them and reported a perfectly valid settings.json as broken.
-    """
+    """The live file's content is bad, as opposed to a fault in this tool."""
 
 
 def render_path(parts: list[str]) -> str:
-    """Render a leaf path for humans.
-
-    VS Code setting keys contain dots of their own (`editor.formatOnSave`),
-    so joining with "." would be ambiguous the moment a language block
-    nests one. Arrow-joined components stay unambiguous:
-    `[html] -> editor.formatOnSave`.
-    """
+    """Arrow-join a leaf path: setting keys contain dots of their own."""
     return " -> ".join(parts)
 
 
 def canonical(path: str) -> str:
-    """A rendered path as VS Code's own dotted key.
+    """Dotted form of a rendered path, which the prefix lists match against.
 
-    `render_path` arrow-joins components so a nested key stays unambiguous
-    for a human reader, but every prefix in the two lists below is spelled
-    the way VS Code spells a setting — with dots. Matching the rendered form
-    against them silently fails for anything nested: VS Code's config parser
-    honours `{"security": {"workspace.trust.enabled": false}}`, which renders
-    as `security -> workspace.trust.enabled`, and that does not start with
-    `security.`. Both prefix checks therefore match on this form instead.
+    A nested spelling such as {"security": {"workspace.trust.enabled": false}}
+    renders as `security -> workspace.trust.enabled` and would not match
+    `security.` otherwise.
     """
     return path.replace(" -> ", ".")
 
@@ -161,16 +93,14 @@ def is_ignored_path(path: str) -> bool:
 
 
 def is_sensitive(path: str) -> bool:
-    """Whether a rendered leaf path names a guard rather than an appearance."""
     return canonical(path).startswith(SENSITIVE_PREFIXES)
 
 
 def flatten_leaves(value, parts: list[str] | None = None) -> dict:
     """Every leaf of a settings object, keyed by its rendered path.
 
-    Not expressible as `diff(value, {})`: an absent counterpart stops that
-    walk at the first level and hands back whole subtrees, so a nested
-    promotion would never retire its override record.
+    Not diff(value, {}): that stops at the first level and returns whole
+    subtrees, so a nested promotion would never retire its override record.
     """
     parts = parts or []
     if isinstance(value, dict) and value:
@@ -184,24 +114,15 @@ def flatten_leaves(value, parts: list[str] | None = None) -> dict:
 def diff(live: dict, declared: dict, parts: list[str] | None = None) -> list[dict]:
     """Classify every leaf where live and declared disagree.
 
-    Mirrors the merge's deep-merge semantics: a dict on both sides
-    recurses, so a user's extra nested key under `"[html]"` is reported on
-    its own rather than dragging its declared siblings in with it. Arrays
-    are leaves, which matches jq `*` replacing them wholesale.
+    Dicts on both sides recurse, like the merge; arrays are leaves, as jq `*`
+    replaces them wholesale.
 
     kind:
-      undeclared — live has it, declared does not. Survives the merge.
-      overridden — both have it and they differ. About to be reverted.
+      undeclared: live has it, declared does not. Survives the merge.
+      overridden: both have it and they differ. About to be reverted.
 
-    KNOWN LIMITATION, deliberate: a declared key the user DELETES in the UI
-    is not detected. Absent-from-live and never-written-to-live are the
-    same state on disk, so reporting deletions would need a snapshot of the
-    last merged file, and without one every declared key floods in as a
-    deletion the first time the live file is sparse — which is exactly what
-    VSCodium leaves after a settings reset. The flood is worse than the
-    missing signal: a declared key cannot be removed from the UI anyway,
-    since the merge re-asserts it, so removing it from home/vscodium.nix is
-    the only path that works and it is a PR either way.
+    A declared key deleted in the UI is not detected: absent and never
+    written look the same on disk, and the merge re-asserts it anyway.
     """
     parts = parts or []
     out: list[dict] = []
@@ -230,12 +151,10 @@ def load_declared(path: str) -> dict:
 
 
 def load_live(path: str) -> dict:
-    """Parse the live file as JSON5.
+    """Parse the live file as JSON5: the Settings UI keeps JSONC comments.
 
-    VSCodium's own writes are valid JSON, but the Settings UI preserves
-    JSONC comments once a hand-edit introduces them. An empty or
-    whitespace-only file is `{}` — what VSCodium leaves after a reset, and
-    not a parse error.
+    An empty or whitespace-only file is `{}`, what VSCodium leaves after a
+    reset.
     """
     if json5 is None:
         raise RuntimeError("json5 module missing from the tool's closure")
@@ -293,9 +212,8 @@ def drop_marker(path: str) -> None:
 
 
 def cmd_record(args) -> int:
-    """Never fails. Activation runs this, and on this host a failed
-    home-manager activation poisons the deploy SHA — so our own bugs are
-    recorded for the hourly report to surface, not raised."""
+    """Never fails: activation runs this, and a failed activation poisons
+    the deploy SHA, so internal errors are recorded for the report."""
     paths = state_paths(args.state_dir)
     try:
         rc = _record(args, paths)
@@ -363,9 +281,8 @@ def _record(args, paths) -> int:
                 "discarded": discarded,
             }
 
-    # Retirement, which is what closes the loop: once the declared value
-    # equals what was discarded, the setting was promoted into
-    # home/vscodium.nix and the record has done its job.
+    # Retirement: once the declared value equals what was discarded, the
+    # setting was promoted into home/vscodium.nix and the record is done.
     flat_declared = flatten_leaves(declared)
     for path in list(recorded):
         if path in flat_declared and flat_declared[path] == recorded[path]["discarded"]:
@@ -425,13 +342,9 @@ def cmd_report(args) -> int:
             live = load_live(args.live)
             declared = load_declared(args.declared)
         except SettingsUnparseable as exc:
-            # The marker above is written only at activation, and this
-            # reporter is what runs in the hours between, so a file broken
-            # since the last deploy has no marker to be reported from -- and
-            # an unreadable settings file that yields no finding reads as a
-            # clean report. Emitted here, but deliberately not recorded:
-            # writing activation state from the hourly probe would invert
-            # whose job that is.
+            # The unparseable marker is written only at activation, so a file
+            # broken since the last deploy is reported here. Not recorded:
+            # activation state is not the hourly probe's to write.
             if not unparseable:
                 findings.append(finding(
                     "VSCodium settings file does not parse",
@@ -449,14 +362,10 @@ def cmd_report(args) -> int:
                 f"{args.live}: {type(exc).__name__}: {exc}",
             ))
         else:
-            # A whole undeclared SUBTREE arrives as one entry holding a dict
-            # (diff only recurses where both sides have the key), so it is
-            # expanded to leaves here before anything classifies it. VS Code's
-            # config parser honours the nested spelling, and `security` does
-            # not start with `security.` -- so a live file written as
-            # {"security": {"workspace.trust.enabled": false}} would otherwise
-            # be filed as one cosmetic promotion candidate named `security`.
-            # Found in review.
+            # An undeclared subtree arrives as one dict entry (diff recurses
+            # only where both sides have the key), so it is expanded to leaves
+            # first: {"security": {...}} would otherwise be one cosmetic
+            # candidate named `security`.
             undeclared: list[str] = []
             for entry in diff(live, declared):
                 if entry["kind"] != "undeclared":

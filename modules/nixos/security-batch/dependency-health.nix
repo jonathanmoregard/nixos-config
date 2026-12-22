@@ -6,6 +6,11 @@
 # Accepting happens in GitHub (dismiss the alert, `@dependabot ignore`, close
 # the PR), so there is no accepted.txt.
 #
+# The key belongs to a dedicated GitHub App with read-only Dependabot alerts,
+# Pull requests, Actions and Metadata and no other access, so it can only read.
+# The private key is the agenix secret github-dependency-health-app-key (root,
+# 0400, profiles/workstation/default.nix), handed over by LoadCredential;
+# gh-token mints one short-lived installation token per owner per run.
 { config, lib, pkgs, ... }:
 let
   app = {

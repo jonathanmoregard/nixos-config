@@ -42,6 +42,9 @@ let
 
   unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
+  # Backstop for the detector itself dying: killed, timed out, unable to start.
+  # Reached only through OnFailure, which also fires after an unhealthy verdict
+  # the script already announced; telling the two apart is its main job.
   healthFailureNotifyScript =
     pkgs.writeShellScript "aggregator-schema-health-failure-notify" (import ../../lib/script.nix ./aggregator-schema-health-failure-notify.sh {
       coreutils = pkgs.coreutils;

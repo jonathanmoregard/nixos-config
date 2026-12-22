@@ -1,8 +1,7 @@
 set -euo pipefail
 umask 0077
 tmp=$(mktemp /var/lib/scraper-bearer/.token.XXXXXX)
-# 32 bytes urandom → base64url (no '=' padding). ~43 ASCII chars,
-# unambiguous in HTTP headers, no escape concerns.
+# 32 random bytes as unpadded base64url: safe in HTTP headers.
 head -c 32 /dev/urandom | base64 -w0 | tr -d '=' | tr '+/' '-_' > "$tmp"
 # Readers: the owner (the host MCP, and the scraper VM's scraper user, which
 # has the same uid) and the scraper-bearer group (research-broker). Nobody

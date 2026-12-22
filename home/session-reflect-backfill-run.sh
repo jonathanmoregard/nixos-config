@@ -11,7 +11,7 @@ if [ ! -f "$SCRIPT" ]; then
   echo "$(date -Iseconds): drain not found at $SCRIPT, skipping" >> "$RUNLOG"
   exit 0
 fi
-# `cmd || rc=$?` keeps the real status under set -e (PR #67 lesson).
+# `cmd || rc=$?` keeps the real status under set -e.
 rc=0
 echo "$(date -Iseconds): drain start" >> "$RUNLOG"
 bash "$SCRIPT" >> "$RUNLOG" 2>&1 || rc=$?

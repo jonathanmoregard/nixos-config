@@ -1,28 +1,16 @@
 """Collect one GitHub user's PR review feedback for the nightly RSI review.
 
-Prints one markdown section for the review prompt and exits 0, or prints
-nothing and exits 3 when the window holds no feedback. Any other exit is a
-failure the caller treats as "no PR input".
+Prints one markdown section and exits 0, or prints nothing and exits 3 when
+the window holds no feedback; any other exit means "no PR input".
 
-Invariants:
-- GitHub is reached only through the gh binary named by --gh. The caller
-  passes the GitHub App wrapper (home/gh-host-token.nix), which reads the
-  installation token at ~/.cache/gh-tokens/host/token and fails when it is
-  missing or stale, with no fallback to a personal token.
-- That token must be a GitHub App installation token that reaches at least
-  one private repo; otherwise the run fails before collecting anything, so
-  a narrower token never yields silently partial feedback.
-- Every item is an inline review comment or a non-empty review body,
-  authored by --login and created at or after --since, on a pull request in
-  a non-archived repo owned by one of --owner.
-- PR conversation (issue) comments are never collected: the user's personal
-  token stays reachable to agents until it is revoked, so a conversation
-  comment under the user's login may be agent-written.
-- Comment text is untrusted. It reaches the prompt only as JSON string
-  values, one object per line, with <, > and & escaped, so no comment can
-  close the data block it sits in.
-- The block holds at most --max-bytes of items, newest first; the rest are
-  counted, not printed.
+GitHub is reached only through --gh, the GitHub App wrapper
+(home/gh-host-token.nix). The token must reach at least one private repo, or
+the run fails before collecting, so a narrower token never yields partial
+feedback. PR conversation comments are never collected: the user's personal
+token is reachable to agents, so a conversation comment under the user's
+login may be agent-written. Comment text is untrusted and reaches the prompt
+only as escaped JSON string values, one object per line, so no comment can
+close its data block.
 """
 import argparse
 import datetime
@@ -45,12 +33,10 @@ def gh_json(gh, args):
 
 
 def gh_pages(gh, endpoint):
-    """Every page of a paginated GitHub endpoint, as a list."""
     return gh_json(gh, ["api", "--paginate", "--slurp", endpoint])
 
 
 def gh_list(gh, endpoint):
-    """Every element of a paginated GitHub list endpoint."""
     return [item for page in gh_pages(gh, endpoint) for item in page]
 
 

@@ -237,6 +237,8 @@
   };
 
   # add-secret:insert-here
+  # add-secret (home/add-secret.nix) writes each new age.secrets block above the
+  # marker line, and refuses to run without that line.
 
   # research-agent microvm state. The VM's SSH host keys live on this RW
   # virtiofs share so the host's accept-new known_hosts pin stays valid across

@@ -30,13 +30,11 @@
     [permissions.repos_dev.filesystem]
     "/home/jonathan/.local/state/ai-router" = "write"
 
-    # Selectable read-only profile for delegated review jobs (ai-router
-    # `delegate --sandbox read-only`). With profiles active, Codex ignores
-    # `--sandbox read-only` and runs default_permissions, i.e. repos_dev
-    # (workspace-write over ~/Repos and ~/worktrees). Select this with
-    # `-c default_permissions="repos_readonly"` on `codex exec` AND on
-    # `codex exec resume` (a resume without it falls back to repos_dev).
-    # No write roots; :read-only has no network.
+    # Read-only profile for delegated review jobs (ai-router delegate --sandbox
+    # read-only). With profiles active, Codex ignores `--sandbox read-only` and
+    # runs default_permissions (repos_dev), so select this with
+    # `-c default_permissions="repos_readonly"` on both `codex exec` and
+    # `codex exec resume`. :read-only has no network.
     [permissions.repos_readonly]
     description = "Read-only review: no write roots, no network"
     extends = ":read-only"

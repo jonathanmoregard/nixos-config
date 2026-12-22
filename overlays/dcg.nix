@@ -31,22 +31,9 @@ let
     [general]
     verbose = false
 
-    # Pinned off, and the phase below asserts the pin holds.
-    #
-    # `general.self_heal_hook` defaults to TRUE upstream, and true means a
-    # denying bare-`dcg` invocation rewrites $HOME/.claude/settings.json
-    # (cli.rs:13262 — the path is hardcoded off $HOME). The probe below is
-    # exactly such an invocation, so a fixture that omitted this key ran it
-    # with self-heal ARMED and was harmless only because the sandbox HOME
-    # happened to contain no settings.json — an assumption about $TMPDIR
-    # that nothing asserted, and that a later `mkdir`/`cp` in this phase
-    # could quietly falsify.
-    #
-    # A build-time probe that can write to a path named after a real
-    # Claude Code permission surface is the wrong shape whatever the
-    # sandbox makes of it, so the phase now plants a settings.json and
-    # asserts it comes back byte-identical. Drop this line and that
-    # assertion fails.
+    # Pinned off, and installCheckPhase asserts it holds: upstream defaults it
+    # to true, and then a denying bare-`dcg` run, like the probe, rewrites
+    # $HOME/.claude/settings.json.
     self_heal_hook = false
 
     [overrides]
@@ -123,11 +110,8 @@ in
     installCheckPhase = ''
       runHook preInstallCheck
 
-      # The BUILT binary agrees with the label. postPatch already tied
-      # `version` to the source; this ties it to the artifact, so the two
-      # together mean `pkgs.dcg.version` cannot be a claim about a binary
-      # that was never produced. The machine-readable string is on stdout;
-      # the decorated banner goes to stderr, hence the redirect.
+      # The built binary must print the pinned version (on stdout; the banner
+      # goes to stderr).
       binVersion=$($out/bin/dcg --version 2>/dev/null | head -n 1 | tr -d '[:space:]')
       if [ "$binVersion" != "${version}" ]; then
         echo "dcg installCheck: --version printed '$binVersion', pinned version is '${version}'" >&2
@@ -138,10 +122,9 @@ in
       mkdir -p "$HOME/.config/dcg"
       cp ${dcgFixtureConfig} "$HOME/.config/dcg/config.toml"
 
-      # Planted so the self-heal assertion after the probe is about a file
-      # dcg could actually have rewritten. 0644 rather than a bare `cp`
-      # from the store, which would land read-only and make the assertion
-      # pass on a permission error instead of on the pin.
+      # Planted so the self-heal check is about a file dcg could rewrite. 0644:
+      # a bare `cp` from the store lands read-only, and the check would pass on
+      # a permission error.
       install -D -m 0644 ${dcgFixtureSettings} "$HOME/.claude/settings.json"
       settings_before=$(sha256sum "$HOME/.claude/settings.json" | cut -d' ' -f1)
 
@@ -156,20 +139,11 @@ in
           ;;
       esac
 
-      # A `deny` alone proves too little. dcg ships built-in packs, and a
-      # future pack that happens to cover destructive HTTP verbs would
-      # satisfy the check above on a build where the fixture config was
-      # never opened — which is precisely the "guard looks alive while its
-      # config is unread" shape this package exists to detect. So the deny
-      # has to be ATTRIBUTED to the fixture, two ways:
-      #
-      #   - it carries the fixture's own reason string, and
-      #   - it carries neither ruleId nor packId. dcg tags a pack match
-      #     with those and an `[overrides]` match with neither, so their
-      #     absence is the positive marker of a user-config decision.
-      #
-      # Same pair of assertions the vm-base lane makes against the deployed
-      # binary (tests/base.nix, dcg_assert_denied_by_user_config).
+      # A `deny` alone could come from a built-in pack with the fixture never
+      # read. Attribute it to the fixture: it carries the fixture's reason, and
+      # neither ruleId nor packId, which dcg sets only on pack matches.
+      # tests/base.nix (dcg_assert_denied_by_user_config) asserts the same on
+      # the deployed binary.
       case "$deny_out" in
         *'${dcgFixtureReason}'*) : ;;
         *)
@@ -189,11 +163,8 @@ in
           ;;
       esac
 
-      # Answering must not EDIT a Claude Code permission surface. That
-      # invocation above is the one that reaches ensure_hook_registered()
-      # (main.rs:1534 — bare `dcg` on a payload that denies; the
-      # subcommands never get there), so this is the only place in the
-      # build where the check is meaningful.
+      # Only a bare `dcg` on a denying payload reaches ensure_hook_registered(),
+      # so this is the one place the check means anything.
       settings_after=$(sha256sum "$HOME/.claude/settings.json" | cut -d' ' -f1)
       if [ "$settings_after" != "$settings_before" ]; then
         echo "dcg installCheck: the probe REWROTE the planted settings.json." >&2

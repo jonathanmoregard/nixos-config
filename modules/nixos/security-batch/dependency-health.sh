@@ -1,40 +1,18 @@
 # shellcheck shell=bash
-# security-batch runner: nightly dependency health of every active repo in
-# the configured GitHub App installations
-# (runs under modules/nixos/security-batch.nix; contract in that file's
-# header). Argument: a JSON config written by dependency-health.nix,
+# security-batch runner (contract: security-batch.nix): nightly dependency
+# health of every active repo in the configured GitHub App installations.
+# Argument: the JSON config dependency-health.nix writes,
 #   {"app_id": N, "installations": {"owner": N}}
 #
-# Each installation is listed first; archived and disabled repos are skipped.
-# Per remaining repo, read-only REST through `gh api`:
-#   1. open Dependabot alerts, counted by severity. A 403/404 whose message
-#      says alerts are disabled is the finding "alerts disabled"; any other
-#      error is a tool error (an under-scoped token must not look clean);
-#   2. open PRs by dependabot[bot] created over 7 days ago (stale), or whose
-#      latest run of some workflow on the PR head concluded failure,
-#      timed_out or startup_failure (failing);
-#   3. per workflow that is still active, its own latest COMPLETED scheduled run on
-#      the default branch (one query per workflow, so a busy hourly schedule
-#      cannot push a weekly one out of a shared page), if that concluded
-#      failure, timed_out or startup_failure.
+# A 403/404 saying Dependabot alerts are disabled is the finding "alerts
+# disabled"; any other API error is a tool error, so an under-scoped token
+# cannot look clean. Scheduled workflows are queried one by one, so a busy
+# hourly schedule cannot push a weekly one off a shared page.
 #
-# No diff against the previous run and no accepted.txt: acceptance lives in
-# GitHub (a dismissed alert is not open, a closed PR is not open), so a
-# finding fails every night until it is handled there.
-#
-# Auth: one installation token per owner, minted by `gh-token` (nixpkgs,
-# Link-/gh-token) from the App's private key at
-# $CREDENTIALS_DIRECTORY/github-app-key. The token lives in this process only
-# and reaches gh as GH_TOKEN (gh's own interface), never argv or disk; it
-# expires within the hour.
-#
-# Output: summary.txt, one line in the framework's character set (repos by
-# name, owner/name only on collisions, counts only); report.txt, per repo:
-# IDs, packages, severities, URLs.
-# No GitHub free text (titles, advisory summaries) in either.
-#
-# Exit: 0 clean, 1 findings, 3 an owner or repo could not be fully checked
-# (every other owner, repo and step still runs).
+# The installation token reaches gh only as GH_TOKEN, never argv or disk.
+# Neither summary.txt nor report.txt carries GitHub free text (titles, advisory
+# summaries). Exit: 0 clean, 1 findings, 3 an owner or repo could not be fully
+# checked (every other one still runs).
 set -euo pipefail
 
 run=${RUN_DIR:?}
@@ -110,7 +88,6 @@ check_repo() {
     return
   fi
 
-  # ── 1. alerts ──
   if api "$d/alerts.json" "repos/$repo/dependabot/alerts?state=open&per_page=100" --paginate \
      && jq -e 'type == "array" and all(type == "object"
        and (.security_vulnerability.severity | type == "string")
@@ -137,7 +114,6 @@ check_repo() {
     bad+=("${reason:-malformed alerts}")
   fi
 
-  # ── 2. Dependabot PRs ──
   if api "$d/pulls.json" "repos/$repo/pulls?state=open&per_page=100" --paginate \
      && jq -e 'type == "array" and all(type == "object"
        and (.number | type == "number") and (.created_at | type == "string")
@@ -181,7 +157,6 @@ check_repo() {
     bad+=("${reason:-malformed pulls}")
   fi
 
-  # ── 3. scheduled workflows on the default branch ──
   if api "$d/repo.json" "repos/$repo" && branch=$(jq -er '.default_branch | strings' "$d/repo.json"); then
     if api "$d/workflows.json" "repos/$repo/actions/workflows?per_page=100" --paginate --jq '.workflows' \
        && jq -e 'type == "array" and all(type == "object"
@@ -271,7 +246,6 @@ else
   fi
 fi
 
-# ── verdict ──
 pieces=("${errors[@]}")
 if [ "${#attention[@]}" -eq 1 ]; then
   pieces+=("1 repo needs attention" "${attention[@]}")

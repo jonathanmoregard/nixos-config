@@ -55,7 +55,10 @@ in
       enable = true;
       ruleset = ''
         table inet filter {
-          # Filled at resolution time by dnsmasq (nftset= below).
+          # Filled by dnsmasq (nftset=). No element timeouts: adding an existing
+          # element does not refresh its timeout, so an address in use would
+          # expire while clients still hold it. The set only grows until the VM
+          # reboots.
           set research_allowed {
             type ipv4_addr
             flags interval
@@ -72,22 +75,17 @@ in
             type filter hook output priority 0; policy drop;
             oif lo accept
             ct state established,related accept
-            # DNS only to the one upstream, and only from dnsmasq
-            # (everything local reaches dnsmasq over lo). A bare
-            # `dport 53 accept` would be a raw TCP/UDP pipe to any
-            # address on :53, around the allowlist entirely; without
-            # skuid, any guest process could query the upstream directly
-            # and skip dnsmasq's name allowlist (see header).
+            # DNS only to the upstream and only from dnsmasq's uid, so no guest
+            # process can skip dnsmasq's name allowlist. A bare
+            # `dport 53 accept` would be a raw pipe to any address on :53.
             ip daddr ${cfg.upstreamDns} udp dport 53 meta skuid "dnsmasq" accept
             ip daddr ${cfg.upstreamDns} tcp dport 53 meta skuid "dnsmasq" accept
             ip daddr @research_allowed tcp dport 443 accept
-            # research-broker (modules/nixos/research-broker.nix).
-            # 10.0.2.2 is the SLIRP host gateway from inside this VM
-            # (qemu user-mode default) and maps to host loopback, where
-            # research-broker.socket listens on 127.0.0.1:8124. This is
-            # the guest's only path to the keyed APIs and to the scraper:
-            # the scraper's host port (8123) is deliberately not opened,
-            # so every render goes through the broker's URL gate.
+            # research-broker (research-broker.nix). 10.0.2.2 is the SLIRP host
+            # gateway, which maps to host loopback where research-broker.socket
+            # listens. This is the only path to the keyed APIs and the scraper:
+            # the scraper's host port stays closed, so every render passes the
+            # broker's URL gate.
             ip daddr 10.0.2.2 tcp dport 8124 accept
           }
         }

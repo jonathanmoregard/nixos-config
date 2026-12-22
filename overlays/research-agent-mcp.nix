@@ -64,9 +64,8 @@ let
         return result
 
 
-    # Same-UID processes may normally read /proc/<pid>/environ. Disable that
-    # access before loading any secret. This must happen in the final Python
-    # process because execve resets PR_SET_DUMPABLE to 1 for a normal binary.
+    # Same-UID processes can read /proc/<pid>/environ. Disable that before
+    # loading any secret, in the final process: execve resets PR_SET_DUMPABLE.
     set_result = prctl(PR_SET_DUMPABLE, 0, "PR_SET_DUMPABLE")
     if set_result != 0:
         print(
@@ -89,9 +88,8 @@ let
     secrets = {}
     for name, path in secret_paths.items():
         try:
-            # Command substitution removed every trailing newline in the old
-            # shell wrapper. Preserve that behavior, including accepting a
-            # deliberately empty placeholder as a configured empty value.
+            # Strip trailing newlines as shell command substitution does; an
+            # empty placeholder counts as a configured empty value.
             secrets[name] = os.fsdecode(Path(path).read_bytes()).rstrip("\n")
         except OSError as error:
             print(
@@ -104,19 +102,16 @@ let
     os.environ.update(secrets)
     secrets.clear()
 
-    # execve resets dumpability, so a subprocess that inherited os.environ
-    # would recreate the same /proc leak in (for example) the server's git and
-    # ssh children. Make Python's subprocess boundary copy the requested
-    # environment and remove only these five secret variables. The server
-    # already sends agent-side credentials to ssh over stdin, not its env.
+    # execve resets dumpability, so a child inheriting os.environ (the server's
+    # git and ssh) would recreate the /proc leak. Popen gets the requested env
+    # minus these secrets; agent-side credentials go to ssh over stdin.
     original_popen = subprocess.Popen
 
 
     class SecretStrippingPopen(original_popen):
         def __init__(self, *args, **kwargs):
-            # `env` is Popen's eleventh positional parameter. Support both
-            # spellings so a future caller cannot bypass the boundary merely
-            # by passing an otherwise equivalent positional argument.
+            # `env` is Popen's eleventh positional parameter; handle both
+            # spellings so a positional caller cannot bypass the boundary.
             env_position = 10
             requested_env = (
                 args[env_position]

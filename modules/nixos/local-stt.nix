@@ -46,6 +46,9 @@ let
   shortTimeoutSeconds = 20;
 
   # Ten shares to every default sibling's one, for the burst a dictation is.
+  # IOWeight takes effect only once io is delegated to the user manager. Against
+  # a saturating hog the weight buys nothing (the loss is wake-up latency);
+  # nix-daemon's SCHED_BATCH (build-coordination.nix) is what helps.
   priority = {
     CPUWeight = 1000;
     IOWeight = 1000;

@@ -97,13 +97,10 @@ let
     name = "claude-runtime-links";
     runtimeInputs = [ pkgs.coreutils pkgs.diffutils pkgs.findutils pkgs.util-linux ];
     text = ''
-      # Defaults to the real config directory; takes one optional argument so
-      # the behaviour can be exercised against a fixture without a test-only
-      # code path. The unit never passes one.
+      # Optional: the live config dir, so tests can use a fixture. The unit passes
+      # neither argument.
       live=''${1:-${lib.escapeShellArg live}}
-      # Second optional argument, same purpose as the first: the backing
-      # checkout, which the absolute-target symlinks below point into. The
-      # unit never passes either one.
+      # Optional: the checkout the absolute-target symlinks point into.
       checkout_dir=''${2:-${lib.escapeShellArg checkout}}
       runtime="$live/runtime"
       marker="$live/.projection-enabled"
@@ -114,19 +111,11 @@ let
         find "$live" -maxdepth 1 -type l -lname 'runtime/*' "$@"
       }
 
-      # The cutover gate lives here rather than in a systemd condition,
-      # because a condition can only skip, and skipping has to be right in
-      # one case and wrong in the other:
-      #
-      #   no marker, no owned links   pre-cutover. Nothing to do; say so and
-      #                               exit 0. This is the state in which this
-      #                               module lands and auto-deploys.
-      #   no marker, owned links      the marker was removed after cutover.
-      #                               Every one of those links now dangles.
-      #                               That is the silent-disarm failure this
-      #                               whole migration exists to prevent, so
-      #                               it must be loud.
-      #   marker                      post-cutover. Require the projection.
+      # The gate is here, not a systemd condition, because a condition can only skip:
+      #   no marker, no owned links   pre-cutover: nothing to do, exit 0.
+      #   no marker, owned links      marker removed after cutover: every link
+      #                               dangles, so fail loudly.
+      #   marker                      require the projection.
       if ! first_owned=$(owned_links -print -quit); then
         echo "claude-runtime-links: cannot scan $live for owned links" >&2
         exit 75
@@ -140,25 +129,18 @@ let
         exit 0
       fi
 
-      # Every projection must actually be mounted, not just runtime/. A
-      # vendor mount skips on its own ConditionPathExists if that submodule is
-      # uninitialised, and an unnoticed skip leaves an empty directory where
-      # ~455 instruction files used to be — or an empty package.json. Linking
-      # against an empty or unmounted projection would point entries at
-      # nothing, and the next session would come up with no hooks and no
-      # permission rules while looking entirely healthy. Refuse instead.
+      # Every projection must be mounted: a vendor mount skips itself when its
+      # submodule is uninitialised, and linking against an empty projection brings
+      # the next session up with no hooks or permission rules while looking healthy.
       for relative in ${lib.concatMapStringsSep " " (p: lib.escapeShellArg p.at) projections}; do
         if ! mountpoint -q "$live/$relative"; then
           echo "claude-runtime-links: $live/$relative is not a mount point; refusing to link" >&2
           exit 75
         fi
-        # Mounted is not the same as serving. A directory bind pins its
-        # source's inode, and git removes and recreates a directory whenever
-        # a commit empties it and re-adds its contents; the mount then serves
-        # the unlinked inode — empty — and `mountpoint -q` above still passes.
-        # The kernel marks such a source `//deleted`, which findmnt shows.
-        # Measured (#391): with this check absent, each vendor projection
-        # exited 0 while serving nothing. Restarting the mount unit repairs it.
+        # Mounted is not serving. A directory bind pins its source's inode, and git
+        # recreates a directory that a commit empties and refills; the mount then
+        # serves the empty unlinked inode, which findmnt marks `//deleted`. Restarting
+        # the mount unit repairs it.
         if ! source=$(findmnt -rno SOURCE --mountpoint "$live/$relative"); then
           echo "claude-runtime-links: cannot read the mount source of $live/$relative; refusing to link" >&2
           exit 75
@@ -182,8 +164,7 @@ let
         [ -e "$target" ] || continue
         entry=''${target##*/}
 
-        # Generated from unlinkedEntries, so there is no word-splitting here
-        # and no list to keep in sync by hand.
+        # Generated from unlinkedEntries: no word-splitting, no list to keep in sync.
         case "$entry" in
         ${lib.concatMapStringsSep "\n        " (e: "${lib.escapeShellArg e}) continue ;;") unlinkedEntries}
         esac
@@ -194,11 +175,9 @@ let
         if [ -L "$link" ]; then
           current=$(readlink "$link")
           [ "$current" = "$want" ] && continue
-          # Only retarget a link this unit owns, i.e. one already pointing
-          # into runtime/. Anything else is somebody's property — a
-          # home-manager store link, or one the operator made — and
-          # retargeting it would be exactly the clobber this unit promises
-          # not to do. Report it like any other occupied path.
+          # Retarget only a link this unit owns, one already pointing into runtime/.
+          # Anything else (a home-manager link, one the operator made) is reported, not
+          # clobbered.
           case "$current" in
           runtime/*)
             ln -sfnT "$want" "$link"
@@ -226,10 +205,8 @@ let
           continue
         fi
 
-        # Never delete anything else that is not already a symlink. The old
-        # flat tracked files collide with these links, and clearing them is a
-        # deliberate cutover step taken with the operator present, not
-        # something an activation unit does to a live home directory.
+        # Never delete anything else that is not a symlink: clearing old real files is
+        # a cutover step taken by hand.
         if [ -e "$link" ]; then
           blocked=$((blocked + 1))
           [ "$blocked" -le 10 ] && echo "claude-runtime-links: $link exists and is not a symlink; left alone" >&2
@@ -242,15 +219,9 @@ let
         linked=$((linked + 1))
       done
 
-      # Symlinks with absolute targets outside runtime/, reconciled under the
-      # same don't-clobber discipline as the loop above: retarget only a link
-      # already pointing where this unit puts them, never replace a real file
-      # or somebody else's link.
-      #
-      # These are NOT covered by owned_links (maxdepth 1, relative runtime/
-      # target), so the stale sweep below leaves them alone — correct while the
-      # list is additive, but dropping an entry from fileLinks will need its
-      # own removal step rather than being swept.
+      # Absolute-target symlinks outside runtime/, under the same don't-clobber rule.
+      # owned_links does not match them, so dropping an entry from fileLinks needs
+      # its own removal step.
       link_file() {
         local link="$1" want="$2"
 
@@ -295,14 +266,9 @@ let
         (f: "link_file \"$live\"/${lib.escapeShellArg f.at} \"$checkout_dir\"/${lib.escapeShellArg f.from}")
         fileLinks}
 
-      # Drop links this unit owns whose target has left the runtime set.
-      # A broken symlink is `-type l -xtype l`: -xtype follows the link, and
-      # reports `l` only when there is nothing at the other end.
-      #
-      # The listing goes through a file rather than a process substitution so
-      # that a find failure is visible. Through `< <(find ...)` its exit
-      # status is lost, and an unreadable directory would silently skip the
-      # cleanup while reporting success.
+      # A broken symlink is `-type l -xtype l`: -xtype follows the link and reports
+      # `l` only when nothing is at the other end. Listed to a file, not through
+      # `< <(find ...)`, so a find failure is not lost.
       stale_list=$(mktemp)
       trap 'rm -f "$stale_list"' EXIT
       if ! owned_links -xtype l -print0 > "$stale_list"; then
@@ -310,11 +276,8 @@ let
         exit 75
       fi
 
-      # Re-check the mount immediately before acting on that listing. If the
-      # projection went away mid-run — a restart of the mount unit, a failed
-      # remount — then every runtime/* link is broken at once and this sweep
-      # would cheerfully delete all ~52 of them and exit 0, which is the
-      # silent-disarm outcome arrived at by a different road.
+      # Re-check right before sweeping: if the projection went away mid-run, every
+      # runtime/* link is broken and the sweep would delete them all.
       if ! mountpoint -q "$runtime"; then
         echo "claude-runtime-links: $runtime vanished mid-run; not sweeping" >&2
         exit 75
@@ -327,22 +290,10 @@ let
 
       echo "claude-runtime-links: $linked link(s) written, $blocked path(s) left alone"
 
-      # A left-alone path is not a tidy-up note, it is stale live content: the
-      # agent reading ~/.claude/<entry> gets the old real directory, or
-      # somebody else's symlink, instead of the projection — while every other
-      # signal says the migration is done. So exit non-zero once all the work
-      # is finished, which lands the unit in `failed` and puts it in
-      # `systemctl --failed` and the SessionStart report.
-      #
-      # A true signal rather than a permanent alarm: nothing here is blocked
-      # once ~/.claude holds no real entries of its own. While anything IS blocked the unit
-      # sits in `failed`, which is the intended report — the projection is
-      # genuinely incomplete until then.
-      #
-      # Leaving a blocked path alone is also what keeps home-manager clear of
-      # the read-only mount: a path stays real for as long as it is blocked, so
-      # anything home-manager still owns there it can still remove, and the
-      # path only becomes a symlink into the projection once nothing is left.
+      # A left-alone path serves stale content while everything else says done, so
+      # fail once the work is finished: the unit lands in `failed` and in the
+      # SessionStart report. Leaving the path real also lets home-manager still
+      # remove what it owns there.
       if [ "$blocked" -gt 0 ]; then
         echo "claude-runtime-links: cutover is incomplete — $blocked path(s) left alone, and agents still read the old content there" >&2
         exit 75

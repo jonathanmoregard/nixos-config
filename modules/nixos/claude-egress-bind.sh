@@ -25,19 +25,15 @@ write_state() {
 user_root="/sys/fs/cgroup/user.slice/user-$uid.slice/user@$uid.service"
 cg=""
 if [ -d "$user_root" ]; then
-  # DISCOVER rather than compute: systemd nests a dashed slice name
-  # under auto-created parents (claude-egress.slice lives inside
-  # claude.slice), so the depth is not derivable from the unit name.
+  # Discovered, not computed: systemd nests a dashed slice name under
+  # auto-created parents (claude-egress.slice lives inside claude.slice), so the
+  # depth does not follow from the unit name.
   cg="$(find "$user_root" -maxdepth 4 -type d -name '@sliceUnit@' -print -quit 2>/dev/null || true)"
 fi
 
 if [ -z "$cg" ]; then
-  # An unlaunched slice is not an error — exit 0.
-  #
-  # The chain is emptied anyway. A rule left pointing at a dead
-  # inode matches nothing while still LOOKING armed, and that
-  # appearance is exactly what this unit exists to prevent. An
-  # empty chain is honest.
+  # An unlaunched slice is not an error. The chain is emptied anyway: a rule on a
+  # dead inode matches nothing while still looking armed.
   nft flush chain inet @tableName@ @chainName@ 2>/dev/null || true
   write_state absent
   echo "claude-egress-bind: @sliceUnit@ cgroup absent under $user_root — chain left empty"
@@ -62,8 +58,7 @@ if printf '%s' "$current" | grep -qF "$want"; then
   exit 0
 fi
 
-# Flush and add in ONE nft transaction so the chain is never
-# observably empty between the two.
+# Flush and add in one nft transaction so the chain is never observably empty.
 tmp="$(mktemp)"
 # shellcheck disable=SC2064
 trap "rm -f '$tmp'" EXIT

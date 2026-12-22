@@ -9,44 +9,33 @@ NOTIFY_FILE=/run/ipu6-camera-notify/wedged
 RELAY=v4l2-relayd-ipu6.service
 WEDGE_RE='waitFrame, time out happens'
 THRASH_RE='Scheduled restart job'
-# The HAL emits waitFrame every ~5s early in a wedge, backing off to
-# ~60s after the first minute (measured). 2 lines in a 150s window
-# catches both cadences while a benign single timeout at stream
-# start stays below threshold.
+# waitFrame lines come every ~5s early in a wedge and ~60s after the first
+# minute. Two in the window catch both, while one benign timeout at stream
+# start does not.
 WEDGE_THRESHOLD=2
-# Relay auto-restarts run at RestartSec=5s when icamerasrc dies at
-# pipeline build; 5 scheduled restarts in the window means a crash
-# loop, not a one-off blip (boot settling produces a handful at
-# most, and OnBootSec delays the first tick past it).
+# A crash loop restarts every RestartSec=5s. Boot settling makes a few at most,
+# and OnBootSec delays the first tick past them.
 THRASH_THRESHOLD=5
 LOOKBACK_S=150
-# Never count journal lines received before (last restart +
-# margin): the dying relay's buffered stdout flushes at kill time,
-# landing right at the restart timestamp, and must not be mistaken
-# for a fresh wedge.
+# Ignore lines received before the last restart plus this margin: the dying
+# relay's buffered stdout flushes at kill time.
 ANCHOR_MARGIN_S=5
 # 2 = "a restart didn't fix it, and neither did the next" — past
 # that the wedge is in kernel/firmware and only a reboot escapes.
 GIVEUP_AFTER=2
 RENOTIFY_S=3600
-# A real recovery takes one restart (~5-20s incl. the relay's own
-# prime). Rapid icamerasrc start/stop is itself a documented wedge
-# trigger, so give each rebuild room to settle. State in /run
-# (tmpfs) is wiped on reboot — correct, a reboot clears any wedge.
+# One restart recovers in ~5-20s, and rapid icamerasrc start/stop can itself
+# cause a wedge, so each rebuild gets room to settle. State is in /run: a
+# reboot clears any wedge.
 COOLDOWN_S=60
-# Quiet streak required before burst/give-up state clears. MUST
-# exceed the worst CamHAL stdout flush interval (~4 min measured):
-# clearing on a single quiet tick would reset the burst counter
-# between delayed log bursts and the give-up latch could never
-# fire on a hard wedge.
+# Must exceed the worst CamHAL stdout flush interval (~4 min), or the burst
+# counter resets between delayed bursts and give-up never fires.
 CLEAR_AFTER_S=600
 
 mkdir -p "$STATE_DIR"
 
-# Read a non-negative integer from a state file. Strips non-digits
-# and clamps to 12 chars. Empty/missing/corrupt -> 0. Without this,
-# arithmetic on a garbage byte would abort the script under -e/-u
-# and brick the watchdog forever (see healthcheck rationale).
+# A non-negative integer from a state file; empty or corrupt reads 0, so
+# garbage cannot abort the script under -e/-u on every tick.
 read_int() {
   local v
   v=$(cat "$1" 2>/dev/null | tr -cd '0-9' | head -c 12)
@@ -77,9 +66,8 @@ if [ "$wedge_lines" -ge "$WEDGE_THRESHOLD" ] || [ "$thrash_lines" -ge "$THRASH_T
 fi
 
 if [ "$wedged" -eq 0 ]; then
-  # Quiet tick. Clear latches only after a sustained quiet streak —
-  # absence of lines is NOT proof of health while CamHAL stdout may
-  # still be buffering (see CLEAR_AFTER_S rationale).
+  # Clear only after a sustained quiet streak: no lines is not proof of health
+  # while CamHAL output may still be buffered.
   if [ -e "$GAVEUP_FILE" ] || [ "$(read_int "$BURST_FILE")" -gt 0 ]; then
     last_wedge=$(read_int "$WEDGE_SEEN_FILE")
     if [ $((now - last_wedge)) -ge "$CLEAR_AFTER_S" ]; then
@@ -112,7 +100,6 @@ if [ "$burst" -ge "$GIVEUP_AFTER" ]; then
   exit 0
 fi
 
-# Cooldown gate.
 last=$(read_int "$LAST_RESTART_FILE")
 since_last=$((now - last))
 if [ "$since_last" -lt "$COOLDOWN_S" ]; then
@@ -120,12 +107,10 @@ if [ "$since_last" -lt "$COOLDOWN_S" ]; then
   exit 0
 fi
 
-# Recover: restart the relay. The new relayd reads the loopback's
-# client-usage count on subscribe and rebuilds the icamerasrc
-# producer against the still-attached consumer; its ExecStartPost
-# prime covers the no-consumer case. No frame-grab here — a second
-# reader's REQBUFS gets EBUSY (or worse) while a consumer streams.
-# --no-block keeps this oneshot short; the next ticks verify.
+# The new relayd rebuilds the producer against the attached consumer; its
+# ExecStartPost prime covers the no-consumer case. No frame grab here: a second
+# reader gets EBUSY while a consumer streams. --no-block keeps the tick short;
+# the next ticks verify.
 echo "$now" > "$LAST_RESTART_FILE"
 echo $((burst + 1)) > "$BURST_FILE"
 echo "watchdog: recovering — restarting $RELAY (rebuilds the icamerasrc producer)"

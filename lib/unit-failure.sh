@@ -1,20 +1,16 @@
-# unit-failure — one failure record for every unit on this host. See
+# unit-failure: one failure record for every unit on this host. See
 # lib/unit-failure.nix for how a unit opts in.
 #
 #   unit-failure record system|user NAME SPEC
-#       ExecStopPost=+ of unit NAME. SERVICE_RESULT/EXIT_STATUS/INVOCATION_ID
-#       come from systemd. A run that exited 0 clears the record. A run that
-#       proves nothing leaves it as it was: a skip (SuccessExitStatus,
-#       ExecCondition) or a run systemd was asked to stop (shutdown, logout,
-#       deploy restart). Anything else, a TimeoutStartSec kill and an exit
-#       that merely looks like a signal (141, 143) included, writes it.
+#       ExecStopPost=+ of unit NAME. Exit 0 clears the record. A skip
+#       (SuccessExitStatus, ExecCondition) or a run systemd was asked to stop
+#       (shutdown, logout, deploy restart) leaves it as it was. Anything else
+#       writes it, a TimeoutStartSec kill and exits like 141 or 143 included.
 #   unit-failure toast-watch
-#       Graphical session: toast each system record not toasted yet, now and
-#       after every later change to the record directory; a toast no
-#       notification daemon took is retried until one does.
+#       Graphical session: toast each system record not toasted yet, now and on
+#       every change; a toast no notification daemon took is retried.
 #
-# Record (read by ~/.claude/hooks/unit-failure-health.py at SessionStart):
-# unit, result, exit_status, invocation_id, failed_at, summary, inspect.
+# Records are read by ~/.claude/hooks/unit-failure-health.py at SessionStart.
 # Written to a dot-file and renamed, so a reader never sees half a record.
 
 toast() {
@@ -125,12 +121,10 @@ toast_new() {
   done
 }
 
-# One watch held across every scan, not a path unit: a path unit drops its
-# watch while the service it started runs, so a record renamed in during a
-# scan was never toasted, and a burst of changes hit the service's start
-# limit, which stopped the path unit for the rest of the session. The kernel
-# queues what lands during a scan; the first scan runs once the watch is up.
-# While a toast is unsent, 30 quiet seconds rescan too.
+# One inotify watch held across every scan, not a path unit: a path unit drops
+# its watch while its service runs, missing records renamed in mid-scan, and a
+# burst of changes trips the start limit. The first scan runs once inotifywait
+# reports its watch is up; while a toast is unsent, 30 quiet seconds rescan too.
 toast_watch() {
   local line rc
   local -a retry

@@ -61,10 +61,9 @@ let
       runHook preInstall
       mkdir -p "$out/${python.sitePackages}"
       cp -r wheel/. "$out/${python.sitePackages}/"
-      # Fail the BUILD, not the next ingest run, if the wheel layout ever
-      # changes. entry_points.txt is the file catalogue reads to register
-      # the model, so its absence is exactly the shape that would put
-      # production back on the regex path without anything going red.
+      # Fail the build, not the next ingest, if the wheel layout changes:
+      # without entry_points.txt the model is not registered and scrubbing drops
+      # to regex.
       test -d "$out/${python.sitePackages}/${pname}"
       test -f "$out/${python.sitePackages}/${pname}-${version}.dist-info/entry_points.txt"
       runHook postInstall

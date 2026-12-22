@@ -17,7 +17,6 @@ if ! "$GH_BIN" auth status >/dev/null 2>&1; then
   log "note: gh auth unavailable — merged-PR eligibility disabled; age-only cleanup remains active"
 fi
 
-# --- per-repo context ------------------------------------------------
 # Set by sweep_repo before the predicates run.
 REPO=""        # repo dir: a bare repo, or the main checkout's toplevel
 REPO_IS_BARE=0 # explicit --git-dir mode for validated bare owners
@@ -185,13 +184,9 @@ check_clean() {  # <worktree-path>
 check_no_live_cwd() {  # <worktree-realpath>
   local dir="$1" link target extra extras
   REASON=""
-  # Coverage gap (accepted): readlink on /proc/<pid>/cwd needs
-  # ptrace-read credentials, so OTHER users' processes (root
-  # included) return EACCES and are skipped — a root shell cd'd
-  # into a worktree is invisible here. Worktrees are jonathan-owned
-  # and the timer runs as jonathan, so every realistic occupant
-  # (Claude sessions, shells, editors) IS visible; do not assume
-  # total cwd coverage beyond that.
+  # Coverage gap: /proc/<pid>/cwd of other users' processes, root included, is
+  # unreadable (EACCES) and skipped. The timer runs as jonathan, who owns the
+  # worktrees, so every realistic occupant is visible.
   for link in /proc/[0-9]*/cwd; do
     target=$(readlink "$link" 2>/dev/null) || continue
     case "$target" in
@@ -213,11 +208,9 @@ check_no_live_cwd() {  # <worktree-realpath>
   return 0
 }
 
-# Validate every ignored path and conventional Nix out-link before
-# unlinking anything. Arbitrary ignored data may be valuable (.env,
-# local fixtures, generated notes), so only reproducible top-level Nix
-# result symlinks are safe to discard. This also avoids using
-# `git worktree remove --force`.
+# Validate every ignored path before unlinking anything: only top-level Nix
+# result symlinks are safe to discard, since other ignored data (.env,
+# fixtures) may be valuable. This also avoids `git worktree remove --force`.
 remove_nix_result_links() {  # <worktree-path>
   local wt="$1" link target canonical_target ignored ignored_file ignored_ok=1
   local -a links=()
@@ -331,9 +324,8 @@ process_worktree() {  # <path> <branch> <head> <bare> <detached> <locked>
     log "kept worktree $wt (branch $branch): protected (default branch)"
     return 0
   fi
-  # The repo's own checkout is never a candidate: it sits outside the
-  # roots. Belt and braces for the case where someone points a root at
-  # a repo's parent directory anyway.
+  # The repo's own checkout sits outside the roots; this guards against a root
+  # pointed at a repo's parent.
   if [ "$wt" = "$REPO" ]; then
     log "kept worktree $wt (branch $branch): the repo's own checkout"
     return 0
@@ -525,11 +517,8 @@ sweep_repo() {  # <repo-dir>
   done <<<"$branch_dump"
 }
 
-# --- target selection -------------------------------------------------
-# Single-repo mode (harness) sweeps exactly the repo it is handed.
-# Otherwise every repo owning a worktree under a root is discovered:
-# the repo list is not configured anywhere, so a new repo needs no
-# edit here to be swept.
+# Single-repo mode (harness) sweeps exactly the repo it is handed; otherwise
+# every repo owning a worktree under a root is discovered.
 declare -A seen_repos=()
 repos=()
 

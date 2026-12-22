@@ -1,25 +1,14 @@
 #!/usr/bin/env bash
-# scripts/bootstrap-branch-protection.sh — set up legacy Branch Protection
-# on origin/main. Free on private repos (Rulesets are paid-only).
+# Sets legacy Branch Protection on origin/main (free on private repos; Rulesets
+# are paid-only).
 #
-# Design (solo-author + agents):
-# - enforce_admins=false: jonathan (admin) opens most PRs himself.
-#   "Failed checks" should always mean "something is broken", never
-#   "happy path waiting on a gate".
-# - No required_pull_request_reviews: solo-author workflow. The merge
-#   gate is the required status checks (build/vm-minimal/etc.), not a
-#   human review. Agent-authored PRs still get a human eyeball via the
-#   GitHub web UI before the merge button is clicked.
-# - All `gh pr merge` invocations are denied at the safe-bash MCP layer
-#   to keep merges a deliberate UI gesture (audit-friendly, no CLI
-#   autopilot path past the required checks).
+# enforce_admins=false: jonathan (admin) opens most PRs, and a failed check
+# should mean something is broken, not a gate waiting. No required reviews: the
+# required status checks are the gate. Merges stay a UI click: `gh pr merge` is
+# denied at the safe-bash MCP layer.
 #
-# Required env: GH_TOKEN (classic PAT with `repo` scope)
-# Required arg: enforcement mode = "evaluate" or "active"
-#   - evaluate: prints the desired config but doesn't apply (no
-#     equivalent of Rulesets dry-run mode in branch protection;
-#     we just print what we would do).
-#   - active: PUTs the config to the branch.
+# Env: GH_TOKEN (classic PAT, `repo` scope). Arg: "evaluate" prints the config
+# (branch protection has no dry-run), "active" PUTs it.
 
 set -euo pipefail
 
@@ -34,9 +23,8 @@ fi
 
 : "${GH_TOKEN:?GH_TOKEN must be set (classic PAT with 'repo' scope)}"
 
-# Required status checks. Match the names emitted by ci.yml + gate.yml.
-# `strict: false` means PRs don't have to be up-to-date with main
-# before merge — keeps auto-merge fast.
+# Names must match the checks ci.yml and gate.yml emit. strict: false: a PR
+# need not be up to date with main, which keeps auto-merge fast.
 read -r -d '' BODY <<'JSON' || true
 {
   "required_status_checks": {

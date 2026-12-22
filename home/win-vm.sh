@@ -44,7 +44,7 @@ HELP
         partial="${XDG_CACHE_HOME:-$HOME/.cache}/win-vm/Win11.iso"
         mkdir -p "$(dirname "$partial")"
         log "downloading Win11 ISO to $partial (~6 GiB)…"
-        # -L follow redirects; -C - resume; -o output
+        # -C - resumes a partial download.
         if ! curl -L -C - -o "$partial" "$url"; then
           die "download failed. URL may have expired — grab a fresh one."
         fi

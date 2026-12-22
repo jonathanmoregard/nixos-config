@@ -86,11 +86,7 @@ let
       # shellcheck disable=SC2064
       trap "rm -f '$tmp'" EXIT
 
-      # Third column: when this pair was observed to be true. Without it a
-      # pair is true forever, and cloud/CDN addresses are recycled to other
-      # operators — so a months-old row keeps filing a NEW occupant of that
-      # address as a known destination, suppressing the unmatched signal in
-      # section 2 of the report, which is the one thing that section is for.
+      # Third column: when the pair was seen, so rows can expire.
       now="$(date +%s)"
       cutoff=$(( now - ${toString cfg.resolutionTtlDays} * 86400 ))
 
@@ -102,32 +98,16 @@ let
       done > "$tmp"
 
       new_count="$(wc -l < "$tmp")"
-      # `if`, not `[ -r … ] && …`: as the last command of a top-level list
-      # under `set -e`, a false test is a non-zero exit status and takes
-      # the whole unit down on the very first run, when the table does not
-      # exist yet.
       old_count=0
       if [ -r "$table" ]; then
         old_count="$(wc -l < "$table")"
       fi
 
-      # Newest first, aged out, de-duplicated, then capped. `sort -u` would
-      # be simpler but would throw away recency, and the cap is what keeps
-      # an ever-rotating CDN from growing this file without bound.
-      #
-      # The dedup key is the ip/name PAIR, not the whole line: with a
-      # timestamp on every row, keying on $0 would make each refresh a new
-      # unique row and the file would grow one copy per pass.
-      #
-      # A row whose third field is missing or non-numeric evaluates to 0
-      # and is dropped, so a legacy two-column file ages out on the first
-      # pass rather than living on as un-expirable rows.
-      #
-      # One awk over both files, deliberately NOT `cat … | awk | head`:
-      # under `set -o pipefail`, `head` closing the pipe early SIGPIPEs its
-      # upstream and the whole pipeline exits 141, which `set -e` then
-      # turns into a failed unit — a bug that only appears once the table
-      # exceeds the cap, i.e. months in, on the busiest host.
+      # Newest first, aged out, deduplicated on the ip/name pair (the whole line
+      # carries a timestamp), then capped so a rotating CDN cannot grow the file
+      # without bound. A missing or non-numeric timestamp reads as 0 and is dropped.
+      # One awk over both files, not cat | awk | head: under pipefail, head closing
+      # early turns the pipeline into exit 141 once the table exceeds the cap.
       touch "$table"
       awk -F'\t' -v max=${toString cfg.resolutionTableMaxEntries} -v cutoff="$cutoff" \
         '$3 + 0 >= cutoff && !seen[$1 FS $2]++ { print; if (++n >= max) exit }' \
@@ -157,27 +137,15 @@ let
       echo "claude-egress-report — window: $since"
       echo
 
-      # ── observed destinations ────────────────────────────────────────
-      # nft log lines are printk records, so they land in the kernel
-      # journal. DST/DPT are the two fields an allowlist needs.
-      #
-      # `_TRANSPORT=kernel`, never `-k`: journalctl(1) says -k "implies -b",
-      # so `journalctl -k --since '-7 days'` silently returns only what
-      # happened since the last boot, with nothing in the output admitting
-      # the window was cut. On this host that was 1349 lines versus 27368
-      # for the same 30-day window. A truncated window here is a phase-2
-      # allowlist with holes in it, which is a hang-to-timeout later.
+      # nft log lines are printk records, in the kernel journal. `_TRANSPORT=kernel`,
+      # not `-k`, which implies -b and silently cuts the window at the last boot.
       observed="$(journalctl _TRANSPORT=kernel --no-pager --since "$since" 2>/dev/null \
         | grep -F ${lib.escapeShellArg logPrefix} \
         | sed -n 's/.*DST=\([0-9a-fA-F.:]*\).*DPT=\([0-9]*\).*/\1 \2/p' \
         | sort | uniq -c | sort -rn || true)"
 
-      # ── forward-resolution join table ────────────────────────────────
-      # Reverse DNS cannot produce an allowlist: api.anthropic.com is
-      # CDN-fronted, PTRs on CloudFront/Fastly ranges are opaque, and
-      # MagicDNS hides names entirely. So resolve a candidate list
-      # FORWARD from this host, with this resolver, near in time to the
-      # observation, and join on the addresses.
+      # Reverse DNS cannot name CDN addresses and MagicDNS hides names, so join on a
+      # forward resolution of the candidate list from this host and resolver.
       declare -A names=()
 
       remember() {
@@ -187,23 +155,16 @@ let
         esac
       }
 
-      # The rolling snapshot first — it holds answers from when the
-      # traffic was actually observed, which is the whole point.
-      #
-      # Expired rows are skipped rather than trusted. The roll normally
-      # removes them, but the reader must not depend on the writer having
-      # run: a resolve unit that has been failing for a month leaves a
-      # table full of pairs that are all quietly out of date, and that is
-      # precisely when joining against them is most wrong.
+      # The snapshot first: it holds answers from when the traffic was seen. Expired
+      # rows are skipped here too, since the roll may not have run.
       snap_used=0
       snap_expired=0
       ttl_cutoff=$(( $(date +%s) - ${toString cfg.resolutionTtlDays} * 86400 ))
       if [ -r "$lib_dir/resolutions.tsv" ]; then
         while IFS=$'\t' read -r ip host ts; do
           [ -n "$ip" ] && [ -n "$host" ] || continue
-          # Non-numeric or absent timestamp counts as expired: a pair that
-          # cannot prove its age is a pair that cannot be trusted to still
-          # be true, and over-reporting section 2 is the safe direction.
+          # A row that cannot prove its age counts as expired; over-reporting section 2
+          # is the safe direction.
           case "''${ts:-}" in
             ""|*[!0-9]*) snap_expired=$((snap_expired + 1)); continue ;;
           esac
@@ -256,11 +217,6 @@ let
       fi
       echo
 
-      # ── health ───────────────────────────────────────────────────────
-      # Not decoration. PR #184 went unnoticed for four hours because the
-      # failure presented as silence; a control that can die quietly must
-      # be able to say it is alive. Everything below is derived
-      # INDEPENDENTLY of the bind unit's own claim wherever possible.
       echo "== 3. health =="
       if [ ! -r "$state_dir/state" ]; then
         echo "  UNKNOWN: no $state_dir/state — has claude-egress-bind.service ever run?"
@@ -303,19 +259,14 @@ let
           echo "  live check:      STALE — recorded cgroup path no longer exists"
         fi
 
-        # `systemctl is-active` prints the state AND exits non-zero for
-        # every state that is not "active", so `|| echo unknown` appends
-        # a second line rather than substituting one. Capture, then
-        # default only when the capture is genuinely empty.
+        # `systemctl is-active` prints the state and exits non-zero for any state but
+        # active, so `|| echo unknown` would add a second line.
         timer_state="$(systemctl is-active claude-egress-bind.timer 2>/dev/null || true)"
         table_state="$(systemctl is-active claude-egress-table.service 2>/dev/null || true)"
         echo "  bind timer:      ''${timer_state:-unknown}"
         echo "  table unit:      ''${table_state:-unknown}"
       fi
 
-      # The join is only as good as the snapshot behind it: an empty or
-      # stale resolution table silently turns every known destination into
-      # an "unmatched" one, which reads as alarming rather than as broken.
       if [ -r "$lib_dir/resolutions.tsv" ]; then
         echo "  resolution snapshot: $(wc -l < "$lib_dir/resolutions.tsv") pairs, last refreshed $(cat "$lib_dir/resolved-at" 2>/dev/null || echo never)"
         echo "                       $snap_used within the ${toString cfg.resolutionTtlDays}-day TTL, $snap_expired aged out and ignored"
@@ -323,21 +274,13 @@ let
         echo "  resolution snapshot: MISSING — section 2 will over-report until claude-egress-resolve.service has run"
       fi
 
-      # How much of the requested window the journal can actually answer
-      # for. The gap between the two is the difference between "no
-      # unknown destinations" and "no records", and a report that cannot
-      # tell those apart is worse than no report. Scoped to the window so
-      # it costs no more than the query above.
-      #
-      # `awk NR==1` without an `exit`, never `head -1`: an early-exiting
-      # reader SIGPIPEs journalctl, and under writeShellApplication's
-      # `set -o pipefail` that exits 141 and kills the script.
+      # How much of the window the journal can answer for: "no unknown destinations"
+      # versus "no records". `awk NR==1` without exit, not `head -1`: an early-exiting
+      # reader SIGPIPEs journalctl into exit 141 under pipefail.
       oldest_kernel="$(journalctl _TRANSPORT=kernel --no-pager -o short-iso \
         --since "$since" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)"
       echo "  kernel journal:  oldest record in window ''${oldest_kernel:-(none readable)}"
 
-      # Reading the ruleset needs CAP_NET_ADMIN; say so rather than
-      # printing a blank section when run unprivileged.
       if rules="$(nft list chain inet ${tableName} ${chainName} 2>/dev/null)"; then
         echo "  live rule:"
         printf '%s\n' "$rules" | sed -n 's/^/    /p'
