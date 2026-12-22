@@ -1,53 +1,25 @@
 # GitHub App key broker: the App's private key is readable by the
 # `github-app` system user only, and every use of it happens in a process
-# running as that user.
+# running as that user. Agents run as jonathan and get what the key is FOR
+# over two unix sockets (./sockets.nix) only `clients` may connect to, never
+# the key, an App JWT or a way to mint off this host: installation tokens
+# capped to `tokenPermissions`, and a github-mcp-server session in lockdown
+# mode, which mints its own tokens and so is capped only by the App's
+# permissions on GitHub. Request handling: ./programs.nix (harness:
+# tests/github-app-broker.nix).
 #
-# Agents run as jonathan. They get what the key is FOR — installation tokens
-# and the GitHub MCP server — over two unix sockets that only `clients` may
-# connect to, and never the key itself, an App JWT, or a way to mint off
-# this host:
+# Every process running as a client uid can ask: the broker limits what agents
+# do with the key only once they run as their own uids.
 #
-#   token.sock  one request line `<app_id> <installation_id> [<repo_id>]`;
-#               answers GitHub's installation-token JSON (a whole-installation
-#               token, or one scoped to that repository), always capped to
-#               `tokenPermissions`. The App JWT is signed here and sent only
-#               to `apiUrl`.
-#   mcp.sock    one header line `<app_id> <installation_id> <args...>`, then
-#               the MCP stdio stream: github-mcp-server runs here in App mode,
-#               refreshing its own tokens for the whole session. Only the
-#               tool-policy flags cross (which tools, read-only); lockdown
-#               mode is always on. Anything that could point the server
-#               elsewhere or make it write files is refused. The server mints
-#               its own tokens, so `tokenPermissions` does not cap it: the
-#               App's own permissions on GitHub do.
+# No secret ever appears on a command line (/proc/*/cmdline is world-readable);
+# nothing derived from the key or a token is logged.
 #
-# The ids come from the client (jonathan's ~/.config/github-app/config), so
-# the broker checks them before signing for them: the app id must be `appId`,
-# and the installation must belong to one of `allowedOwners` (asked of
-# GitHub). A repository id outside the installation is refused by GitHub, so
-# it does not widen what a client reaches.
-#
-# What this does NOT do yet: every process running as a client uid can ask.
-# The broker keeps the key from agents; it limits what they can do with it
-# only once agents run as their own uids and jonathan leaves `clients`.
-# Request handling lives in ./programs.nix (harness: tests/github-app-broker.nix).
-#
-# Invariants: no secret ever appears on a command line (/proc/*/cmdline is
-# world-readable); nothing derived from the key or a token is logged.
-#
-# ── Where the key lives ───────────────────────────────────────────────
-#
-# secrets/github-app-key.age, encrypted straight to the host's SSH host key
-# (recipients in secrets/secrets.nix) and declared with `file`, not
-# `rekeyFile`, because agenix-rekey sources are encrypted to jonathan's user key, i.e. to the
-# principal agents run as, so a rekey-managed copy of this key would be one
-# `age -d` away from every agent. Until that file exists the module refuses
-# to evaluate (the assertion names the owner step); the broker and the
-# token cache switch over together, so there is no window in which agents
-# lose their tokens.
-#
-# Token files under ~/.cache/gh-tokens are written by jonathan's
-# gh-token.service (home/claude-services.nix) through token.sock.
+# The key is secrets/github-app-key.age, encrypted straight to the host's SSH
+# key (recipients in secrets/secrets.nix) and declared with `file`, not
+# `rekeyFile`: rekey sources are encrypted to jonathan's user key, the
+# principal agents run as. Until that file exists the module refuses to
+# evaluate. gh-token.service (home/claude-services.nix) writes the token files
+# under ~/.cache/gh-tokens through token.sock.
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.githubAppBroker;

@@ -1,126 +1,37 @@
-# modules/nixos/claude-runtime-mounts.nix
+# Projects the runtime subset of claude-config (the deploy clone, see
+# claude-runtime-deploy.nix) into ~/.claude through read-only bind mounts, so
+# the repository's dev and test trees are not reachable as live agent code.
+# Controlled runtime deployment, not filesystem isolation: anything naming
+# ~/Repos/claude-config still reads it. Do not describe this as a sandbox.
 #
-# Projects the runtime subset of jonathanmoregard/claude-config into
-# ~/.claude through read-only bind mounts, so that the repository's dev and
-# test trees are not reachable as live agent code.
+# ~/.claude/runtime and the vendor subpaths the harness loads are read-only
+# binds; each runtime/<entry> gets a ~/.claude/<entry> symlink. Untracked live
+# state (projects/, plugins/) is projected by nothing.
 #
-# The property this buys is **controlled runtime deployment, not filesystem
-# isolation**. Everything the harness loads on its own initiative resolves
-# under ~/.claude, and `tests/`, `docs/`, `experiments/`, `research/` and
-# `improvements/` are not projected there. The checkout still exists at
-# ~/Repos/claude-config, and anything naming that path reads `tests/` exactly
-# as before. Do not describe this as a sandbox.
-#
-# Layout, after cutover:
-#
-#   ~/Repos/claude-config/          the repository, partitioned
-#     runtime/                      the 52 projected entries
-#     tests/ docs/ experiments/     dev trees, never projected
-#     vendor/                       two submodules, only four subpaths projected
-#   ~/.claude/                      what every agent path resolves to
-#     runtime/                      <- bind, ro
-#     <entry> -> runtime/<entry>    one symlink per projected entry
-#     settings.json -> runtime/settings.json   read-only; policy is managed
-#     vendor/superpowers/hooks      <- bind, ro
-#     vendor/superpowers/skills     <- bind, ro
-#     vendor/superpowers/package.json -> the checkout (a symlink, never a bind)
-#     vendor/everything-claude-code/skills <- bind, ro
-#     projects/ plugins/ ...        untracked live state, projected by nothing
-#                                   — and where the plugin clones, the
-#                                   permission ledger and the per-tool
-#                                   state.json have to land too
-#
-# `vendor/` cannot move into `runtime/` — it holds two submodules — so only
-# the four subpaths the harness actually loads are projected, each its own
-# mount. That is what keeps everything-claude-code's nested `.claude/`, both
-# `tests/`, `examples/`, `src/` and ~455 further instruction files out of the
-# namespace. It is the biggest single win here.
-#
-# Bind mounts, never symlinks: a symlink resolves `..` against its target and
-# hands back the on-disk answer for both geometries, so a symlink-based rig
-# passes while proving nothing about the real one.
-#
-# SECOND HARD PRECONDITION, also outside this repo: the claude-pull timer must
-# stay stopped until cutover. It fast-forwards ~/.claude from origin/master
-# every 10 minutes, and once claude-config's master carries the partitioned
-# layout, that pull replaces the flat tree — settings.json, all 29 hook paths,
-# every permission rule — with a runtime/ directory nothing yet projects.
-# Measured in a VM: the session still starts, with no hooks and no deny rules.
-# A hand-made drop-in (ExecCondition=/bin/false) currently holds it; see
-# ~/.local/state/claude-tasks/dot-claude/pending_for_human.md.
-#
-# HARD PRECONDITION, and it is not enforceable from this repo:
-# jonathanmoregard/claude-config#26 must be merged, and present in the backing
-# checkout, before the CUTOVER MARKER is created — not before this module
-# merges or deploys. It makes runtime/skills/nixos-{config-dev,
-# automated-testing,agent-testing,agenix-secret,binary-debug} real directories
-# in claude-config, so the projection itself carries those five skills.
-# Enabling the projection without it replaces ~/.claude/skills with a
-# projection that does not contain them, and they become undiscoverable.
-# The marker is what sequences this; merge order between the two repositories
-# does not matter.
-#
-# THIRD PRECONDITION, also claude-config's and also sequenced by the marker:
-# `skills/`, `permission-ledger/` and `tools/` must hold no live state under
-# ~/.claude when the marker is created. Each is a tracked directory that also
-# accumulates writes in place — plugin clones, the ledger's .jsonl and
-# decided.json, a per-tool state.json — so each is a real directory at
-# ~/.claude/<entry>, and a real directory is reported blocked rather than
-# clobbered.
-#
-# Moving those writes out is the fix; `unlinkedEntries` is not. Exempting an
-# entry projects nothing in its place, so it would withhold the very content
-# the projection exists to deliver. Everything this repo names under those
-# three directories only reads, which a read-only mount serves unchanged.
-#
-# claude-config owns the skill content outright, so no home-manager target
-# under ~/.claude has to stay writable on its behalf and this repo declares
-# no home.file target there at all. That is what leaves this module with no
-# standing collision to work around.
-#
-# Also ordered by the marker, not by a merge: runtime/dcg.toml. home/dcg.nix
-# seeds ~/.claude/dcg.toml from a store fallback when that path is absent at
-# activation, so the cutover must create the per-entry links (step 5) before
-# the next home-manager activation — otherwise activation writes a real file
-# where the link belongs, and claude-runtime-links then reports it blocked
-# forever rather than clobbering it.
+# Bind mounts, never symlinks, for directories: a symlink resolves `..` against
+# its target, so a symlink-based test rig passes while proving nothing.
 { config, lib, pkgs, ... }:
 let
   user = "jonathan";
   group = "users";
   home = "/home/${user}";
 
-  # What every agent path resolves to, and where the repository actually is.
+  # What every agent path resolves to.
   live = "${home}/.claude";
 
-  # The DEPLOY clone, not the dev checkout. Changed 2026-10-27: this was
-  # ${home}/Repos/claude-config, which made the live config depend on a tree
-  # that gets branched, edited and rebased — a `git switch` there changed what
-  # every running agent read, instantly, with no deploy step. The clone here is
-  # written only by claude-runtime-deploy.service, running as the claude-deploy
-  # system user, so ${user} can read the served content and cannot move it.
-  # See modules/nixos/claude-runtime-deploy.nix for why that unit is not root
-  # and why it refuses to exec anything ${user} could have written.
+  # The deploy clone, written only by claude-runtime-deploy.service as
+  # claude-deploy, so ${user} can read the served content but not move it.
   #
   # Every parent of this path must stay 0755: `link_file`'s `-e` test and the
-  # package.json symlink below traverse the SOURCE path as ${user}, so a 0750
-  # directory anywhere above makes a complete checkout look half-built and the
-  # links unit refuse with exit 75. The tmpfiles rules in the deploy module own
-  # those modes.
+  # package.json symlink traverse it as ${user}, and a 0750 directory makes a
+  # complete checkout look half-built (exit 75). The deploy module's tmpfiles
+  # rules own those modes.
   checkout = "/var/lib/claude-runtime/checkout";
 
-  # The cutover gate. Nothing here mounts until this file exists, and it is
-  # created by hand during cutover, with the operator present.
-  #
-  # This is not a feature flag hedging a risky change — it is the switch for
-  # an inherently manual migration, and it exists because deploying the
-  # projection early is NOT harmless. Before cutover, ~/.claude is still the
-  # flat checkout with its own vendor/ submodules; binding the clone's four
-  # vendor subpaths over it would couple ~/.claude to the clone's submodule
-  # pins (identical today, free to diverge tomorrow) and make claude-pull's
-  # submodule sync fail EROFS against a read-only mount. With the gate, this
-  # module can land and auto-deploy whenever, change nothing, and still be
-  # exercised by the lane, which creates the marker itself.
+  # The cutover gate: nothing mounts until this file exists, created by hand at
+  # cutover. Before that, binding the vendor subpaths over a flat ~/.claude
+  # checkout would tie it to the clone's submodule pins and make its own
+  # submodule sync fail with EROFS. The VM test creates the marker itself.
   marker = "${live}/.projection-enabled";
 
   # Each projection: where it lands under ~/.claude, what backs it, and
@@ -132,23 +43,12 @@ let
     { at = "vendor/everything-claude-code/skills"; from = "${checkout}/vendor/everything-claude-code/skills"; }
   ];
 
-  # Projected as a SYMLINK rather than a bind mount.
-  #
-  # A file bind mount pins an INODE. Git replaces files by writing a new one
-  # and renaming over the name, so a submodule update leaves a file bind
-  # serving the old content indefinitely while `mountpoint -q` still reports
-  # healthy. Measured: after the source goes 7.0.0 -> 8.0.0, the bind still
-  # reads 7.0.0 and reports mounted; a symlink reads 8.0.0. The sibling
-  # DIRECTORY mounts do not have this problem — they pin a directory inode and
-  # look children up by name every time.
-  #
-  # Nothing writes package.json, so staleness is the only failure mode left.
-  # A file symlink also cannot be walked into, so none of
-  # superpowers' tests/, src/ or nested .claude/ becomes reachable by it.
-  # `at` is relative to the live config dir, `from` to the checkout, so both
-  # ends stay parameterised — the harness can point the pair at a fixture
-  # without this script growing a test-only branch, exactly as `live` already
-  # allows.
+  # A symlink, not a file bind mount: a file bind pins an inode, and git replaces
+  # files by renaming a new one over the name, so the bind would serve the old
+  # content while `mountpoint -q` reports healthy. Directory binds look children
+  # up by name and are unaffected. A file symlink cannot be walked into, so none
+  # of superpowers' other trees becomes reachable. `at` is relative to the live
+  # dir and `from` to the checkout, so a test can point both at a fixture.
   fileLinks = [
     {
       at = "vendor/superpowers/package.json";
@@ -158,26 +58,12 @@ let
 
   mountPoint = p: "${live}/${p.at}";
 
-  # Mountpoints must exist before the mount, and must be the right kind.
-  # `f` creates an empty file when absent, which is all a file bind needs.
-  #
-  # The `-` suffix on each type (`d-`, `f-`) makes a failing line non-fatal,
-  # and it is not cosmetic. `d` and `f` adjust mode and ownership on an item
-  # that already exists, and after cutover these paths ARE the live read-only
-  # binds: every `nixos-rebuild switch` runs systemd-tmpfiles over them, so any
-  # mode in the checkout that differs from 0755/0644 would be an EROFS chmod
-  # and would fail tmpfiles — on every switch, for as long as the projection is
-  # up. Today a git checkout is 0755/0644 and nothing fails; `-` is what keeps
-  # that from being load-bearing. The cost of ignoring the error is covered:
-  # claude-runtime-links refuses, loudly, if any of the five is not a mount
-  # point, so a mountpoint that genuinely could not be created is still caught.
-  #
-  # These rules are deliberately NOT marker-gated — tmpfiles has no conditions.
-  # Before cutover they therefore create one empty ~/.claude/runtime directory
-  # (invisible to git, which does not track empty directories) and normalise
-  # the mode of ~/.claude plus the vendor directories, which already stand at
-  # 0755. Measured in a VM, pre-marker: nothing else about the flat checkout
-  # changes.
+  # Mountpoints must exist, as the right kind, before the mount; `f` creates an
+  # empty file. The `-` suffix (`d-`, `f-`) makes a failing line non-fatal: after
+  # cutover these paths are the read-only binds and tmpfiles runs over them on
+  # every switch, so a checkout mode other than 0755/0644 would be an EROFS chmod.
+  # claude-runtime-links still refuses if a projection is not a mount point.
+  # Not marker-gated: tmpfiles has no conditions.
   mountpointRules =
     [
       "d- ${live} 0755 ${user} ${group} -"
@@ -192,31 +78,19 @@ let
         else "d- ${mountPoint p} 0755 ${user} ${group} -")
       projections;
 
-  # One symlink per projected entry, reconciled at runtime rather than
-  # declared, because the entry set lives in the claude-config repository and
-  # Nix cannot read ~/Repos at eval time. Hard-coding 52 names here would
-  # drift silently the first time that repo adds one.
+  # Reconciled at runtime, not declared: the entry set lives in claude-config,
+  # which Nix cannot read at eval time.
   #
-  # settings.json IS projected now, as a symlink like every other entry: it
-  # resolves into the read-only mount, so it tracks every deploy and nothing
-  # can write through it. Claude Code's writer resolves the link and renames
-  # onto the target, so `/model`, `/config` and "always allow" fail with EROFS
-  # instead of replacing the link; that trade was the operator's call
-  # (2026-12-19).
-  #
-  # A file bind mount stays ruled out: it pins an INODE, and git replaces this
-  # file on every update, so the bind would serve stale content while
-  # `mountpoint -q` reported healthy.
+  # settings.json is a symlink into the read-only mount, so it tracks every
+  # deploy and nothing writes through it: `/model`, `/config` and "always allow"
+  # fail with EROFS. A file bind is ruled out, as for package.json above.
   #
   # Exempting a directory drops its whole projected tree, so a directory that
-  # merely holds live state does not belong here — move the state out instead.
-  # See the THIRD PRECONDITION at the top.
+  # merely holds live state does not belong here: move the state out instead.
   unlinkedEntries = [ ];
 
-  # Entries whose live regular file is the repository's by policy, so it is
-  # replaced by the link whatever it holds. settings.json was a copy the
-  # deploy overwrote on every tick (#402); a difference is only a merge that
-  # landed after the last copy, or drift nobody wanted.
+  # Entries whose live regular file belongs to the repository, so the link
+  # replaces it whatever it holds.
   disposableEntries = [ "settings.json" ];
 
   linkRuntime = pkgs.writeShellApplication {
@@ -479,14 +353,9 @@ in
 {
   systemd.tmpfiles.rules = mountpointRules;
 
-  # systemd.mounts rather than fileSystems: a mount unit that cannot be
-  # satisfied is skipped, where a fileSystems entry becomes a dependency of
-  # local-fs.target and a bad one can hold up boot.
-  #
-  # ConditionPathExists is what makes a missing or half-built checkout a
-  # no-op: the unit logs that it was skipped and the machine boots normally.
-  # `ro` on a bind is applied by systemd as a second remount; the generator
-  # handles it.
+  # systemd.mounts, not fileSystems: an unsatisfiable mount unit is skipped,
+  # where a fileSystems entry joins local-fs.target and can hold up boot. `ro` on
+  # a bind is a second remount, which the generator handles.
   systemd.mounts = map
     (p: {
       what = p.from;
@@ -495,67 +364,32 @@ in
       options = "bind,ro";
       wantedBy = [ "multi-user.target" ];
 
-      # These mounts belong to the LATE set, after local-fs.target, because
-      # their mountpoints are created by systemd-tmpfiles-setup.service, which
-      # itself runs After=local-fs.target.
-      #
-      # DefaultDependencies = "no" is load-bearing, and dropping it is an
-      # ordering cycle, not a simplification: a mount unit's default
-      # dependencies include Before=local-fs.target, so
-      # local-fs.target -> this mount -> systemd-tmpfiles-setup.service ->
-      # local-fs.target closes a loop. systemd breaks such a loop by deleting
-      # one job from it, and the job it picked was
-      # systemd-tmpfiles-setup.service — after which nix-daemon, nscd and
-      # home-manager activation all failed at boot. Measured in the vm-base
-      # lane, which now asserts against it directly.
-      #
-      # Switching default dependencies off costs the shutdown wiring, so that
-      # is restored by hand below; Conflicts=/Before=umount.target is exactly
-      # what the default set would have added.
+      # After local-fs.target, because systemd-tmpfiles-setup.service creates the
+      # mountpoints and itself runs after it. DefaultDependencies = "no" is required:
+      # the defaults add Before=local-fs.target, a cycle systemd breaks by dropping
+      # tmpfiles-setup, and nix-daemon and home-manager then fail at boot (vm-base
+      # asserts it). The shutdown edges the defaults would add are restored by hand.
       unitConfig = {
         DefaultDependencies = "no";
-        # Both conditions must hold: the backing path has to exist, and the
-        # cutover marker has to be in place. A failed condition skips the unit
-        # cleanly and logs it, which is what keeps a missing or half-built
-        # checkout from being a boot problem.
+        # Both must hold. A failed condition skips the unit cleanly, so a missing or
+        # half-built checkout is not a boot problem.
         ConditionPathExists = [ p.from marker ];
-        # The filesystem holding the backing tree — home.mount on tuxedo, the
-        # root mount in a VM where /home is not separate. Resolved by systemd
-        # at runtime rather than named here, so this is correct on both.
+        # The filesystem holding the backing tree, resolved by systemd: /home on
+        # tuxedo, the root mount in a VM.
         RequiresMountsFor = p.from;
       };
       after = [ "local-fs.target" "systemd-tmpfiles-setup.service" ];
-      # Before home-manager activation, not merely before the links unit.
-      # Activation reads and validates files under ~/.claude — dcg.toml is
-      # checked by home/dcg.nix — and any such file that has become a link
-      # into runtime/ is dangling until this mount is up. Ordering it after
-      # the mount makes that race impossible instead of unlikely.
+      # Before home-manager activation: it validates files under ~/.claude (dcg.toml
+      # in home/dcg.nix) that dangle until this mount is up.
       before = [ "umount.target" "home-manager-${user}.service" ];
       conflicts = [ "umount.target" ];
     })
     projections;
 
-  # A system unit running as jonathan, rather than a user unit, for one
-  # reason: a user manager cannot order itself against a system mount unit,
-  # so a user unit has no way to say "after the projection is mounted". As a
-  # system unit, RequiresMountsFor resolves to the runtime mount and systemd
-  # both orders and requires it.
-  #
-  # There is deliberately NO ConditionPathIsMountPoint here. A condition makes
-  # the unit *skip*, and skipping is silent. If the projection is not mounted
-  # and this unit quietly does nothing, every per-entry symlink dangles and
-  # the next session comes up with no hooks, no permission rules and no MCP
-  # servers while looking entirely healthy — measured, not hypothesised: with
-  # the mount stopped, `cat ~/.claude/skills/<entry>` is ENOENT. So the script
-  # runs unconditionally and exits 75, the unit lands in `failed`, and that
-  # shows up in `systemctl --failed` and in the SessionStart unit-failure
-  # report. A loud failure is the whole point.
-  #
-  # For the same reason there is no ConditionPathExists on the marker either.
-  # The pre-cutover case does need to do nothing, but "no marker" and "marker
-  # deleted after cutover, every link now dangling" are the same condition to
-  # systemd and opposite outcomes in fact, so the script decides between them
-  # and only the first one is quiet.
+  # A system unit running as jonathan: a user manager cannot order itself after
+  # a system mount unit. No ConditionPathIsMountPoint and no marker condition: a
+  # skip is silent, and an unmounted projection or a deleted marker leaves every
+  # link dangling, so the script decides and fails loudly (exit 75).
   systemd.services.claude-runtime-links = {
     description = "Link ~/.claude entries to the claude-config runtime projection";
     wantedBy = [ "multi-user.target" ];
@@ -564,51 +398,26 @@ in
       # Every projection, not just runtime/: this unit refuses unless all of
       # them are mounted, so it should pull up and order against each one.
       RequiresMountsFor = map mountPoint projections;
-      # No start limit at all, and this is deliberate rather than careless. A
-      # start-limit hit on a path-triggered service PROPAGATES to the .path
-      # unit: measured with transient units, the path unit goes `failed` with
-      # Result=unit-start-limit-hit and never fires again, so the watcher dies
-      # silently and permanently. A rate limit here would convert a burst of
-      # git activity into a dead reconciler — strictly worse than the
-      # rate-limiting it was meant to prevent. The timer below is what keeps a
-      # missed or raced event bounded; the reconcile itself is idempotent and
-      # cheap, so repeated runs cost nothing worth protecting against.
+      # No start limit: a start-limit hit on a path-triggered service fails the
+      # .path unit for good, killing the watcher. The timer bounds missed events; the
+      # reconcile is idempotent and cheap.
       StartLimitIntervalSec = 0;
     };
     serviceConfig = {
       Type = "oneshot";
-      # NOT RemainAfterExit. It used to be, and combined with the path unit
-      # below that is a silent half-failure: a .path issues a `start` job, and
-      # `start` on an already-active unit is a no-op, so the watcher would fire
-      # exactly once and then never again. Measured with transient units:
-      #
-      #   oneshot, non-remaining     new entry RETRIGGERED, removal RETRIGGERED
-      #   oneshot, RemainAfterExit   new entry RETRIGGERED, removal NO RE-TRIGGER
-      #
-      # A test that only added an entry would have passed either way, which is
-      # why the lane asserts the removal too. Nothing requires this unit to
-      # stay `active (exited)`; the ordering edges are After=, not Requires=.
+      # Not RemainAfterExit: a .path issues `start`, a no-op on an active unit, so
+      # the watcher would fire only once. The VM test asserts that a removal
+      # retriggers, which an addition alone would not catch.
       User = user;
       Group = group;
       ExecStart = "${linkRuntime}/bin/claude-runtime-links";
     };
   };
 
-  # What closes the update loop. The links unit reconciles the whole entry set
-  # when it runs, but nothing re-ran it after claude-pull landed new commits,
-  # so a newly added TOP-LEVEL runtime entry stayed unlinked — present in the
-  # repository, absent from ~/.claude — until someone noticed by hand.
-  #
-  # An inotify watch on a directory reports its DIRECT entries, which is
-  # exactly the set that needs symlinks: a new skill under runtime/skills/
-  # already resolves through the existing runtime/skills link and needs
-  # nothing from this.
-  #
-  # System-level rather than a user path unit, because the unit it starts is a
-  # system unit; going the other way would need a polkit rule granting
-  # jonathan the right to restart it. Pre-cutover the watched directory does
-  # not exist yet, which is inert: systemd watches the nearest existing parent
-  # and waits.
+  # Re-runs the links unit when a top-level runtime entry appears or goes; an
+  # inotify watch on a directory reports only its direct entries, which are the
+  # ones needing symlinks. A system path unit because the unit it starts is a
+  # system one. Before the directory exists, systemd watches the nearest parent.
   systemd.paths.claude-runtime-links = {
     wantedBy = [ "multi-user.target" ];
     pathConfig = {
@@ -617,18 +426,10 @@ in
     };
   };
 
-  # The level-triggered half, and the watcher above is not sufficient without
-  # it. PathChanged is edge-triggered and the directory is NOT watched while
-  # the service it triggered is running, so an entry that appears after the
-  # reconcile has already globbed runtime/* is missed until some later
-  # top-level event — which may never come. inotify also drops events under
-  # pressure and does not survive a watch being re-established.
-  #
-  # So the path unit is for latency and this is for correctness: any state the
-  # watcher missed is repaired within the interval. Ten minutes matches
-  # claude-pull's own cadence, which is what lands new entries in the first
-  # place; the offset keeps the reconcile just after a pull rather than
-  # racing it.
+  # The level-triggered half: PathChanged is edge-triggered and unwatched while
+  # its service runs, and inotify drops events under pressure, so this repairs
+  # whatever the watcher missed. Offset to run just after claude-runtime-deploy's
+  # ten-minute ticks.
   systemd.timers.claude-runtime-links = {
     wantedBy = [ "timers.target" ];
     timerConfig = {

@@ -1,124 +1,48 @@
 { config, lib, pkgs, ... }:
-# cache-publisher: push locally built outputs of PUBLIC GitHub repos to the
-# public jonathanmoregard Cachix cache. Replaces the global post-build-hook
-# (removed in #311), which pushed every local build and leaked private
-# repos' outputs.
+# cache-publisher: push locally built outputs of public GitHub repos to the
+# public jonathanmoregard Cachix cache, and never a private repo's.
 #
-# Provenance is established forwards, never by looking at store paths (the
-# store records no repo of origin):
-#   - the global git pre-push hook (home/cache-publisher-enqueue.nix) and an
-#     hourly scan of ~/Repos + ~/worktrees only drop `owner/repo sha` lines
-#     into a spool; jonathan can write the spool but not list or read it;
-#   - the publisher (scripts/cache-publisher.py), running as the dedicated
-#     cache-publisher user, re-derives everything from GitHub. Each gate
-#     defaults to SKIP:
-#       a. anonymous GET /repos/o/r: 200 + private=false + visibility=public
-#          (a private repo answers 404 to anonymous callers, so this fails
-#          closed even when misconfigured)
-#       b. the commit is anonymously fetchable (else retry, expire in 48 h)
-#       c. evaluation happens in a separate, initially empty Nix store
-#          (/var/lib/cache-publisher/evalstore) with no access tokens, no
-#          netrc, cache.nixos.org as the only substituter, pure + restricted
-#          eval (allowed-uris: github:/GitHub/nixos.org only, so no file://
-#          or path: import of host files), IFD off, and no route to
-#          loopback/LAN/tailnet: it can only see what anyone can download.
-#          `nix flake
-#          metadata github:o/r/<sha>` there; every lock input must be a public github/https
-#          GitHub input at a public rev, or an allowlisted tarball; path,
-#          git+ssh, git+file, indirect and unlocked inputs reject. No
-#          flake.nix → nothing to publish (also how plain JS/text repos drop
-#          out).
-#       d. output paths read from each candidate DERIVATION in the anonymous
-#          store — never the outPath the flake's attrset stated. The two are
-#          independent: a derivation-shaped attrset may pair a harmless
-#          drvPath with any string as its outPath, and pure evaluation accepts
-#          it (a literal instantiates nothing), which would leave gate (e)
-#          auditing one recipe while a different path was uploaded. Of the
-#          derivation's own outputs, those valid locally, built here, not
-#          fixed-output, not on cache.nixos.org, with > 1 MiB of closure
-#          cache.nixos.org lacks (the "compiled code" heuristic).
-#          Input-addressed paths hash the whole recipe, so a local path equal
-#          to one the anonymous derivation declares was built from exactly
-#          that public recipe.
-#          Nothing built locally yet is a "not yet", not a "no": the commit
-#          stays queued for retry rather than being retired, because the
-#          pre-push hook enqueues on push, which routinely beats the build.
-#       e. build-graph audit in the anonymous store: every fixed-output
-#          derivation is either served by cache.nixos.org or downloaded right
-#          now, anonymously, into that store (Nix checks the hash). A URL is
-#          never proof: downstream paths depend on a FOD's hash, not its URL,
-#          so a hash of private bytes behind a public-looking URL would
-#          otherwise pass. __noChroot/__impure derivations reject.
-#       f. right before `cachix push --omit-deriver`: the repo, the commit
-#          and every GitHub lock input at its locked rev, all re-asked of
-#          GitHub uncached
-#   - the Cachix token is readable only by cache-publisher (not jonathan,
-#     not any agent running as jonathan).
+# Provenance is established forwards, never from store paths, which record no
+# repo of origin. The pre-push hook (home/cache-publisher-enqueue.nix) and an
+# hourly scan only drop `owner/repo sha` lines into a spool jonathan can write
+# but not list or read. The publisher (scripts/cache-publisher.py), as its own
+# user, re-derives everything from GitHub anonymously. Only cache-publisher can
+# read the Cachix token. Gates, each defaulting to skip, named by letter in the
+# script:
+#   a. anonymous GET /repos/o/r says public; a private repo answers 404, so this
+#      fails closed.
+#   b. the commit is anonymously fetchable (else retry, expire after 48 h).
+#   c. evaluation in a separate, initially empty store
+#      (/var/lib/cache-publisher/evalstore): no tokens or netrc, cache.nixos.org
+#      as the only substituter, pure restricted eval, no IFD, no route to
+#      loopback, LAN or tailnet. Every lock input must be a public GitHub input
+#      at a public rev or an allowlisted tarball. No flake.nix, nothing to publish.
+#   d. outputs come from each derivation in that store, never from the flake's
+#      stated outPath, which pure eval lets be any string. Input-addressed paths
+#      hash the recipe, so an equal local path was built from that public
+#      recipe. Only paths built here, not fixed-output, not on cache.nixos.org,
+#      with over 1 MiB of closure it lacks. Nothing built yet stays queued: the
+#      pre-push hook routinely beats the build.
+#   e. every fixed-output derivation is on cache.nixos.org or downloaded now,
+#      anonymously, into that store. A URL proves nothing: dependents use the
+#      hash. __noChroot and __impure derivations reject.
+#   f. just before `cachix push --omit-deriver`, the repo, the commit and every
+#      GitHub lock input at its rev are re-asked of GitHub, uncached.
 #
-# Queue mechanics (scripts/cache-publisher.py; the code names these
-# invariants rather than restating the arguments):
-#   - One boundary. The gates abort from depth with Skip/Retry/RateLimited;
-#     `decide` converts every one of them into a single explicit Outcome
-#     (finished / retry / published-but-incomplete) and the queue reads only
-#     that. Nothing infers state from an exception type or a log line.
-#   - One transition. Everything not finished counts an attempt, then either
-#     expires or reschedules. Rate limiting is the same transition with its
-#     own next-attempt time, plus a halt for the rest of the run; it had its
-#     own branch once, which is how it came to skip the count and the expiry
-#     and park an entry at the head of a sorted queue forever.
-#   - Anything unexpected degrades to retry, never to publish: entries are
-#     processed in sorted order, so one entry that always raises would starve
-#     every entry behind it, and a repo owner may begin with a digit.
-#   - Availability is not a verdict. "Not built locally yet" keeps an entry
-#     queued; only a built-and-rejected answer retires it. `done` is consulted
-#     before a spool entry becomes pending, so retiring early would discard
-#     every later entry for that sha.
-#   - The preliminary lock-input answers are cached (positives only) and
-#     persist across runs, because 4+4n anonymous API requests per entry
-#     against GitHub's 60/h cannot finish a many-input flake in one window.
-#     Gate (f) never consults that cache.
-#
-# Residual risks (by design, documented rather than gated):
-#   - a candidate drvPath naming a derivation left in the day-lived eval
-#     store by an EARLIER entry is audited as that entry's repo, without
-#     re-running its own gate (a)/(b)/(f). Bounded to bytes that were public
-#     when evaluated — the same class as the flip-after-push item below. A
-#     per-entry eval store would close it, at the cost of every eval and
-#     fixed-output download being repeated;
-#   - `allowed-uris` matches the `github:` input TYPE, so builtins.fetchTree
-#     with a `host` attribute can issue one unauthenticated HTTPS GET from
-#     this machine's IP. audit_lock rejects host != github.com for lock
-#     inputs; the builtin path is not gated. CONFIRMED, not inferred: under
-#     this module's own NIX_CONFIG_FRESH, `fetchTree { type = "github";
-#     host = "gitlab.example.com"; }` reached DNS resolution of that host
-#     rather than being refused by policy. A bare IP or host:port is rejected
-#     by nix itself ("invalid instance host"), and IPAddressDeny still blocks
-#     loopback/LAN/tailnet, so the reachable set is public hosts only;
-#   - a bug in the audit code itself (tests/cache-publisher/*);
-#   - secrets committed to a public repo end up in its outputs — repo
-#     hygiene, not a cache problem;
-#   - the local build's sandbox: a local output equals the anonymous
-#     recipe's path, and the recipe consumed only public bytes, but the
-#     bytes were produced by this host's builder. nix.settings.sandbox is
-#     asserted on and only root may override it (trusted-users), so this
-#     is down to a sandbox escape; rebuilding every output anonymously to
-#     compare would close it at the cost of compiling everything twice;
-#   - the publisher's own sandbox-paths/nix.conf beyond what
-#     NIX_CONFIG_FRESH pins are inherited from this host's nix.conf;
-#   - an output pushed while the repo was public stays fetchable after a
-#     later public→private flip (clients also cache narinfos).
-#
-# Withdrawn from that list, because it was measured and found false: "'http
-# error 403' is absent from TRANSIENT, so a rate-limited fetch inside nix
-# retires a sha permanently". On nix 2.34.9 a `github:` archive fetch reports
-# its status inside "Failed to open archive (Source threw exception: error:
-# unable to download ...: HTTP error 403)", and the "unable to download"
-# prefix already classifies that as transient — so the dominant 403 path, the
-# one anonymous rate limiting actually takes, always retried. The shape that
-# genuinely escaped carried no status at all ("Failed to fetch git
-# repository") and is now in TRANSIENT. Both are pinned by tests. Recorded
-# here because a plausible-sounding risk that prose alone would keep
-# re-proposing is worth refuting once, in writing.
+# Residual risks, accepted rather than gated:
+#   - a drvPath left in the shared eval store by an earlier entry is audited as
+#     that entry's repo; a per-entry store would close it at the cost of
+#     repeating every eval and download;
+#   - `allowed-uris` matches the `github:` input type, so builtins.fetchTree
+#     with a `host` attribute can make one anonymous GET to a public host;
+#     audit_lock checks host only for lock inputs;
+#   - a bug in the audit code (tests/cache-publisher/*);
+#   - secrets committed to a public repo end up in its outputs;
+#   - a sandbox escape in this host's builder, which produced the bytes;
+#   - sandbox-paths and nix.conf settings NIX_CONFIG_FRESH does not pin are
+#     inherited from the host;
+#   - an output pushed while a repo was public stays fetchable after it turns
+#     private.
 let
   cfg = config.services.cache-publisher;
   base = "/var/lib/cache-publisher";
@@ -141,10 +65,9 @@ let
     CP_SYSTEM = pkgs.stdenv.hostPlatform.system;
   };
   # No /proc- or /dev-masking options (PrivateDevices, ProtectKernel*,
-  # ProtectControlGroups): the publisher realises fixed-output derivations
-  # in its own store, and the Nix build sandbox then cannot mount /proc
-  # ("Mount too revealing"). vm-cache-publisher builds a FOD under exactly
-  # these settings.
+  # ProtectControlGroups): the publisher realises fixed-output derivations in its
+  # own store, and the Nix build sandbox then cannot mount /proc ("Mount too
+  # revealing"). vm-cache-publisher covers this.
   hardening = {
     NoNewPrivileges = true;
     ProtectSystem = "strict";

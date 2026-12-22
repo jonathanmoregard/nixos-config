@@ -1,12 +1,10 @@
 { pkgs, ... }:
 {
   imports = [
-    # Camera relay dies without write-buffer headroom on the loopback
-    # device — see the module for the full post-mortem.
+    # The camera relay dies without write-buffer headroom on the loopback device.
     ./v4l2loopback-buffers.nix
   ];
 
-  # Intel CPU microcode updates
   hardware.cpu.intel.updateMicrocode = true;
 
   # Iris Xe graphics + VA-API video acceleration (Raptor Lake → iHD driver)
@@ -25,11 +23,8 @@
   services.tlp = {
     enable = true;
     settings = {
-      # i7-1365U uses intel_pstate, which only exposes "performance" and
-      # "powersave" governors — `performance` pins cores at 5.2 GHz at idle
-      # (95°C, fans full). On modern Intel, "powersave" governor + EPP
-      # ("balance_performance" on AC, "power" on battery) is the correct
-      # idiom — clocks ramp on demand via EPP hints, not the governor.
+      # intel_pstate offers only performance and powersave, and performance pins
+      # idle cores at full clock. powersave plus EPP hints is the intended idiom.
       CPU_SCALING_GOVERNOR_ON_AC = "powersave";
       CPU_SCALING_GOVERNOR_ON_BAT = "powersave";
       CPU_ENERGY_PERF_POLICY_ON_AC = "balance_performance";
@@ -39,62 +34,26 @@
     };
   };
 
-  # Thermal daemon — Intel-specific throttling control
   services.thermald.enable = true;
 
-  # Intel IPU6 MIPI webcam (Latitude 7440, 13th-gen Raptor Lake → `ipu6ep`).
-  # Without this, the OV02C10 sensor enumerates kernel-side (modules load,
-  # /dev/video* nodes appear) but no userspace pipeline produces frames, so
-  # apps see "no camera". The module pulls in:
-  #   - intel-ipu6 firmware + ivsc-firmware (unfree-redistributable)
-  #   - ipu6-drivers out-of-tree kernel modules
-  #   - v4l2-relayd → exposes a v4l2loopback device at /dev/video50 (the
-  #     fixed `videoDeviceNumber`) so apps using plain v4l2 (Cheese, OBS,
-  #     Chromium without PipeWire portal) still find the camera.
-  #   - WirePlumber rule that hides the raw IPU6 nodes so PipeWire-aware
-  #     apps don't try to open them directly.
+  # Intel IPU6 MIPI webcam (ipu6ep on Raptor Lake). Without it the OV02C10 sensor
+  # enumerates but nothing produces frames; plain-v4l2 apps use the relay's
+  # loopback at /dev/video50.
   hardware.ipu6 = {
     enable = true;
     platform = "ipu6ep";
   };
 
-  # v4l2-relayd-ipu6 resilience + first-consumer warmup.
-  #
-  # Two failure modes are mitigated here, both rooted in the same
-  # upstream gap (`nixos/modules/hardware/video/webcam/ipu6.nix` does
-  # not wait for the IPU6 sensor stack — ivsc_csi / intel_ipu6_isys /
-  # sensor probe — to be ready before launching v4l2-relayd):
-  #
-  # 1. StartLimitBurst lockout. Upstream ships StartLimitBurst=5 +
-  #    default RestartSec=100ms; if the cold-boot race against the
-  #    sensor stack ever takes more than 5 restart attempts the unit
-  #    lands in start-limit-hit and the camera is dead until manual
-  #    `systemctl reset-failed`. Infinite retries + 5s backoff turns
-  #    that into a brief blank that recovers on its own and gives the
-  #    sensor time to settle.
-  #
-  # 2. First-consumer warmup. v4l2-relayd's gst pipeline (icamerasrc
-  #    → v4l2sink /dev/video50) defers full caps negotiation until
-  #    something opens the device. Chrome's V4L2 path opens "softly"
-  #    and gets an unnegotiated device → no frames → camera shows
-  #    blank in the page. Cheese / any GStreamer-backed client opens
-  #    "fully", triggers negotiation, and from that point everyone
-  #    (including Chrome) works. The ExecStartPost script below grabs
-  #    one frame from /dev/video50 so negotiation is forced before
-  #    any user app touches the device. It retries because the relay
-  #    may still be coming up when ExecStartPost first fires; it is
-  #    prefixed with `-` so a prolonged failure to prime never marks
-  #    the relay itself as failed (the relay is up regardless).
+  # Upstream's ipu6 module starts v4l2-relayd without waiting for the sensor
+  # stack. Unlimited restarts with a 5s backoff keep a slow cold boot out of
+  # start-limit-hit. The relay negotiates caps only once something opens the
+  # device fully, and Chrome's soft open gets no frames, so ExecStartPost grabs
+  # one frame first. It retries while the relay comes up; `-` keeps a failed
+  # prime from failing the relay.
   systemd.services.v4l2-relayd-ipu6 = {
-    # Route Intel HAL (CamHAL[...]) logs through syslog(3) instead of
-    # stdout. With the default stdout sink, glibc full-buffers the pipe to
-    # journald and the low-volume CamHAL[WAR] lines arrive in multi-minute
-    # bursts (measured on dellan: journal receive timestamps lag the
-    # embedded HAL timestamps by 2-4 min). The camera watchdog below greps
-    # these lines; syslog delivery makes detection near-realtime. The env
-    # contract (logSink=STDOUT|SYSLOG|FILELOG) comes from the HAL's
-    # CameraLog.cpp — undocumented upstream, so the watchdog's state
-    # machine below is also built to stay correct with bursty delivery.
+    # HAL logs through syslog(3): on stdout glibc full-buffers them and they reach
+    # the journal minutes late, and the watchdog greps them. logSink
+    # (STDOUT|SYSLOG|FILELOG) is undocumented, taken from the HAL's CameraLog.cpp.
     environment.logSink = "SYSLOG";
     unitConfig.StartLimitBurst = 0;
     serviceConfig.RestartSec = "5s";
@@ -107,51 +66,17 @@
     ];
   };
 
-  # ── IPU6 camera self-heal watchdog ──────────────────────────────────
-  # The OV02C10 sensor intermittently stops delivering frames mid-stream.
-  # Intel's userspace HAL logs `CamHAL[WAR] <id0>@waitFrame, time out
-  # happens, wait recovery` every ~5s and NEVER recovers on its own — the
-  # "recovery" text is misleading; `RequestThread::waitFrame` is an
-  # infinite retry with no teardown (verified in intel/ipu6-camera-hal).
-  # So a single waitFrame line means the producer is wedged until the
-  # icamerasrc pipeline is torn down + rebuilt. getUserMedia still
-  # succeeds, so Chrome/Zoom just sit on a black frame ("works in Cheese,
-  # black in Chrome").
+  # IPU6 camera self-heal watchdog. The OV02C10 sensor sometimes stops delivering
+  # frames; the HAL then logs `CamHAL[WAR] <id0>@waitFrame, time out happens,
+  # wait recovery` every ~5s and never recovers, while getUserMedia still
+  # succeeds on a black frame. Restarting the relay rebuilds the producer against
+  # the attached consumer, as opening Cheese does. The watchdog greps the relay
+  # journal for that line and for a run of "Scheduled restart job" lines (a crash
+  # loop) and restarts the relay. Passive, so an idle camera stays off.
   #
-  # The ONLY reliable userspace recovery is to force a fresh icamerasrc
-  # build — exactly what opening Cheese does. Restarting the relay does
-  # the same: the new relayd reads the loopback's client-usage count on
-  # subscribe (V4L2_EVENT_PRI_CLIENT_USAGE) and rebuilds the producer
-  # against the still-attached consumer, whose starving capture stream
-  # then unblacks in place. This watchdog automates that: detect the
-  # wedge in the relay journal, restart the relay. Detection is passive
-  # journal-grep, so demand-driven is preserved (camera LED stays off
-  # when idle, zero idle CPU). Two wedge signals are matched:
-  #   - the HAL waitFrame line (frame-starved producer), and
-  #   - a run of systemd "Scheduled restart job" lines (relay
-  #     crash-looping, e.g. icamerasrc dying at pipeline build — observed
-  #     on dellan at 5s cadence for hours, silently).
-  #
-  # Deliberate non-choices, verified the hard way:
-  #   - NO active frame probe (v4l2-ctl/gst grab) as a detection signal
-  #     or recovery prime: a second reader's REQBUFS against the loopback
-  #     gets EBUSY while a consumer (Chrome) holds the capture stream
-  #     token on current v4l2loopback, and on older versions it can
-  #     destroy the consumer's live stream outright. A probe would
-  #     false-fail during every healthy call.
-  #   - NEVER touch the PCI bus: rebinding the IPU6 device corrupts
-  #     IVSC/CSE state and turns a soft wedge into a reboot-only hard
-  #     wedge.
-  #
-  # Bounded like research-agent-microvm-healthcheck.nix (cooldown, burst
-  # counter, give-up latch + desktop notification, auto re-arm), with one
-  # deviation: latches clear only after a sustained quiet streak
-  # (CLEAR_AFTER_S), not on a single quiet tick. CamHAL stdout reaches
-  # journald in delayed multi-minute bursts when the logSink=SYSLOG knob
-  # above is ineffective; clearing on one quiet tick would reset the
-  # burst counter between bursts and the give-up latch could never fire
-  # on a hard wedge (infinite restart loop, no notification). The streak
-  # must exceed the worst observed flush interval (~4 min).
+  # Never an active frame probe: a second reader gets EBUSY while Chrome holds the
+  # stream, and older v4l2loopback can destroy that stream. Never touch the PCI
+  # bus: rebinding IPU6 corrupts IVSC/CSE state into a reboot-only wedge.
   systemd.tmpfiles.rules = [
     "d /run/ipu6-camera-watchdog 0700 root root -"
     # Notify flag lives in a world-readable dir so the user-session path
@@ -161,23 +86,19 @@
 
   systemd.services.ipu6-camera-watchdog = {
     description = "Detect IPU6 waitFrame wedge and self-heal (mimics opening Cheese)";
-    # oneshot + timer, not a journalctl -f follower: matches the repo's
-    # healthcheck idiom and keeps the restart/give-up state machine simple
-    # (no pipe-buffer drain races). Restart=no so a probe-script bug can't
-    # become a restart loop on top of the guard inside.
+    # oneshot + timer, not a journalctl -f follower, which keeps the state machine
+    # simple.
     serviceConfig = {
       Type = "oneshot";
       User = "root"; # `systemctl restart` of the relay needs root
-      # Recovery uses `restart --no-block`, so a tick is journalctl + a
-      # queued job — seconds. 30s is generous headroom; a SIGTERM'd tick
-      # mid-recovery would strand an incremented burst counter, so the
-      # script is kept short rather than the timeout long.
+      # Recovery restarts with --no-block, so a tick takes seconds. A tick killed
+      # mid-recovery would strand an incremented burst counter, so the script stays
+      # short rather than the timeout long.
       TimeoutStartSec = "30s";
     };
     path = [ pkgs.systemd pkgs.coreutils pkgs.gnugrep ];
-    # NB: NixOS makeJobScript runs this under `bash -e`; every command
-    # that may legitimately fail is guarded. Script-body comments must
-    # not contain the strings the vm-base PCI-guard greps reject.
+    # makeJobScript runs this under `bash -e`. Script comments must not contain the
+    # strings the vm-base PCI-guard greps reject.
     script = builtins.readFile ./ipu6-camera-watchdog.sh;
   };
 
@@ -188,10 +109,8 @@
       # Boot delay past the relay's cold-boot settling (a few auto-
       # restarts are normal there and must not trip the thrash signal).
       OnBootSec = "90s";
-      # 15s cadence: with syslog-delivered HAL lines (5s cadence early in
-      # a wedge), detection + restart lands within ~15-30s of wedge
-      # onset. With bursty stdout fallback it degrades to the flush
-      # interval (2-4 min) but stays correct.
+      # Detection within ~15-30s with syslog delivery; with bursty stdout, within the
+      # flush interval.
       OnUnitActiveSec = "15s";
       # Don't replay missed ticks all at once after suspend/resume.
       Persistent = false;
@@ -199,11 +118,9 @@
     };
   };
 
-  # Desktop-notification chain for the give-up latch — same flag-file +
-  # PathChanged pattern as nixos-auto-deploy.nix and the microvm
-  # healthchecks. The root watchdog writes the flag; this user-session
-  # unit fires notify-send on the session bus. PathChanged (not
-  # PathExists) so the flag can persist without retrigger-looping.
+  # Give-up latch notification: the root watchdog writes the flag, this user unit
+  # runs notify-send. PathChanged, not PathExists, so a persisting flag does not
+  # retrigger.
   systemd.user.paths.ipu6-camera-watchdog-notify = {
     wantedBy = [ "default.target" ];
     pathConfig.PathChanged = "/run/ipu6-camera-notify/wedged";

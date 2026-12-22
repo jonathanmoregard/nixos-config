@@ -1,23 +1,12 @@
-# Neural detector channel for the blog style-detector ensemble.
+# API-based channels for the blog style-detector ensemble, beside the local
+# stylometric detector (~/.claude/skills/brand-copy/style-detector.py):
+# StyleDistance embedding similarity (HF, hf-token) and Fast-DetectGPT-lite
+# perplexity (Fireworks, fireworks-api-key). To switch the perplexity provider,
+# change FASTDETECT_COMPLETIONS_URL and FASTDETECT_MODEL in
+# blog-style-neural.sh and the key.
 #
-# Two API-based authorship/AI-text detector channels that complement the local
-# stdlib stylometric detector (~/.claude/skills/brand-copy/style-detector.py):
-#   - StyleDistance embedding cosine-to-corpus (HF)          -> hf-token
-#   - Fast-DetectGPT-lite perplexity/curvature (Fireworks)   -> fireworks-api-key
-#
-# Provider = Fireworks serverless, model gpt-oss-20b via the OpenAI-compatible
-# /completions endpoint (echo+logprobs, validated 2026-07-10). Fireworks retired
-# the small Llamas from serverless; gpt-oss-20b is the smallest LLM there and is
-# a fine reference LM for perplexity scoring (~$0.07/M input). To switch provider
-# later (e.g. Together), change FASTDETECT_COMPLETIONS_URL/FASTDETECT_MODEL below
-# and the key in the fireworks-api-key secret.
-#
-# Both keys are user-owned agenix secrets decrypted to /run/agenix/<name>
-# (owner jonathan, 0400) — same shape as the other api-key secrets in
-# profiles/workstation/default.nix. The consumer is a user-launched script, not a
-# systemd service, so we follow the listen-tools.nix pattern: a
-# writeShellApplication that reads the secret at exec time and exports it into
-# only this process's env (never the user's shell rc).
+# The consumer is a user-launched script, so the wrapper reads the agenix
+# secrets at exec time into this process's environment only.
 { config, pkgs, lib, ... }:
 {
   age.secrets.fireworks-api-key = {
@@ -37,13 +26,9 @@
     (pkgs.writeShellApplication {
       name = "blog-style-neural";
       runtimeInputs = [ pkgs.python3 ];
-      # The detector script lives in ~/.claude (outside nix); the wrapper
-      # provisions the keys + provider config + interpreter and forwards args.
-      # The script reads the perplexity key from DEEPINFRA_API_KEY (its
-      # provider-agnostic key var — holds the Fireworks key here). HF_ENDPOINT_URL
-      # is optional (set in the user's env if a dedicated StyleDistance endpoint is
-      # created; otherwise HF serverless). Each channel SKIPs cleanly if its key
-      # file is unreadable, so partial provisioning is safe.
+      # The detector script lives in ~/.claude, outside Nix. It reads the perplexity
+      # key from DEEPINFRA_API_KEY, its provider-agnostic name. Each channel skips
+      # when its key file is unreadable.
       text = import ../../lib/script.nix ./blog-style-neural.sh {
         path = config.age.secrets.fireworks-api-key.path;
         path2 = config.age.secrets.hf-token.path;

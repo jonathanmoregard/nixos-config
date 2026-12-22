@@ -1,89 +1,22 @@
-# claude-egress-observe — phase 1 of 2: OBSERVE the egress of interactive
-# Claude Code sessions. Log, never block.
+# claude-egress-observe: log, never block, the new outbound connections of
+# interactive Claude Code sessions, matched by cgroup (claude-egress.slice):
+# Claude Code shares uid 1000 with the browser, so `meta skuid` cannot tell
+# them apart. Blocking needs an allowlist built from this data first, since an
+# unlisted destination under `drop` hangs to the client's timeout.
+# Test: nix build .#checks.x86_64-linux.vm-claude-egress
 #
-# Spec: ~/.claude/tasks/nixos-config/claude-egress-phase1-spec.md
-# Gate: nix build .#checks.x86_64-linux.vm-claude-egress
+# `socket cgroupv2` takes a path relative to /sys/fs/cgroup and resolves it to
+# an inode when the rule is parsed: a ruleset naming a missing cgroup fails to
+# load, and a recreated slice silently matches nothing. So the table loads
+# without the rule, and claude-egress-bind adds it at runtime and re-checks it
+# on a timer. `level N` matches the ancestor at depth N, so everything below
+# the slice matches, MCP servers included.
 #
-# ── What problem this solves ──────────────────────────────────────────
+# nft `log` is rate-limited printk and can drop lines in a burst: the report is
+# a lower bound on the destinations.
 #
-# CLAUDE.md denies WebFetch / WebSearch / curl / wget at the PERMISSION
-# layer. That is cooperation, not enforcement: a subprocess that opens a
-# raw socket ignores it completely. Claude Code runs as uid 1000, the
-# same uid as the browser and the IDE, so `meta skuid` cannot
-# discriminate — scoping has to be by cgroup.
-#
-# Phase 2 (a separate PR) flips this to `drop` using the allowlist the
-# phase-1 data produces. It deliberately does NOT happen here: nobody
-# knows yet what the six MCP servers actually dial, and a `drop` against
-# a guessed allowlist reproduces the research-agent's 2026-06 incident,
-# where an unlisted destination did not fail — it HUNG to the client
-# timeout, burning whole research budgets on dead waits.
-#
-# ── F1: `socket cgroupv2` binds an INODE at parse time ────────────────
-#
-# nftables 1.1.6 src/datatype.c:1716 cgroupv2_type_parse() does
-#
-#     snprintf(path, sizeof(path), "/sys/fs/cgroup/%s", sym->identifier);
-#     if (stat(path, &st) < 0) return error(...);
-#     ino = st.st_ino;
-#
-# so the rule carries st_ino as a CONSTANT. Three consequences, all
-# verified empirically in the VM harness before this module was written:
-#
-#   1. The path argument is RELATIVE to /sys/fs/cgroup. Passing an
-#      absolute path yields "cgroupv2 path fails: No such file or
-#      directory".
-#   2. A ruleset naming a not-yet-existing cgroup FAILS TO LOAD. That is
-#      why the table below loads with NO cgroup rule in it and the rule
-#      is added at runtime by claude-egress-bind.service — boot can never
-#      fail on an unlaunched slice.
-#   3. A slice destroyed and recreated gets a new inode, and the rule
-#      then matches NOTHING while still looking armed. This is the same
-#      silent-no-op class as PR #184. claude-egress-bind.service therefore
-#      re-checks the binding on a timer and repairs it.
-#
-# Repairing is possible because nft reverse-resolves the stored inode
-# when listing: a live binding prints the cgroup path, a dead one prints
-# a bare integer. Comparing the printed path against the live slice is an
-# exact staleness test that needs no bookkeeping.
-#
-# ── The level index is 5, not 4 ───────────────────────────────────────
-#
-# `socket cgroupv2 level N` matches the socket's cgroup ANCESTOR at depth
-# N (root = 0), so matching the slice matches every descendant — MCP
-# servers are covered without naming a single binary. The naive
-# arithmetic for
-#
-#   /user.slice/user-1000.slice/user@1000.service/claude-egress.slice
-#
-# gives 4, and 4 is WRONG: systemd derives a slice's parent from the
-# dashes in its own name, so claude-egress.slice actually lands under an
-# auto-created claude.slice at
-#
-#   /user.slice/user-1000.slice/user@1000.service/claude.slice/claude-egress.slice
-#
-# which is level 5. A level-4 rule parses fine, loads fine, and matches
-# nothing — verified. Nothing here hardcodes either number: the bind unit
-# DISCOVERS the cgroup with `find` and derives the level from the path it
-# found, so a future rename cannot silently un-arm the control.
-#
-# ── Logging is lossy ──────────────────────────────────────────────────
-#
-# nft `log` rides kernel printk and is net_ratelimit()-ed, so a bursty
-# MCP startup CAN lose lines. `log group` + a userspace collector (ulogd)
-# would be lossless but adds a daemon and a config surface for no phase-1
-# benefit. The accepted consequence: a lost line is a missing allowlist
-# entry and therefore a phase-2 breakage, so treat `claude-egress-report`
-# output as a lower bound on the destination set, never as complete.
-#
-# ── Blast radius ──────────────────────────────────────────────────────
-#
-# This module does NOT touch `networking.firewall` and does NOT set
-# `networking.nftables.enable` (asserted below). It loads a standalone
-# `inet claude_egress` table from its own unit, coexisting with the
-# running iptables backend. Flipping the backend on a host running
-# docker, libvirt/QEMU and tailscale — all of which install their own
-# rules — is risk this change does not need to take.
+# A standalone `inet claude_egress` table beside the iptables backend; it never
+# touches networking.firewall or enables networking.nftables (asserted).
 { config, lib, pkgs, ... }:
 
 let
@@ -98,13 +31,9 @@ let
   # survives the reboot between an observation and the report that reads it.
   libDir = "/var/lib/claude-egress";
 
-  # The chain the rule is added to. Deliberately EMPTY of cgroup matches
-  # — see F1 consequence 2 in the header.
-  #
-  # `table` then `delete table` is the idiomatic idempotent preamble: the
-  # bare `table` line creates it when absent so the delete cannot fail,
-  # and the delete guarantees a restart starts from a known-clean chain
-  # instead of stacking duplicates.
+  # Holds no cgroup match: a missing cgroup would fail the load. The bare `table`
+  # line makes the delete unable to fail, and the delete makes a restart start
+  # from a clean chain.
   baseRulesetText = ''
     table inet ${tableName}
     delete table inet ${tableName}
@@ -118,8 +47,7 @@ let
 
   baseRuleset = pkgs.writeText "claude-egress-base.nft" baseRulesetText;
 
-  # The verdict half of the runtime rule. Isolated as its own string so
-  # the phase-1 assertion below can prove it observes and nothing more.
+  # Its own string so the assertion below can prove it only observes.
   ruleVerdict = ''ct state new counter log prefix "${logPrefix}"'';
 
   bindScript = pkgs.writeShellApplication {
@@ -139,26 +67,11 @@ let
     ${lib.concatMapStrings (h: "  ${lib.escapeShellArg h}\n") cfg.candidateHosts}
     )'';
 
-  # ── Why the resolution table has to ROLL ──────────────────────────────
-  #
-  # Resolving the candidate list only when the report is run is not enough.
-  # api.anthropic.com and the Google/GitHub surfaces are CDN-fronted with
-  # short TTLs, so an address observed on Tuesday may resolve from nothing
-  # by Friday and would be filed as "unmatched" — indistinguishable from a
-  # genuinely unknown destination, which is the one signal this report
-  # exists to surface. Snapshotting the forward resolution on a timer, from
-  # this host and this resolver, keeps a near-in-time answer available for
-  # every observation window. The reporter unions the snapshot with a fresh
-  # resolution so it still works before the timer has ever fired.
-  #
-  # The same short TTLs are why entries have to AGE OUT as well as roll.
-  # An address that belonged to a candidate host in March may belong to
-  # someone else entirely by June; a snapshot row with no expiry would go
-  # on vouching for it, and the new occupant — a genuinely unknown
-  # destination — would be filed as matched and never reach section 2.
-  # Both writer and reader therefore honour resolutionTtlDays: the roll
-  # drops expired rows, and the reporter ignores any that survive in a
-  # file it did not write.
+  # Candidate hosts sit behind CDNs with short TTLs, so an address observed days
+  # ago may no longer resolve to its name and would be filed as unmatched. A
+  # timer snapshots the forward resolution near the observation; the reporter
+  # unions it with a fresh one. Rows expire after resolutionTtlDays in both
+  # writer and reader, since a recycled address would vouch for a new occupant.
   resolveScript = pkgs.writeShellApplication {
     name = "claude-egress-resolve";
     runtimeInputs = with pkgs; [ coreutils gawk getent ];
@@ -497,12 +410,12 @@ in
         "mcp.tavily.com"
         # MCP: injection scanner used by the research-agent wrappers
         "api.lakera.ai"
-        # Model Armor (token exchange via oauth2.googleapis.com, listed below)
+        # Model Armor
         "modelarmor.europe-west4.rep.googleapis.com"
         # MCP: reddit
         "www.reddit.com"
         "oauth.reddit.com"
-        # Google OAuth token exchange (Model Armor, above)
+        # Google OAuth token exchange for Model Armor
         "oauth2.googleapis.com"
         "www.googleapis.com"
         # MCP: ticktick / calendly (aggregator + chief-of-staff surfaces)
@@ -521,9 +434,8 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        # Blast radius, stated as a build-time gate rather than a comment.
-        # Flipping the backend on a host running docker, libvirt and
-        # tailscale is not risk this change takes.
+        # Switching the firewall backend on a host running docker, libvirt and
+        # tailscale is not risk this module takes.
         assertion = !config.networking.nftables.enable;
         message = ''
           services.claudeEgressObserve loads a standalone `inet claude_egress`
@@ -532,9 +444,6 @@ in
         '';
       }
       {
-        # Phase-1 tripwire. The whole point of shipping observation first
-        # is that nobody knows yet what the MCP servers dial; a `drop`
-        # here would reproduce the 2026-06 hang-to-timeout incident.
         assertion =
           !(lib.hasInfix "drop" baseRulesetText) && !(lib.hasInfix "drop" ruleVerdict);
         message = ''
@@ -545,10 +454,9 @@ in
       }
     ];
 
-    # Without linger, user@<uid>.service is destroyed at logout and every
-    # cgroup inode beneath it changes — F1's second half, on a schedule.
-    # mkDefault so this cannot conflict with nixos-auto-deploy.nix, which
-    # already lingers its notify user.
+    # Without linger, user@<uid>.service is destroyed at logout and every cgroup
+    # inode beneath it changes. mkDefault: nixos-auto-deploy.nix lingers its notify
+    # user too.
     users.users.${cfg.user}.linger = lib.mkDefault true;
 
     environment.systemPackages = [ reportScript ];
@@ -569,17 +477,12 @@ in
 
     systemd.services.claude-egress-bind = {
       description = "Bind the claude_egress log rule to ${sliceUnit}'s live cgroup";
-      # wantedBy the table service, the pattern the former
-      # research-agent-egress-init used (`wantedBy = [ … "nftables.service" ]`):
-      # a reload of the table must pull the rule back in rather than
-      # leave the chain empty.
+      # Wanted by the table service, so reloading the table pulls the rule back in.
       wantedBy = [ "multi-user.target" "claude-egress-table.service" ];
       after = [ "claude-egress-table.service" ];
       requires = [ "claude-egress-table.service" ];
-      # PartOf so restarting the table restarts this in the same
-      # transaction — the chain is recreated empty by the table unit, and
-      # without this the rule would simply be gone until the next timer
-      # tick (up to 5 minutes of silent non-observation).
+      # Restarting the table empties the chain, so this restarts in the same
+      # transaction instead of waiting for the next tick.
       partOf = [ "claude-egress-table.service" ];
       environment.CLAUDE_EGRESS_USER = cfg.user;
       serviceConfig = {
@@ -606,12 +509,8 @@ in
       description = "Refresh the claude-egress forward-resolution snapshot";
       wantedBy = [ "timers.target" ];
       timerConfig = {
-        # OnCalendar rather than a monotonic pair, because Persistent=
-        # only has an effect on OnCalendar= and this is a laptop that
-        # suspends: without catch-up, a machine asleep over a boundary
-        # skips the snapshot and the window it covers loses its names.
-        # Same reasoning as the claude-config puller in
-        # modules/nixos/claude-runtime-deploy.nix.
+        # OnCalendar, because Persistent= works only with it: a suspended laptop
+        # catches up on a missed snapshot.
         OnCalendar = "*:0/30";
         Persistent = true;
         AccuracySec = "1min";

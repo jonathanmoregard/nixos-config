@@ -3,19 +3,18 @@
 # ~/.claude.json, a repo's .mcp.json or --mcp-config says) and the list the
 # importer copies into ~/.claude.json. Drift and review control, not an agent
 # boundary: an unsandboxed agent running as the user can still run a binary
-# itself or start claude without this policy (design: Fable, 2026-11-21).
-# Rule: every argv element after the command is an absolute trusted-prefix path
-# without "..", appears verbatim in that entry's literalArgs (no "/" allowed
-# there), or appears verbatim in its writablePathArgs: a named, deliberate
-# exception for one absolute agent-writable path without "..".
-# literalArgs is still trusted to name no file: a bare "x.js" there passes. Env is not compared by the managed allowlist, so it is
-# out of scope.
+# itself or start claude without this policy.
+#
+# Every argv element after the command is an absolute trusted-prefix path
+# without "..", or appears verbatim in that entry's literalArgs (no "/") or
+# writablePathArgs (named exceptions, one absolute agent-writable path each).
+# literalArgs is trusted to name no file: a bare "x.js" there passes. Argv
+# equality proves the configured command, not the code it loads; env and
+# interpreter search paths in $HOME are out of scope.
 # Reviewers: don't report new argv forms; report only a concrete input that
-# satisfies this rule and still loads untrusted code (e.g. a trusted-prefix path
-# the agent can write).
-# Argv equality proves the configured command, not the code it loads;
-# interpreter search paths in $HOME are same-uid writable and out of scope.
-# A server that is missing must be added to claude.mcp (servers or
+# satisfies this rule and still loads untrusted code (e.g. a trusted-prefix
+# path the agent can write).
+# A missing server must be added to claude.mcp (servers or
 # extraAllowedCommands); unlisted servers are skipped silently.
 { config, lib, ... }:
 let

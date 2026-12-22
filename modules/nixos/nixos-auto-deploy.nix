@@ -1,52 +1,30 @@
-# modules/nixos/nixos-auto-deploy.nix
+# Pull-based NixOS auto-deploy from origin/main, with a GitHub webhook as a
+# latency optimisation.
 #
-# Single module subsuming github-webhook + nixos-deploy. Pull-based, with
-# webhook as latency optimization. See spec at the top of the PR for the
-# design + state-machine rationale (poison-latch + ancestor auto-clear,
-# manual-hold, generation-tag halt-on-human-touch).
+# - Idempotent: a run with origin/main unchanged is a no-op.
+# - A failed SHA stays latched until origin/main advances past it
+#   (`git merge-base --is-ancestor`).
+# - Respects rollbacks: if the active system generation is older than the
+#   newest known one, it halts until a forward `nixos-rebuild switch`.
 #
-# - Idempotent: re-running deploy is no-op if origin/main is unchanged.
-# - No re-attempt loop: failed SHAs latched until origin/main advances
-#   past them (verified via `git merge-base --is-ancestor`).
-# - Respects rollbacks: if the active system profile generation is older
-#   than the newest known generation, the service halts. Cleared by
-#   running `nixos-rebuild switch` forward (advances the profile to a
-#   new latest, drift gone, auto-deploy resumes on next tick).
-#
-# FETCH / APPLY SPLIT (issue #389)
-#
-# Applying a configuration needs root; downloading one does not. The
-# network-facing half (pack negotiation, pack parsing, object writing)
-# runs as the `nixos-fetch` system user in its own sandboxed unit,
-# `nixos-deploy-fetch.service`, into a bare repo nobody else writes. Root
-# keeps every decision: lock, hold, rollback guard, poison latch,
-# last-good, notifications, and the switch itself.
-#
-# The split only buys anything if root does not apply whatever the fetch
-# user hands it, so root never reads a ref, a SHA or a checkout from the
-# fetch stage. It works like this:
-#
-#   1. root reads ONE ref from the remote itself (`git ls-remote`,
-#      validated as a 40-hex SHA). That SHA is the deploy decision, and it
-#      rests on the same thing today's deploy rests on: TLS to the remote.
+# Fetch and apply are split: the network-facing half runs as `nixos-fetch` in
+# nixos-deploy-fetch.service, into a bare repo nobody else writes, and root
+# keeps every decision. Root never takes a ref, SHA or checkout from the fetch
+# stage:
+#   1. root reads one ref from the remote itself (`git ls-remote`, validated as
+#      a 40-hex SHA); that SHA is the deploy decision, resting on TLS.
 #   2. root starts the fetch unit and waits for it.
-#   3. root imports exactly that SHA from the fetch user's repo into the
-#      root-owned working tree's own object store. The upload-pack on the
-#      far end of that local transport runs as nixos-fetch (setpriv), so
-#      the fetch user's repo and its config are only ever opened by the
-#      fetch user. Git's content addressing binds the SHA to the whole
-#      tree and history: the fetch user can withhold objects (a failed
-#      tick, retried, never poisoned) but cannot change what the SHA
+#   3. root imports exactly that SHA into its own working tree's object store.
+#      The upload-pack on the far end runs as nixos-fetch, so only the fetch
+#      user opens its repo. Content addressing means the fetch user can
+#      withhold objects (a failed tick, retried) but not change what the SHA
 #      names.
-#   4. root refuses to build a working tree that any other uid owns or
-#      that is group/world-writable.
+#   4. root refuses a working tree another uid owns or that is group- or
+#      world-writable.
 #
-# Rejected: have root trust the fetch stage's branch tip and check it
-# with ancestry plus commit signatures. Commits on main are signed only
-# by GitHub's web-flow key, which signs ANY web-made commit on GitHub,
-# forks included, so a fork commit on top of main would pass both
-# checks. A pinned signing key root could verify offline would let root
-# skip step 1's network read entirely; none exists today.
+# Trusting the fetch stage's tip plus ancestry and signature checks does not
+# work: main's commits are signed by GitHub's web-flow key, which signs any
+# web-made commit, forks included.
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.nixos-auto-deploy;
@@ -61,16 +39,11 @@ let
   # apply to an ssh remote; the production remote is HTTPS.
   gitSshCommand = "ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4${lib.optionalString (cfg.sshKeyFile != null) " -i ${cfg.sshKeyFile} -o IdentitiesOnly=yes"}";
 
-  # Root's side of the import runs this as the "remote" upload-pack. It
-  # ignores the path git passes and serves only the pinned staging repo,
-  # as the fetch user, with no capabilities, so root's git never opens
-  # that repo or reads its config.
-  #
-  # GIT_PROTOCOL is carried across the env reset on purpose: root's own
-  # git sets it (version=2), and v2 is what lets root want a SHA that is
-  # not the staging repo's advertised tip. Dropping it (found by the VM
-  # lane) falls back to v0, where a hostile or merely raced tip makes the
-  # import fail. That fails closed, but it breaks the honest path.
+  # Root's side of the import runs this as the "remote" upload-pack: it ignores
+  # the path git passes and serves only the staging repo, as the fetch user, so
+  # root's git never opens that repo or reads its config. GIT_PROTOCOL survives
+  # the env reset: v2 lets root want a SHA that is not the advertised tip, and
+  # under v0 an honest import fails whenever the tip has moved.
   uploadPackAsFetchUser = pkgs.writeShellScript "nixos-deploy-upload-pack-as-fetch-user" (import ../../lib/script.nix ./nixos-deploy-upload-pack-as-fetch-user.sh {
     util_linux = pkgs.util-linux;
     fetchUser = fetchUser;
@@ -225,11 +198,9 @@ in
       message = "services.nixos-auto-deploy requires services.buildCoordination.enable";
     }];
 
-    # GitHub's published SSH host keys
-    # (docs.github.com "GitHub's SSH key fingerprints"). Written to
-    # /etc/ssh/ssh_known_hosts, which root's deploy fetch checks with
-    # StrictHostKeyChecking=yes. If GitHub rotates a key, the fetch fails
-    # loudly; update the key here.
+    # GitHub's published SSH host keys, checked by the deploy fetch with
+    # StrictHostKeyChecking=yes. If GitHub rotates a key the fetch fails loudly;
+    # update it here.
     programs.ssh.knownHosts = {
       github-ed25519 = {
         hostNames = [ "github.com" ];
@@ -258,34 +229,17 @@ in
         Type = "oneshot";
         ExecStart = "${deployScript}/bin/nixos-deploy";
         StateDirectory = "nixos-deploy";
-        # Hard backstop independent of the in-script `timeout` on the
-        # fetch: bounds the ENTIRE run, so a hang anywhere downstream
-        # (a `nixos-rebuild switch` wedged on an unreachable substituter,
-        # say) can't hold the deploy lock indefinitely the way the
-        # 2026-06-14 fetch stall did (17h "activating"). 60min
-        # comfortably exceeds any real cached/semi-cached switch; a
-        # truly cold full rebuild that needs longer is retried on the
-        # next timer tick (more in cache by then).
-        #
-        # Conscious tradeoff (the alternative — no backstop — reopens the
-        # unbounded-wedge hole for every non-fetch hang): on expiry
-        # systemd SIGTERMs then SIGKILLs the run. Almost always that
-        # lands in the long build phase (harmless — no system change).
-        # The narrow risk is a cold build that burns ~59min then gets
-        # killed mid `switch-to-configuration`, leaving a half-applied
-        # generation. That is recoverable, not bricking:
-        # switch-to-configuration is re-entrant, last-good is
-        # only written on SUCCESS, so the next tick re-runs switch to the
-        # SAME target_sha and re-converges. Net: bounded-wedge +
-        # self-healing beats unbounded-wedge.
+        # Bounds the whole run, so a hang anywhere (a switch wedged on an unreachable
+        # substituter) cannot hold the deploy lock indefinitely. A kill mid
+        # switch-to-configuration is recoverable: it is re-entrant and last-good is
+        # written only on success, so the next tick re-converges on the same SHA.
         TimeoutStartSec = "60min";
       };
     };
 
-    # The network half. Same shape as claude-runtime-deploy's
-    # claude-deploy user: a system user with no home, owning only its own
-    # state. It can write nothing root builds from (DAC: /etc/nixos is
-    # root-owned; sandbox: ProtectSystem=strict besides).
+    # The network half: a system user with no home, owning only its own state. It
+    # can write nothing root builds from (/etc/nixos is root-owned, and
+    # ProtectSystem=strict besides).
     users.groups.${fetchUser} = { };
     users.users.${fetchUser} = {
       isSystemUser = true;
@@ -343,10 +297,9 @@ in
       };
     };
 
-    # Webhook receiver — adnanh/webhook (pkgs.webhook) via NixOS module.
-    # Templates the HMAC secret from $WEBHOOK_SECRET at request time, no
-    # secret in /nix/store. Fires `sudo systemctl start nixos-deploy`
-    # exactly the same as the timer would.
+    # Webhook receiver (adnanh/webhook). The HMAC secret is templated from
+    # $WEBHOOK_SECRET at request time, never in the store. It starts nixos-deploy
+    # exactly as the timer does.
     services.webhook = lib.mkIf cfg.webhook.enable {
       enable = true;
       enableTemplates = true;
@@ -386,16 +339,10 @@ in
       };
     };
 
-    # Public ingress for the webhook: Tailscale Funnel on the webhook port,
-    # so GitHub reaches https://<host>.<tailnet>.ts.net/hooks/github-deploy.
-    # Previously set once by hand (scripts/install.sh phase 6), which left
-    # a new host (tuxedo) with a listening webhook nobody could reach —
-    # deploys fell back to the hourly timer. Serve config persists in
-    # tailscaled state; re-applying it each boot is idempotent.
-    #
-    # Waits out tailscaled startup. A host that was never
-    # `tailscale up`'d (VM, fresh install) is skipped, not failed: there is
-    # no ingress to configure until a human authenticates the node.
+    # Public ingress for the webhook: Tailscale Funnel, so GitHub reaches
+    # https://<host>.<tailnet>.ts.net/hooks/github-deploy. Re-applied each boot,
+    # which is idempotent. A host never `tailscale up`'d (VM, fresh install) is
+    # skipped, not failed.
     systemd.services.nixos-deploy-funnel = lib.mkIf (cfg.webhook.enable && config.services.tailscale.enable) {
       description = "Tailscale Funnel ingress for the deploy webhook";
       after = [ "tailscaled.service" "network-online.target" ];

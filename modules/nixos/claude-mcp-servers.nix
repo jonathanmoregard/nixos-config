@@ -69,10 +69,9 @@ in
       [ python3 "${runtime}/scripts/dev-mcp/dispatch.py" ]
     ];
 
-    # Anthropic's own endpoint, kept allowed in case a built-in server (e.g.
-    # claude-artifacts) is served from it. claude.ai account connectors are off
-    # (disableClaudeAiConnectors in the policy); third-party connectors in use
-    # are registered above as plain http servers instead.
+    # Anthropic's own endpoint, allowed in case a built-in server (e.g.
+    # claude-artifacts) is served from it. Third-party connectors are registered
+    # above as plain http servers.
     connectorUrls = [
       "https://api.anthropic.com/v1/pages/mcp"
     ];

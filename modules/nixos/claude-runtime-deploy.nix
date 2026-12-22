@@ -1,85 +1,19 @@
-# modules/nixos/claude-runtime-deploy.nix
+# Continuous delivery for the tree ~/.claude is served from, kept apart from
+# the dev checkout (~/Repos/claude-config) so a `git switch` or a half-done
+# edit there never changes what running agents read.
 #
-# Continuous delivery for the tree that ~/.claude is SERVED FROM, kept
-# deliberately separate from the tree it is DEVELOPED IN.
+# Runs as claude-deploy, not root: it fetches from the network and runs
+# `git submodule update`, and the public repo needs no credentials. Not
+# DynamicUser, which can re-chown its StateDirectory (~128 MB) on every start.
 #
-# WHY THIS EXISTS
+# It does not exec %h/.claude/scripts/claude-pull.sh: %h is the service
+# manager's home whatever User= says, and that symlink is jonathan's, so an
+# agent could retarget it. A store-pinned wrapper bootstraps the clone and
+# execs the puller from the deploy tree, after checking it is owned by the
+# deploy user and not group- or world-writable.
 #
-# claude-runtime-mounts.nix projects a runtime subset of the claude-config
-# repository into ~/.claude with read-only bind mounts. Until this module, the
-# source of those mounts was ~/Repos/claude-config — a DEV checkout. Jonathan's
-# objection, 2026-10-27, and it is correct: "In my mind, Repos/claude-config is
-# the dev version, and .claude is the deployed artefact. Real weird for
-# production to depend on dev." Concretely: a `git switch`, a half-finished
-# edit or an interrupted `git submodule update` in that checkout changed what
-# every running agent read, instantly, with no deploy step and nothing to roll
-# back to.
-#
-# So the serving source moves here, to a clone that only this unit writes:
-#
-#   /var/lib/claude-runtime/checkout   the served tree, owned by claude-deploy
-#   /var/lib/claude-runtime/state      claude-pull's health records, 0755 so
-#                                      jonathan's SessionStart hook can read
-#                                      them without reaching into a .git dir
-#
-# ~/Repos/claude-config goes back to being purely a development checkout: it is
-# where worktrees are cut and PRs are made, and nothing reads it at runtime.
-#
-# WHY A DEDICATED SYSTEM USER RATHER THAN ROOT
-#
-# Against jonathan — and against the agents that run as him — root and
-# claude-deploy are the SAME discretionary access control: neither is writable
-# by him, both serve content he can only read. The difference is upstream: this
-# unit fetches from the network and then runs `git submodule update`, and root
-# is not the identity that should be doing that. Keeping the fetch unprivileged
-# is ordinary systemd practice and costs nothing here, because the repository
-# is PUBLIC and the deployer therefore needs no credentials at all.
-#
-# `DynamicUser` was considered and rejected: it can re-chown its StateDirectory
-# on every start, and this tree is ~128 MB with two submodules.
-#
-# The precedent on this host points the other way — nixos-deploy.service
-# fetches as root — and that is NOT a justification, per the directive Jonathan
-# set the same day: measured empirics first, then researched best practice,
-# then existing patterns in these repos, and "an existing pattern is NOT a
-# justification; it is at most a data point, and may itself be the thing that
-# needs changing". The same fetch/apply split is worth doing for /etc/nixos and
-# is filed as its own issue; activation genuinely needs root, the fetch does
-# not.
-#
-# WHY THE EXEC'D SCRIPT IS NOT %h/.claude/scripts/claude-pull.sh
-#
-# The user unit this replaces ran exactly that (home/claude-services.nix), and
-# carrying it into a system unit would have been a privilege escalation with
-# extra steps: `%h` expands to the SERVICE MANAGER's home and ignores `User=`,
-# and ~/.claude/scripts is a jonathan-owned symlink. Retarget that symlink —
-# an agent can, it is in his own home — and the deployer executes
-# agent-authored code, which then has write access to the serving tree this
-# module exists to protect. Found by review, 2026-10-27.
-#
-# What runs instead is a store-pinned wrapper that does the one thing the
-# served tree cannot do for itself (bootstrap its own clone) and then execs
-# the puller FROM THE DEPLOY TREE at an absolute path, after checking that the
-# file is owned by this unit's own user and not group- or world-writable. That
-# keeps the 400-line puller where it is maintained and tested — in
-# claude-config, iterating on its own cadence without a rebuild per tweak,
-# which is why it was never pinned into the store — while removing every path
-# jonathan can influence from the exec chain.
-#
-# WHAT THIS IS NOT
-#
-# It is not enforcement against Jonathan, and nothing here should be read as
-# claiming otherwise. ~/.claude stays his: he can move it aside (bind mounts
-# travel with a rename), replace a per-entry symlink with a real directory (the
-# links unit is non-clobbering by design and will report it, not fight it), and
-# settings.json stays writable. Unprivileged user namespaces are available on
-# this host (/proc/sys/user/max_user_namespaces = 253489, measured), so a
-# process running as him can shadow any of these paths for its own children.
-# What this module buys is that the SERVING TREE no longer moves by accident,
-# by a mis-aimed agent, or by a dev-side git operation — which is the failure
-# mode that actually happens. Closing the rest needs ~/.claude outside his DAC
-# plus managed settings, which is deployment-channel work and explicitly out of
-# scope.
+# Not enforcement against jonathan: he can move ~/.claude aside or shadow its
+# paths in a user namespace. It keeps the serving tree from moving by accident.
 { config, lib, pkgs, ... }:
 
 let
@@ -93,10 +27,8 @@ let
   checkout = "${runtimeRoot}/checkout";
   stateRoot = "${runtimeRoot}/state";
 
-  # HTTPS rather than SSH precisely because the repository is public: an
-  # unauthenticated fetch means this unit holds no credential, so there is no
-  # key to leak and nothing to rotate. A fetch that suddenly needs auth is a
-  # sign the remote changed, and should fail rather than silently find a key.
+  # HTTPS: the repository is public, so this unit holds no credential. A fetch
+  # that needs auth should fail, not find a key.
   remote = "https://github.com/jonathanmoregard/claude-config.git";
 
   # The puller inside the served tree. Relative so the path appears once.
@@ -104,16 +36,9 @@ let
 
   deployScript = pkgs.writeShellApplication {
     name = "claude-runtime-deploy";
-    # These are the PULLER's dependencies as much as this wrapper's, and the
-    # list is not guesswork: a systemd SYSTEM service does not get
-    # /run/current-system/sw/bin on PATH. Measured in the feature VM
-    # 2026-10-27 — the inherited default is systemd's compiled-in set
-    # (e2fsprogs, btrfs-progs, dosfstools, util-linux-MINIMAL, openssh,
-    # systemd), and util-linux-minimal ships no `flock`. util-linux is here for
-    # that one binary; gnused and gnugrep because the puller uses them on its
-    # normal path; python3 because its settings-carry branch is otherwise
-    # skipped by a `command -v` guard, which is a silent change in behaviour
-    # rather than an error.
+    # The puller's dependencies too: a system service gets no
+    # /run/current-system/sw/bin on PATH. util-linux for flock; python3 because the
+    # puller silently skips its settings-carry branch without it.
     runtimeInputs = with pkgs; [
       bash
       coreutils
@@ -123,12 +48,9 @@ let
       gnused
       gnugrep
       python3
-      # getent is its own derivation, not part of coreutils or glibc's bin
-      # output here. The puller's offline probe is `timeout 5 getent ahosts
-      # github.com`, and a 127 from that reads as "this host is offline": the
-      # tick exits 0 AND skips the counter behind the six-strike
-      # fetch-failure alert, so a broken remote on an online host would be
-      # unreportable. Found in review 2026-10-28, same shape as flock.
+      # getent is its own derivation. The puller's offline probe runs `timeout 5
+      # getent ahosts github.com`; a 127 there reads as offline, which skips the
+      # fetch-failure alert counter.
       getent
     ];
     text = import ../../lib/script.nix ./claude-runtime-deploy.sh {
@@ -185,8 +107,7 @@ in
       Type = "oneshot";
       User = deployUser;
       Group = deployUser;
-      # Store-pinned, and no `%h` anywhere: see the header. This is the only
-      # path in the exec chain, and it is immutable.
+      # Store-pinned, no `%h`: the only path in the exec chain, and immutable.
       ExecStart = "${deployScript}/bin/claude-runtime-deploy";
 
       # Background maintenance — never compete with an interactive session.
@@ -216,23 +137,17 @@ in
   systemd.timers.claude-runtime-deploy = {
     description = "Poll origin for merged claude-config PRs every 10 minutes";
     timerConfig = {
-      # Calendar rather than monotonic: the monotonic clock stops during
-      # suspend, so a calendar elapse that passed while the laptop slept fires
-      # on resume where OnUnitActiveSec would wait out its whole interval.
-      # Persistent= covers the other gap — time this timer was inactive, i.e.
-      # the machine powered off — and only applies to calendar timers.
+      # Calendar, not monotonic: the monotonic clock stops in suspend, so
+      # OnUnitActiveSec would wait out its whole interval after resume. Persistent=
+      # (calendar timers only) catches up on time powered off.
       OnCalendar = "*:0/10";
       Persistent = true;
       AccuracySec = "1min";
       RandomizedDelaySec = "1min";
       Unit = "claude-runtime-deploy.service";
     };
-    # Enabled from the start, unlike the user timer it replaces. That timer
-    # had to be held off because it pulled the relocated runtime/ layout into
-    # the LIVE ~/.claude before any mount existed; this one only ever writes
-    # its own clone, which nothing reads until the cutover marker is created.
-    # Having it running beforehand is in fact required: the clone must exist
-    # and be verified before the marker goes in.
+    # Not gated on the cutover marker: it writes only its own clone, and the clone
+    # must exist and be verified before the marker goes in.
     wantedBy = [ "timers.target" ];
   };
 }
