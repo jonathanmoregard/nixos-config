@@ -1,8 +1,7 @@
-# Signal Desktop ships a hard build expiry: the client refuses to open its
-# provisioning/auth websocket once `buildExpiration` passes, failing with
-# "build expired, not connecting provisioning socket" and presenting to the
-# user as "failed to connect to server". Network is fine; the client is
-# simply refusing.
+# Signal Desktop refuses to connect once its `buildExpiration` passes (shown as
+# "failed to connect to server"). Signal stays the nixpkgs build; what is
+# automated is nixpkgs staleness: measure Signal's remaining runway and bump
+# nixpkgs when it runs short (.github/workflows/update-signal.yml).
 #
 # Observed 2026-08-08: nixpkgs was pinned at 2026-05-15, shipping
 # signal-desktop 8.8.0, whose 90-day window had closed. Signal was
@@ -24,27 +23,18 @@
 # Consumed by .github/workflows/update-signal.yml.
 final: prev:
 {
-  # Usage:
   #   check-signal-expiry [flake-ref]     measure <flake-ref>'s locked
   #                                       signal-desktop (default: `.`)
-  #   check-signal-expiry --asar <path>   measure a specific app.asar
+  #   check-signal-expiry --asar <path>   measure a specific app.asar, such
+  #                                       as the installed one (the form
+  #                                       tests/signal-expiry.nix drives)
   #
-  # The `--asar` form exists because "which Signal build am I actually
-  # running?" is a real question independent of the flake: the installed
-  # client under /nix/store, or a `nix run` of some other revision, may
-  # differ from what the flake currently locks. It is also what
-  # tests/signal-expiry.nix drives, so the harness exercises these exact
-  # deployed bytes rather than a reimplementation.
+  # key=value lines on stdout for CI, a human line on stderr. Exit 0 whenever
+  # the measurement succeeded, an already-expired build included; 1 only when
+  # the expiry could not be read.
   #
-  # Emits `key=value` lines on stdout for CI to parse, plus a human line
-  # on stderr. Exit 0 whenever the measurement succeeded — including when
-  # the build is ALREADY EXPIRED (days_left goes negative). "Expired" is
-  # the condition this tool exists to report, not a tool failure. Exit 1
-  # only when the expiry genuinely could not be read.
-  #
-  # writeShellScriptBin (not writeShellApplication):
-  # grep/sed/date/nix come from the caller's PATH
-  # rather than the closure, so this stays buildable on a GitHub runner
-  # even when the nixpkgs revision has drifted ahead of the binary cache.
+  # writeShellScriptBin, not writeShellApplication: grep/sed/date/nix come from
+  # the caller's PATH, so this builds on a GitHub runner even when the nixpkgs
+  # revision is ahead of the binary cache.
   signal-expiry-check = prev.writeShellScriptBin "check-signal-expiry" (builtins.readFile ./check-signal-expiry.sh);
 }

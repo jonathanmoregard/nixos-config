@@ -10,17 +10,12 @@
     agenix.url = "github:ryantm/agenix";
     agenix.inputs.nixpkgs.follows = "nixpkgs";
 
-    # agenix-rekey: extends agenix with a master-identity model so each
-    # host's per-pubkey ciphertext is derived automatically from one
-    # canonical secret. Removes the per-secret `publicKeys` bookkeeping
-    # in secrets/secrets.nix and lets new hosts (test-vm, future
-    # laptops) decrypt without re-editing every .age file.
+    # Derives each host's ciphertext from one master-identity secret, so a new
+    # host needs no re-editing of every .age file.
     agenix-rekey.url = "github:oddlama/agenix-rekey";
     agenix-rekey.inputs.nixpkgs.follows = "nixpkgs";
 
-    # Personal CLI tools — own uv2nix flakes, exposed system-wide via
-    # `modules/nixos/listen-tools.nix`. Pinned to a tag in production
-    # eventually; track main for now.
+    # Own uv2nix flakes, exposed by modules/nixos/listen-tools.nix.
     tts-tool.url = "github:jonathanmoregard/tts-tool";
     tts-tool.inputs.nixpkgs.follows = "nixpkgs";
     substack-url-tool.url = "github:jonathanmoregard/substack-url-tool";
@@ -36,108 +31,24 @@
     claude-desktop.url = "github:aaddrick/claude-desktop-debian";
     claude-desktop.inputs.nixpkgs.follows = "nixpkgs";
 
-    # The lockfile pins 0.161.0, above the 0.149.0 apply_patch security floor.
+    # Lock at or above 0.149.0, the apply_patch security floor.
     codex-cli-nix.url = "github:sadjow/codex-cli-nix";
 
-    # aggregator — the personal search index behind
-    # `aggregator_search_memory`. Consumed as SOURCE ONLY (`flake = false`)
-    # and built here by overlays/aggregator.nix, because the aggregator's
-    # own `packages.default` is a stub with an empty dependency list. The
-    # rev in the URL below IS the deployed version.
+    # Search index behind aggregator_search_memory. Source only:
+    # overlays/aggregator.nix builds it, because the aggregator's own
+    # packages.default is a stub; its flake checks and home-manager module are
+    # not used (the units are declared in this repo). This rev is what both the
+    # ingest timer and aggregator-mcp run.
     #
-    # TO BUMP IT, EDIT THE REV IN THE URL and then `nix flake lock`, PR,
-    # merge, auto-deploy. NOT `nix flake update aggregator-src` — this ref is
-    # fully pinned (`github:owner/repo/<rev>`), so re-resolving it yields the
-    # same rev and the same narHash, and the command exits 0 having changed
-    # nothing. A bump that looks like it ran and did not is worse than one
-    # that errors.
+    # To bump, edit the rev in the URL and run `nix flake lock`; `nix flake update
+    # aggregator-src` re-resolves the pinned ref, changes nothing and exits 0.
     #
-    # A bumped rev is NOT gated by the aggregator's own flake checks here:
-    # `flake = false` means this repo never evaluates that flake's outputs.
-    # Nor does it import the aggregator's home-manager module — every
-    # aggregator unit on this host is declared in this repo, and
-    # tests/base.nix pins the whole set, so a bump cannot add a unit.
-    #
-    # The repo is PUBLIC as of 2026-08, so no access token is needed on any
-    # of the three surfaces that evaluate this flake (the Actions runner,
-    # dellan's user nix, and root's nix — the last being what
-    # nixos-deploy.service rebuilds with). This note previously said the
-    # opposite and named the token plumbing as a prerequisite; that was the
-    # state before the repo was opened up, and it is kept only as the reason
-    # no `access-tokens` line appears here.
-    #
-    # THIS REV IS ALSO THE CACHE'S SCHEMA VERSION, and letting it lag is
-    # silent. The rev here is what `aggregator-ingest.timer` runs — the
-    # WRITER — and the writer stamps `PRAGMA user_version` on
-    # ~/.local/share/aggregator/cache.db every 30 minutes. The READER was,
-    # until 2026-08-31, a different build: `.mcp.json` launched
-    # `aggregator-mcp` with `uv run --directory ~/Repos/aggregator`, i.e. the
-    # live working tree, and the MCP refuses any cache below its own
-    # SCHEMA_VERSION. So when this rev fell behind the checkout across a
-    # schema bump, the writer kept re-stamping the OLD version and exiting 0,
-    # the reader rejected every query, and recall was 100% dead with nothing
-    # red anywhere. Measured on 2026-08-30: rev 4cb66f1 was SCHEMA_VERSION =
-    # 5 and 34 commits behind a checkout at 6; the cache sat at user_version
-    # = 5 and every `aggregator_search_memory` call had been failing
-    # unnoticed. Fix is always forward — bump this rev, never teach the
-    # reader to accept the older schema. Since 2026-08-31 ~/.claude.json
-    # launches the per-user profile's `aggregator-mcp` — this same package —
-    # so reader and writer now move together; what still moves only on the
-    # first ingest tick after a deploy is the CACHE (see the 9dd36dc note).
-    #
-    # As of rev 9d4e902 that failure mode is no longer SILENT — it is refused.
-    # `migrate()` and `rebuild_all()` will not lower `PRAGMA user_version`;
-    # meeting a cache stamped above their own SCHEMA_VERSION they raise
-    # `SchemaAheadError` and write nothing, so a lagging rev now fails the
-    # ingest unit visibly instead of re-stamping the cache down and exiting 0.
-    # The remedy is unchanged and still forward-only (bump this rev); what
-    # changed is that neglecting it goes red instead of going quiet. Both revs
-    # either side of that bump were SCHEMA_VERSION = 6, so it was not itself a
-    # schema move — it carried the refusal, the every-tick `database is
-    # locked` fix between the ingest and embed timers, and
-    # `aggregator/health/schema_probe.py`, the probe that reports the skew.
-    #
-    # Bump 9d4e902 -> 9dd36dc (2026-09-05): SCHEMA_VERSION 6 -> 7, so THIS one
-    # IS a schema move. The first `aggregator-ingest` tick after the deploy
-    # migrates the cache (porter stemming on both FTS5 tables — a rebuild that
-    # takes minutes, not seconds); until that tick the schema-7 reader refuses
-    # the schema-6 cache, so the hourly health unit and the SessionStart hook
-    # will truthfully say "recall is dead" for up to half an hour. To close
-    # that window by hand: `systemctl --user start aggregator-ingest.service`.
-    # AND THEN RESTART EVERY OPEN CLAUDE CODE SESSION (or its MCP): a session
-    # opened before the deploy is still talking to the schema-6
-    # `aggregator-mcp` PROCESS it launched, which refuses the migrated
-    # schema-7 cache just as hard — while the probe, reading the schema-7
-    # reader now on disk, reports FINE and stays silent. A running server
-    # keeps the code it was launched with; nothing on this host can see that
-    # from outside the session.
-    # Also in this rev: `aggregator-mcp` no longer imports the
-    # Presidio/spaCy/torch stack at startup (MCP handshake ~2 s instead of
-    # 10-57 s — the real cause of the 2026-09-04/05 "recall down" sessions,
-    # which overran Claude Code's connect timeout); the
-    # `aggregator-schema-probe` console script that
-    # modules/nixos/aggregator-schema-health.nix now runs instead of a
-    # checkout file; and a daily `aggregator-tag` user timer (LLM topic tags
-    # via the `claude` CLI on the unit's PATH — the HM module enables it by
-    # default, and its runner fails loudly if `claude` is not a store path).
-    #
-    # The three uv2nix inputs below were already in flake.lock transitively
-    # (tts-tool / substack-url-tool / prose-decorate each pull them); the
-    # `follows` lines keep them deduplicated to one copy each.
-    # Bump 14086e9 -> 472fb55 (2026-09-09): make GitHub ingest structurally
-    # GET-only and reuse gh's keyring credential instead of an expiring PAT.
-    # Bump 472fb55 -> 08106b1 (2026-09-11): add an authenticated FastMCP
-    # proxy path so deployed MCP children share one model backend.
-    # Bump 08106b1 -> 9e99864 (2026-10-01): embeddings move from torch on the
-    # CPU to llama-server (Qwen3-Embedding-0.6B Q8_0) on the iGPU, reached over
-    # a unix socket. New embedding stamp: a new index is built beside the old
-    # fp32 vectors, which stay on disk unused.
-    # 2026-10-12: the embedding pipeline is no longer deployed (its backfill
-    # pinned ~12 cores for weeks); search answers from FTS5 alone, and the
-    # vector tables already in cache.db stay on disk unused.
-    # Bump 707855d -> 990afd7 (2026-10-13): embeddings, the reranker and torch
-    # are removed from the package (closure 2.3 -> 1.2 GiB); schema v8 drops
-    # the vector tables on the first run after the deploy.
+    # The rev also sets the cache schema, which only moves forward: a rev older
+    # than cache.db fails the ingest unit (SchemaAheadError). After a schema bump,
+    # queries are refused until the first aggregator-ingest tick migrates the
+    # cache (`systemctl --user start aggregator-ingest.service` runs it now), and
+    # an aggregator-mcp-backend.service started before the deploy keeps refusing
+    # until restarted, while the health probe reports fine.
     aggregator-src = {
       url = "github:jonathanmoregard/aggregator/71ac7421bc9f116750f7315ee4bf04234211d231";
       flake = false;
@@ -166,12 +77,8 @@
     pyproject-build-systems.inputs.uv2nix.follows = "uv2nix";
     pyproject-build-systems.inputs.nixpkgs.follows = "nixpkgs";
 
-    # microvm.nix — qemu+KVM microvm host module. Tracking `main`
-    # because the most recent tagged release (v0.5.0, 2024-04) calls
-    # `pkgs.writeReferencesToFile` which has been removed in current
-    # nixpkgs. flake.lock pins the exact SHA so the build remains
-    # reproducible; bumping via `nix flake update microvm` is a
-    # deliberate PR with a re-run vm-microvm lane.
+    # Tracks main: the last tagged release calls pkgs.writeReferencesToFile,
+    # which nixpkgs has removed.
     microvm.url = "github:astro/microvm.nix";
     microvm.inputs.nixpkgs.follows = "nixpkgs";
   };
@@ -185,28 +92,15 @@
   let
     linuxSystem = "x86_64-linux";
 
-    # Pre-built pkgs — overlays + allowUnfree applied here rather than in
-    # modules. Required so the per-feature VM checks (tests/*.nix) can
-    # reuse the same pkgs: the nixosTest framework injects pkgs
-    # externally and that makes `nixpkgs.config` / `nixpkgs.overlays`
-    # read-only inside modules.
-    #
-    # The listen-tools overlay exposes the standalone CLI packages
-    # (substack-url-tool, tts-tool) as plain `pkgs.<name>` attributes
-    # so modules don't need flake-input specialArgs threading.
+    # Overlays and allowUnfree are applied here, not in modules: the nixosTest
+    # framework injects pkgs, which makes nixpkgs.config and nixpkgs.overlays
+    # read-only inside modules, and the VM checks reuse this pkgs.
     pkgsLinux = import nixpkgs {
       system = linuxSystem;
       config.allowUnfree = true;
-      # Required for pkgs.androidenv.composeAndroidPackages — the
-      # Android SDK terms of service must be accepted at evaluation
-      # time, otherwise the derivation fails with a redirect to
-      # `https://developer.android.com/studio/terms`. Consumed by
-      # modules/nixos/android-dev.nix. Note: the flag scopes to this
-      # whole `pkgsLinux` instance, so any future module that pulls in
-      # an androidenv derivation auto-accepts the license. Today only
-      # `android-dev.nix` does — if a build-farm host or anything
-      # contributor-facing imports androidenv, scope a separate pkgs
-      # import without this flag.
+      # Accepts the Android SDK licence at eval time for androidenv
+      # (modules/nixos/android-dev.nix), for every androidenv derivation built
+      # from this pkgs.
       config.android_sdk.accept_license = true;
       overlays = [
         (import ./overlays/auphonic-cli.nix)
@@ -214,38 +108,28 @@
         (import ./overlays/lumo.nix)
         (import ./overlays/signal-expiry.nix)
         (import ./overlays/sandbox-runtime.nix)
-        # `pkgs.dcg` — the destructive-command guard the Claude Code hook
-        # stack shells out to. Declarative on purpose: the previous
-        # `cargo install` copy was deleted by the Mint → NixOS migration
-        # and its absence was silent for months because the consumer
-        # failed open. See overlays/dcg.nix.
+        # `pkgs.dcg`, the destructive-command guard the Claude Code hooks call;
+        # they fail open when it is missing.
         (import ./overlays/dcg.nix)
-        # `pkgs.prompt-injection-scan` — offline ProtectAI DeBERTa classifier for the
-        # ~/.claude injection scans. See overlays/prompt-injection-scan.nix.
+        # Offline DeBERTa classifier for the ~/.claude injection scans.
         (import ./overlays/prompt-injection-scan.nix)
-        # `pkgs.secret-redact` — gitleaks-backed secret redaction for the
-        # ~/.claude output hooks and aggregator ingest. See
-        # overlays/secret-redact.nix.
+        # Gitleaks-backed secret redaction for the ~/.claude output hooks and
+        # aggregator ingest.
         (import ./overlays/secret-redact.nix)
-        # `linuxPackages.tuxedo-drivers` builds at all: its Makefile splices
-        # $(MAKEFLAGS) into a shell recipe, which nixpkgs' kernel module
-        # signing flag no longer survives. See overlays/tuxedo-drivers.nix.
+        # Makes `linuxPackages.tuxedo-drivers` build: its Makefile splices
+        # $(MAKEFLAGS) into a shell recipe, which breaks on nixpkgs'
+        # module-signing flag.
         (import ./overlays/tuxedo-drivers.nix)
-        # `pkgs.vscodium` newer than nixpkgs: the GitHub PR review extension
-        # needs an editor >= 1.129. See overlays/vscodium.nix.
+        # Newer than nixpkgs: the GitHub PR review extension needs >= 1.129.
         (import ./overlays/vscodium.nix)
-        # `cinnamon-common` validates tooltip markup before enabling it:
-        # CopyQ puts the clipboard on line 2 of its tray tooltip, so any
-        # copied '&' or '<' reached Pango unescaped. See
-        # overlays/cinnamon-tooltip-markup.nix.
+        # Makes cinnamon-common validate tooltip markup before enabling it:
+        # CopyQ puts the clipboard text in its tray tooltip, where a copied
+        # '&' or '<' broke Pango.
         (import ./overlays/cinnamon-tooltip-markup.nix)
         # Native Codex CLI package with prebuilt store paths from the
         # codex-cli Cachix cache.
         codex-cli-nix.overlays.default
-        # `pkgs.aggregator` — a real store path for the ingest timer, so
-        # modules/nixos/aggregator-ingest-timer.nix needs no flake-input
-        # specialArgs threading (same reason the listen-tools tools are
-        # exposed as plain attributes below).
+        # A plain `pkgs.aggregator`, so modules need no flake-input specialArgs.
         (import ./overlays/aggregator.nix {
           inherit pyproject-nix uv2nix pyproject-build-systems;
           src = aggregator-src;
@@ -325,13 +209,8 @@
     # TUXEDO InfinityBook Pro AMD Gen10 — Dellan's successor
     nixosConfigurations.tuxedo = mkWorkstation ./hosts/tuxedo/default.nix;
 
-    # VM-based e2e tests, one per feature area. Run any single lane:
-    #   nix build .#checks.x86_64-linux.vm-base -L
-    # Or all five via `nix flake check`.
-    #
-    # Adding a lane: drop a new ./tests/<feature>.nix that imports
-    # ./lib/common.nix and wire it here. No aggregate — CI's matrix
-    # fan-out (.github/workflows/ci.yml) enumerates the lanes.
+    # VM e2e tests, one per feature, each a tests/<feature>.nix wired here. CI
+    # builds only the lanes in ci.yml's vm-minimal matrix.
     checks.${linuxSystem} =
       let
         mkLane = path: import path {
@@ -355,9 +234,6 @@
         vm-claude-pane  = mkLane ./tests/claude-pane.nix;
         vm-autodoro     = mkLane ./tests/autodoro.nix;
         vm-microvm      = mkLane ./tests/microvm.nix;
-        # research-agent egress broker, final state: one call MCP -> guest ->
-        # broker -> upstream and scraper, a guest with no key, a broker outage
-        # failing closed. In ci.yml's vm-minimal matrix.
         vm-research-egress = mkLane ./tests/research-egress.nix;
         vm-listen-tools = mkLane ./tests/listen-tools.nix;
         vm-android-dev  = mkLane ./tests/android-dev.nix;
@@ -368,17 +244,12 @@
         vm-unit-failure = mkLane ./tests/unit-failure.nix;
         vm-sandbox-seccomp = mkLane ./tests/sandbox-seccomp.nix;
 
-        # Not a VM lane: an eval-time assertion, because that is when the
-        # fault would land. jonathan's sudo password is the single gate
-        # between an agent running as jonathan and root (and the
-        # host-key-only secrets, secrets/secrets.nix) — so a published default
-        # like profiles/base.nix' old `initialPassword = "changeme"` must
-        # never apply to this host again. Throwaway hosts (hosts/vm,
-        # tests/lib/common.nix, feature-vm) keep theirs and are not
-        # covered here. `throwIf` rather than a NixOS `assertions` entry:
-        # `virtualisation.vmVariant` re-evaluates the host config through
-        # `extendModules`, and feature-vm.nix legitimately sets
-        # `initialPassword = "featurevm"` in it.
+        # Eval-time assertion: jonathan's sudo password is the only gate between
+        # an agent running as jonathan and root, so a published initialPassword
+        # must never apply to this host. Throwaway hosts (hosts/vm,
+        # tests/lib/common.nix, feature-vm) keep theirs. `throwIf`, not
+        # `assertions`: vmVariant re-evaluates the host via extendModules, and
+        # feature-vm.nix sets an initialPassword there.
         dellan-initial-password-null =
           let
             ip = self.nixosConfigurations.dellan.config.users.users.jonathan.initialPassword;
@@ -391,14 +262,10 @@
             `hashedPasswordFile` — do not put a plaintext default back in profiles/base.nix.
           ''
             (pkgsLinux.runCommand "dellan-initial-password-null" { } "touch $out");
-        # Not a VM lane: modules/nixos/claude-mcp-policy.nix's eval checks, and
-        # the importer run on the primary host's generated list. Seconds.
         claude-mcp-policy = import ./tests/claude-mcp-policy {
           pkgs = pkgsLinux;
           hostConfig = primaryConfig;
         };
-        # Not a VM lane: runtime-invocation harness for the feature-vm
-        # launcher (locked-by-default sandbox invariants). Seconds.
         feature-vm-ctl = import ./tests/feature-vm-ctl.nix { pkgs = pkgsLinux; };
         feature-vm-research-source =
           let
@@ -407,10 +274,8 @@
           pkgsLinux.runCommand "feature-vm-research-source" { } (import ./lib/script.nix ./feature-vm-research-source.sh {
             launcher = launcher;
           });
-        # Not a VM lane: privacy invariant. The cache is public, so no host
-        # may push every local build (a private flake's outputs would be
-        # published). CI's push:main run is the only cache writer; it
-        # already holds every deployed closure. Pure eval; instant.
+        # The cache is public, so no host may set a global post-build-hook: it
+        # would push every local build, private flakes' outputs included.
         no-global-cache-push =
           let
             hooks = nixpkgs.lib.mapAttrs (_: h: h.config.nix.settings.post-build-hook or null)
@@ -424,12 +289,7 @@
             only cache writer.
           ''
             (pkgsLinux.runCommand "no-global-cache-push" { } "touch $out");
-        # Not a VM lane: host-telemetry runtime harness
-        # (modules/nixos/ai-throttle.nix) — fake sysfs, cgroup and proc trees.
-        # Seconds.
         ai-throttle = import ./tests/ai-throttle.nix { pkgs = pkgsLinux; };
-        # Not a VM lane: the cache-publisher gates (scripts/cache-publisher.py)
-        # against a stubbed GitHub/nix/cachix world. Every gate fails closed.
         cache-publisher-unit = pkgsLinux.runCommand "cache-publisher-unit" {
           nativeBuildInputs = [ pkgsLinux.python3 pkgsLinux.nix ];
         } (import ./lib/script.nix ./cache-publisher-unit.sh {
@@ -437,11 +297,6 @@
           test_publisher_py = ./tests/cache-publisher/test_publisher.py;
         });
         vm-cache-publisher = mkLane ./tests/cache-publisher.nix;
-        # Not a VM lane: fail-closed contract harness for the merged-or-
-        # inactive worktree sweeper (home/worktree-sweep-script.nix). Builds
-        # a fixture bare repo + worktrees with real git, stubs gh, and
-        # asserts every keep/delete predicate — destructive automation
-        # ships only behind this. Cheap runCommand; seconds.
         worktree-sweep = import ./tests/worktree-sweep.nix {
           pkgs = pkgsLinux;
           sweepScript = import ./home/worktree-sweep-script.nix { pkgs = pkgsLinux; };
@@ -451,12 +306,6 @@
             .home-manager.users.jonathan
             .systemd.user.services.worktree-sweep.Service.ExecStart;
         };
-        # Not a VM lane: fail-closed contract harness for the stale Cargo
-        # target sweeper (home/cargo-target-sweep-script.nix). Builds
-        # fixture target dirs — genuine, fresh, lock-held, manifest-less,
-        # and a decoy merely named `target` — and asserts every keep/delete
-        # predicate. Destructive automation ships only behind this.
-        # Cheap runCommand; seconds.
         cargo-target-sweep = import ./tests/cargo-target-sweep.nix {
           pkgs = pkgsLinux;
           sweepScript = import ./home/cargo-target-sweep-script.nix { pkgs = pkgsLinux; };
@@ -474,10 +323,6 @@
             .home-manager.users.jonathan
             .systemd.user.timers.worktree-sweep.Timer;
         };
-        # Not a VM lane: contract harness for the appimage-run cache pruner
-        # (home/appimage-cache-prune-script.nix): an app's older extraction
-        # goes, its newest, one still in use and one still unpacking stay.
-        # Cheap runCommand; seconds.
         appimage-cache-prune = import ./tests/appimage-cache-prune.nix {
           pkgs = pkgsLinux;
           pruneScript = import ./home/appimage-cache-prune-script.nix { pkgs = pkgsLinux; };
@@ -485,10 +330,6 @@
             .home-manager.users.jonathan
             .systemd.user.services.appimage-cache-prune.Service.ExecStart;
         };
-        # Not a VM lane: contract harness for Beeper's launcher
-        # (home/beeper-launcher.nix) on a stand-in image: icon refresh after
-        # a self-update, a failed extraction never blocking the start, and
-        # the libraries handed to nix-ld. Cheap runCommand; seconds.
         beeper-launch = import ./tests/beeper-launch.nix {
           pkgs = pkgsLinux;
           launcher = import ./home/beeper-launcher.nix { pkgs = pkgsLinux; };
@@ -499,51 +340,28 @@
             .home-manager.users.jonathan
             .home.file.".config/autostart/beeper.desktop".text;
         };
-        # Not a VM lane: runtime-invocation harness for the kitty
-        # session save/restore scripts (home/kitty.nix) — single-line
-        # session stub, pane-0 notice delivery, grid dispatch against
-        # kitty-internal windows, and snapshot rotation/collapse
-        # arithmetic. Boots nothing; seconds. The VM lane vm-kitty
-        # still owns the real-X topology proof.
         kitty-scripts = import ./tests/kitty-scripts.nix {
           pkgs = pkgsLinux;
           # Drift gate: exercises the packages the primary host installs.
           hmPackages = primaryConfig
             .home-manager.users.jonathan.home.packages;
-          # The rc pair the primary host really deploys — omz, p10k, autosuggest,
-          # syntax-highlighting and `_claude_slice`, in that order.
-          # The restored-claude launcher sources this file from a
-          # NON-interactive zsh, so phase L drives it rather than a
-          # synthetic stand-in; a rc change that stops defining
-          # `_claude_slice` in that shell fails the lane instead of
-          # silently un-confining every restored Claude Code pane.
+          # The rc pair the primary host deploys. The restored-claude launcher
+          # sources it from a non-interactive zsh; an rc that stops defining
+          # `_claude_slice` there would un-confine every restored Claude Code
+          # pane, and phase L catches that.
           deployedZshrc = primaryConfig
             .home-manager.users.jonathan.home.file."./.zshrc".source;
-          # Read by EVERY zsh, interactive or not, and where ZSH /
-          # ZSH_CACHE_DIR / the PATH the launcher resolves `claude` on
-          # come from — so the rc above only behaves like the deployed
-          # one with it in place.
+          # Read by every zsh; it sets ZSH, ZSH_CACHE_DIR and the PATH the
+          # launcher finds `claude` on, so the rc needs it to behave as deployed.
           deployedZshenv = primaryConfig
             .home-manager.users.jonathan.home.file."./.zshenv".source;
         };
-        # Not a VM lane: runtime-invocation harness for the rust-analyzer
-        # devShell wrapper (home/rust-analyzer-devshell.nix) — flake walk-up,
-        # the two degrade routes that keep the editor's language server
-        # alive, and the LSP-stdout-vs-shellHook split that the whole
-        # approach stands on. Boots nothing; seconds.
         rust-analyzer-devshell = import ./tests/rust-analyzer-devshell.nix {
           pkgs = pkgsLinux;
           raDevshell = import ./home/rust-analyzer-devshell.nix { pkgs = pkgsLinux; };
-          # Drift gate: the server path the primary host really declares,
-          # read for the server path the editor will spawn.
-          #
-          # Read from the OPTION, not from a deployed settings.json in the
-          # store. Since home/vscodium.nix moved to `mutableUserSettings`
-          # there is no single deployed settings.json to read: the live file
-          # is assembled at activation from this declared set plus whatever
-          # the user has added through the Settings UI. The declared set is
-          # the half this check is about, and reading the option keeps the
-          # gate independent of how that set happens to be exported to disk.
+          # Drift gate: the server path from the declared option. With
+          # mutableUserSettings there is no single deployed settings.json; the
+          # live file merges this set with the user's own edits.
           deployedSettings =
             pkgsLinux.writeText "deployed-vscodium-settings.json"
               (builtins.toJSON (
@@ -552,32 +370,17 @@
                   .programs.vscodium.profiles.default.userSettings
               ));
         };
-        # Not a VM lane: behavioural harness for the VSCodium settings drift
-        # recorder/reporter (home/vscodium-drift-tool.nix) — what the merge
-        # preserves, what it reverts, that the live file is never moved or
-        # rewritten, and that a live-only security key escalates apart from
-        # the cosmetic promotion queue. Boots nothing; seconds.
-        #
-        # The vm-base lane drives the same tool through a real home-manager
-        # activation; this drives the cases that lane cannot reach cheaply.
         vscodium-drift-tool = import ./tests/vscodium-drift-tool.nix {
           pkgs = pkgsLinux;
           # The derivation both call sites import, so the `python3 -I`
           # wrapper and the json5 in its closure are under test too.
           driftTool = import ./home/vscodium-drift-tool.nix { pkgs = pkgsLinux; };
         };
-        # Not a VM lane: eval-time guard that no age.secret re-declares a
-        # credential whose real home is elsewhere (see the test's header for
-        # why this is not a VM assertion). Pure eval; instant.
         secrets-no-dead-credentials = import ./tests/secrets-no-dead-credentials.nix {
           pkgs = pkgsLinux;
           declaredSecrets = builtins.attrNames
             primaryConfig.age.secrets;
         };
-        # Not a VM lane: runs the `offline-ai` wrapper and library server
-        # tuxedo deploys against a stub model server and a fixture archive —
-        # tool results reach the model, reads outside the allowed roots are
-        # refused, library search works end to end, the answer reaches stdout.
         offline-ai = let tuxedo = self.nixosConfigurations.tuxedo.config; in import ./tests/offline-ai.nix {
           pkgs = pkgsLinux;
           offlineAi = tuxedo.system.build.offline-ai;
@@ -601,34 +404,18 @@
             ."systemd/user/local-stt.service.d/offline-ai.conf".text or "";
           gatedSystemConditions = tuxedo.systemd.services."microvm@research-agent".unitConfig.ConditionPathExists or [ ];
         };
-        # Not a VM lane: runs the weekly smoke script against fake offline-ai /
-        # xprintidle / notify-send / nix-memory-run binaries — gates, verdicts,
-        # toast, cleanup. The real model is never loaded by a check.
         offline-ai-smoke = import ./tests/offline-ai-smoke.nix {
           pkgs = pkgsLinux;
           smoke = self.nixosConfigurations.tuxedo.config.system.build.offline-ai-smoke;
         };
-        # Not a VM lane: runs the local-stt router with the exact command
-        # tuxedo's unit starts, against two stub whisper servers — English
-        # stays on the general model, detected Swedish is re-transcribed by
-        # the Swedish one, a model that is down degrades or errors visibly,
-        # and the record-start ping holds the performance profile once and
-        # leaves ai-throttle's hint (fake powerprofilesctl).
         local-stt = import ./tests/local-stt.nix {
           pkgs = pkgsLinux;
           routerCommand = self.nixosConfigurations.tuxedo.config
             .systemd.user.services.local-stt.serviceConfig.ExecStart;
         };
-        # Not a VM lane: runtime-invocation harness for `add-secret`
-        # (home/add-secret.nix). Exercises name validation, worktree
-        # preflight, dup-refuse, happy-path insertion, and KEY=VALUE
-        # stripping under TEST_MODE=1 (which skips the network / eval /
-        # gh steps that a nix sandbox can't run). Drift-gated: pulls
-        # the add-secret derivation out of the primary host's
-        # environment.systemPackages and asserts its store path equals
-        # the one we smoke. If profiles/workstation swaps it for anything else,
-        # the check fails.
-        # See tests/add-secret-smoke.nix for what is NOT covered here.
+        # TEST_MODE=1 skips the network, eval and gh steps a nix sandbox cannot
+        # run. Drift gate: the binary must be the one in the primary host's
+        # systemPackages.
         add-secret-smoke =
           let
             addSecretPkg = import ./home/add-secret.nix { pkgs = pkgsLinux; };
@@ -644,14 +431,7 @@
               inherit addSecretPkg;
               deployedBin = "${builtins.head matches}/bin/add-secret";
             };
-        # Not a VM lane: request-handling harness for the GitHub App key
-        # broker's two socket programs — strict request grammar, the owner
-        # restriction and the MCP flag allowlist — against a fake GitHub
-        # that verifies the JWT. vm-base owns sockets, key mode and the
-        # real MCP server. Seconds.
         github-app-broker = import ./tests/github-app-broker.nix { pkgs = pkgsLinux; };
-        # Not a VM lane: scenario harness for mint-gh-token, the jonathan-side
-        # GitHub App token refresher, against a fake key broker socket.
         github-app-mint = import ./tests/github-app-mint.nix { pkgs = pkgsLinux; };
         # Not a VM lane: runtime-invocation harness for the GitHub App MCP
         # wrapper. Uses a fake relay to prove config failures, owner routing
@@ -669,21 +449,9 @@
               pkgs = pkgsLinux;
               deployedBin = "${builtins.head matches}/bin/github-app-mcp-server";
             };
-        # Not a VM lane: runtime-invocation harness for the Signal build-
-        # expiry probe (overlays/signal-expiry.nix). Drives the deployed
-        # `check-signal-expiry` via its `--asar` form against crafted
-        # app.asar fixtures — pins max-selection over the zero decoys,
-        # "expired still measures", and "unreadable fails loud". Cheap
-        # runCommand; seconds.
-        # Not a VM lane: drives the built `prompt-injection-scan` (real
-        # model, offline) over benign tool-argument text and injection
-        # payloads, incl. one buried past the model's 512-token window.
         prompt-injection-scan = import ./tests/prompt-injection-scan.nix {
           pkgs = pkgsLinux;
         };
-        # Not a VM lane: drives the built `secret-redact` (its pinned gitleaks
-        # and rules) through every gitleaks quirk it handles, the fail-closed
-        # exits, and the redaction contract. Seconds.
         secret-redact = import ./tests/secret-redact.nix {
           pkgs = pkgsLinux;
         };
@@ -698,10 +466,6 @@
           runnerPackage = primaryConfig
             .services.securityBatch.research-agent.script;
         };
-        # Not a VM lane: the nightly dependency-health check
-        # (modules/nixos/security-batch/dependency-health.sh) against a fake
-        # gh — alerts, stale/red Dependabot PRs, failed scheduled runs,
-        # alerts disabled, loud tool errors, summary limits.
         security-batch-dependency-health = import ./tests/security-batch-dependency-health.nix {
           pkgs = pkgsLinux;
           runnerScript = ./modules/nixos/security-batch/dependency-health.sh;
@@ -715,19 +479,9 @@
         };
       };
 
-    # Feature-VM flake apps — a disposable copy of a workstation host
-    # (scripts/feature-vm.sh; `nix run .#feature-vm -- --help`).
-    #
-    #   nix run .#feature-vm -- up                — boot in the background
-    #   nix run .#feature-vm -- run 'systemctl …' — command in the VM
-    #   nix run .#feature-vm -- apply [mod.nix]   — activate edited config
-    #   nix run .#feature-vm -- reset | down
-    #   nix run .#feature-vm                      — foreground boot
-    #   nix run .#feature-vm-headful              — foreground, GTK window
-    #   nix run .#feature-vm-screencap -- <qmp-sock> <out.png>
-    #
-    # Locked down unless `--trusted`: no host key, read-only shares, no
-    # guest internet. `--host tuxedo` boots another host's config.
+    # Disposable copies of a workstation host (scripts/feature-vm.sh;
+    # `nix run .#feature-vm -- --help`). Locked down unless `--trusted`: no host
+    # key, read-only shares, no guest internet.
     apps.${linuxSystem} =
       let
         memoryRunner = self.nixosConfigurations.dellan.config.services.buildCoordination.runnerPackage;

@@ -8,36 +8,27 @@
       exit 1
     }
 
-    # --- drift gate ----------------------------------------------------
-    # Whatever ends up on the primary host's PATH must be the same store path we
-    # just smoked.
     [ "$deployedBin" = "$tool" ] || \
       fail "deployed add-secret ($deployedBin) != tested tool ($tool)"
 
-    # --- fixture: minimal worktree layout that satisfies preflight ------
     export HOME="$PWD/home"
     mkdir -p "$HOME"
     git config --global user.email "harness@example.invalid"
     git config --global user.name  "harness"
     git config --global init.defaultBranch main
 
-    # Layouts:
-    #   profile  (default) — the real dellan shape: host file has no
-    #            marker; profiles/workstation/default.nix holds the shared
-    #            secrets and the marker.
-    #   host     — the example-server shape: hosts/example-server/default.nix
-    #            carries its own marker.
-    #   nomarker — neither file has a marker.
+    # Layouts: profile (default; the dellan shape, where the host file has no
+    # marker and profiles/workstation/default.nix holds it), host
+    # (hosts/example-server/default.nix has its own marker), nomarker (none).
     mkfixture() {
       local root="$1" layout="${2:-profile}"
       mkdir -p "$root/hosts/dellan" "$root/hosts/example-server" \
         "$root/profiles/workstation" "$root/secrets" "$root/modules/nixos"
 
-      # flake.nix — presence-only; add-secret only checks the file exists
-      # in TEST_MODE (no `nix eval` runs).
+      # Presence only: in TEST_MODE add-secret checks that flake.nix exists.
       : > "$root/flake.nix"
 
-      # master pubkey extraction target — real shape, throwaway key.
+      # Real shape, throwaway key: add-secret reads the master pubkeys from here.
       cat > "$root/modules/nixos/agenix-rekey-common.nix" <<'NIXFILE'
 { ... }:
 {
@@ -71,8 +62,8 @@ NIXFILE
 }
 NIXFILE
 
-      # declaration file — contains an existing secret AND (unless
-      # nomarker) the insertion marker.
+      # The declaration file holds an existing secret and, unless nomarker,
+      # the insertion marker.
       case "$layout" in
         profile|nomarker) decl="$root/profiles/workstation/default.nix" ;;
         host)             decl="$root/hosts/example-server/default.nix" ;;
@@ -131,19 +122,16 @@ NIXFILE
         printf 'sk_test_hunter2\n' | ADD_SECRET_TEST_MODE=1 "$tool" my-new-key --from-stdin ) \
       >ok.log 2>&1 || fail "happy path failed"
 
-    # 4a. .age file exists and is a valid age v1 file (header is
-    # 'age-encryption.org/v1\n' — 22 bytes)
+    # 4a. a valid age v1 file: the header is 'age-encryption.org/v1\n', 22 bytes
     ageFile="$PWD/f-ok/secrets/my-new-key.age"
     [ -f "$ageFile" ] || fail "secrets/my-new-key.age was not created"
     head -c 22 "$ageFile" | grep -qF "age-encryption.org/v1" \
       || { echo "--- first 64 bytes of $ageFile ---"; head -c 64 "$ageFile" | od -c | head -4; fail ".age file lacks the age v1 header"; }
-    # 4a'. encrypted to EVERY master identity, not just the first —
-    # otherwise the other workstation cannot rekey or edit the secret.
+    # 4a'. encrypted to every master identity, or the other workstation cannot
+    # rekey or edit the secret.
     stanzas=$(grep -ac '^-> ssh-ed25519 ' "$ageFile" || true)
     [ "$stanzas" = 2 ] || fail "expected 2 ssh-ed25519 recipient stanzas (one per master identity), got $stanzas"
 
-    # 4b. the workstation profile (not the marker-free host file)
-    # contains the new declaration block
     declFile="$PWD/f-ok/profiles/workstation/default.nix"
     grep -q "age.secrets.my-new-key = {"          "$declFile" || fail "profile missing 'age.secrets.my-new-key = {'"
     grep -q "rekeyFile = ../../secrets/my-new-key.age;" "$declFile" || fail "profile missing rekeyFile line"
@@ -153,10 +141,8 @@ NIXFILE
     ! grep -q "my-new-key" "$PWD/f-ok/hosts/dellan/default.nix" \
       || fail "declaration leaked into the marker-free host file"
 
-    # 4c. marker survives (still there for the next add-secret run)
     grep -q "# add-secret:insert-here" "$declFile" || fail "insertion marker was consumed"
 
-    # 4d. block is BEFORE the marker (i.e. inserted above it)
     block_line=$(grep -n "age.secrets.my-new-key = {" "$declFile" | cut -d: -f1)
     marker_line=$(grep -n "# add-secret:insert-here" "$declFile" | cut -d: -f1)
     [ "$block_line" -lt "$marker_line" ] \
@@ -172,9 +158,7 @@ NIXFILE
     grep -q "group = \"wheel\";" "$PWD/f-custom/profiles/workstation/default.nix" || fail "custom group not applied"
     grep -q "mode = \"0440\";"   "$PWD/f-custom/profiles/workstation/default.nix" || fail "custom mode not applied"
 
-    # --- 6. rerun with same name in a fresh fixture must refuse ----------
-    # (existing .age file guard — the .age file exists but the declaration
-    # was manually removed to force the second code path.)
+    # --- 6. an existing .age file without a declaration must refuse -----
     mkfixture "$PWD/f-exists"
     printf 'x' | age -r "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINT9HeHhu82OoNsAHe/QAh116pSEANuZUr1h5m8R8kpp jonathan@dellan" \
       -o "$PWD/f-exists/secrets/orphan.age"
@@ -190,20 +174,13 @@ NIXFILE
       >strip.log 2>&1 || fail "sanitise path failed"
     grep -q "stripping to just the value" strip.log \
       || fail "no strip log line — sanitiser did not fire on KEY=VALUE"
-    # Decrypt back and verify only the value was stored. Use the master
-    # identity file the harness dropped at a known throwaway path.
-    # (We can't decrypt without the matching identity; instead assert
-    # the ciphertext is longer than an empty payload and non-zero.)
+    # The value cannot be decrypted without the master identity, so only check
+    # that the ciphertext is non-empty.
     [ -s "$PWD/f-strip/secrets/stripme.age" ] || fail "stripme.age is empty"
 
-    # --- 8. auto-detect: no source flag + piped stdin → read stdin ------
-    # The nix sandbox always runs with a piped stdin (no controlling
-    # tty), so calling the tool without --from-* and without an explicit
-    # redirect must land in the stdin branch AND log the auto-detect
-    # line to stderr. The TTY branch of auto-detect (should prompt) is
-    # NOT covered here — a sandbox can't offer a controlling tty; that
-    # branch is exercised by the manual test on the real host (see PR
-    # body).
+    # --- 8. no source flag + piped stdin → read stdin ------------------
+    # The nix sandbox has no controlling tty, so this covers only the stdin
+    # branch of auto-detect, not the prompt branch.
     mkfixture "$PWD/f-auto-stdin"
     ( cd "$PWD/f-auto-stdin" && \
         printf 'piped-value\n' | ADD_SECRET_TEST_MODE=1 "$tool" auto-stdin ) \
@@ -213,20 +190,9 @@ NIXFILE
     [ -f "$PWD/f-auto-stdin/secrets/auto-stdin.age" ] \
       || fail "auto-detect stdin path did not write the .age file"
 
-    # --- 9. auto-detect: no source flag + no stdin (redirected to
-    # /dev/null, simulating an interactive shell where stdin is a TTY
-    # but has no data ready) → tool falls into prompt mode, then aborts
-    # because no controlling tty is available in the sandbox. This
-    # asserts the flag-absent branch does NOT silently consume
-    # /dev/null as an empty stdin value (which would encrypt an empty
-    # secret — the incident-class footgun this whole feature exists to
-    # prevent).
-    #
-    # NOTE: /dev/null is NOT a tty (`[ -t 0 ]` is false), so
-    # auto-detect resolves to "stdin". The prompt-branch tty guard is
-    # therefore not what fires here — the empty-value guard is. Both
-    # are acceptable; the invariant we care about is "does not
-    # silently succeed".
+    # --- 9. no source flag + stdin from /dev/null → must refuse --------
+    # /dev/null is not a tty, so auto-detect picks stdin and the empty-value
+    # guard refuses: an empty stdin must never be encrypted as the secret.
     mkfixture "$PWD/f-auto-empty"
     ( cd "$PWD/f-auto-empty" && ADD_SECRET_TEST_MODE=1 "$tool" auto-empty </dev/null ) \
       >auto-empty.log 2>&1 && fail "auto-detect accepted empty piped value" || true
@@ -235,9 +201,8 @@ NIXFILE
     [ ! -f "$PWD/f-auto-empty/secrets/auto-empty.age" ] \
       || fail "auto-empty .age file was created despite empty input"
 
-    # --- 10. explicit --prompt overrides auto-detect even with piped
-    # stdin — must refuse (no controlling tty in the sandbox), not
-    # silently fall through to reading stdin.
+    # --- 10. explicit --prompt with piped stdin must refuse (no tty), not
+    # read stdin.
     mkfixture "$PWD/f-explicit-prompt"
     ( cd "$PWD/f-explicit-prompt" && \
         printf 'ignored-piped-value\n' | ADD_SECRET_TEST_MODE=1 "$tool" explicit-prompt --prompt ) \
@@ -247,11 +212,9 @@ NIXFILE
     [ ! -f "$PWD/f-explicit-prompt/secrets/explicit-prompt.age" ] \
       || fail "--prompt override was ignored — .age file created from piped stdin"
 
-    # --- 10b. prompt remains visible on the controlling tty --------------
-    # Regression: bare `exec 3</dev/tty 2>/dev/null` permanently redirected
-    # stderr inside read_value's command-substitution subshell, swallowing
-    # both prompts and making the command look hung. `script` supplies a
-    # real PTY and the two confirmation lines complete the prompt flow.
+    # --- 10b. prompts stay visible on the controlling tty ---------------
+    # `script` supplies a real PTY. A bare `exec 3</dev/tty 2>/dev/null` in
+    # read_value's subshell would swallow both prompts.
     mkfixture "$PWD/f-prompt-tty"
     # Absolute path taken before the subshell's `cd`: the redirect below is
     # expanded after it, when $PWD is already the fixture.
@@ -269,8 +232,7 @@ NIXFILE
     [ -f "$PWD/f-prompt-tty/secrets/prompt-tty.age" ] \
       || fail "prompt mode did not write the .age file"
 
-    # --- 11. a host file with its own marker keeps its declarations -----
-    # (example-server shape): --host example-server writes there, never into
+    # --- 11. --host example-server writes into that host file, never into
     # the workstation profile.
     mkfixture "$PWD/f-host" host
     ( cd "$PWD/f-host" && \
@@ -295,9 +257,9 @@ NIXFILE
       || fail "missing-marker refusal left secrets/lost.age behind"
 
     # --- 13. --from-clipboard on X11 (no Wayland) ------------------------
-    # A real Xvfb + real xclip as clipboard owner. The fixture's first
-    # master pubkey is swapped for a key generated here so the .age can
-    # be decrypted and the stored value compared byte-for-byte.
+    # A real Xvfb with xclip as clipboard owner. The fixture's first master
+    # pubkey is swapped for a key generated here, so the stored value can be
+    # decrypted and compared.
     mkdir -p "$PWD/xdg"
     Xvfb :99 -nolisten tcp -nolisten unix >xvfb.log 2>&1 &
     xvfb_pid=$!

@@ -118,13 +118,9 @@ sys.exit(0 if "watchdog.sh:1:" in oai.search_config("WEDGE_THRESHOLD") else 1)
 PY
 rm config/watchdog.sh
 
-# --- tool output is budgeted so a long conversation stays inside the
-# model's context: one result is capped, and its tail says how much was
-# left out and what to do; once the retained results exceed the budget
-# the oldest give way to a stub naming the call, the newest stay whole
-# and the model's own turns are untouched; a reply cut off by the context
-# limit (empty, finish_reason "length") is said so on both streams, and
-# the run exits 2 rather than 0 with nothing to show.
+# --- tool output is budgeted: one result is capped with a tail saying what
+# was left out; past the budget the oldest become stubs naming the call. A
+# reply cut off by the context limit is reported on both streams and exits 2.
 seq -f 'filler line %g: the quick brown fox jumps over the lazy dog, again and again' 1 600 > config/big.nix
 rm -f budget_port budget.log
 python3 @budgetStub@ budget_port "$PWD/budget.log" &
@@ -275,11 +271,10 @@ MODE_MODEL=/nonexistent/model.gguf mode "anything" > nomodel.out 2>&1 && fail "a
 [ -e mode/system/a.timer ] && [ -e mode/system/b.service ] && [ -e mode/user/d.service ] \
   || { cat nomodel.out; fail "units stopped for a model that could not load were not restarted"; }
 
-# --- the model unit starts but never answers: the wait gives up, and
-# what gave way comes back. The unit is still running and holding the
-# reservation whose marker keeps those units from starting, so it must be
-# stopped first; otherwise their `systemctl start` returns 0 having done
-# nothing, and the record of them is wiped.
+# --- the model unit starts but never answers: the wait gives up and what
+# gave way comes back. The unit is stopped first: its reservation marker
+# keeps those units from starting, and their `systemctl start` would return
+# 0 having done nothing.
 reset_units
 FAKE_NEVER_HEALTHY=1 MODE_READY=2 mode up > notready.out 2>&1 && fail "a model that never became ready did not fail"
 grep -q 'did not become ready' notready.out || { cat notready.out; fail "the wait did not report giving up"; }
@@ -425,11 +420,9 @@ MODE_MODEL="$PWD/model-00001-of-00001.gguf" mode up > mixed.out 2>&1 || { cat mi
 grep -q '28 GiB of other programs. idle memory will move to swap' mixed.out || { cat mixed.out; fail "the message does not say how much really moves with zram in the mix"; }
 MODE_MODEL="$PWD/model-00001-of-00001.gguf" mode down > /dev/null 2>&1 || fail "down after a load that relied on zram and the swap file failed"
 
-# --- two models: the small one by default, the coder on demand. The
-# table the module exports: the small model keeps today's unit,
-# reservation and marker; the coder has its own, and a model in parts.
-# Keys sorted, as builtins.toJSON writes them (so the coder comes first).
-# Plenty of memory, so only the switching matters here.
+# --- two models: the small one by default, the coder on demand, in the
+# table format the module exports. Keys sorted as builtins.toJSON writes
+# them, so the coder comes first. Plenty of memory: only switching matters.
 echo "MemAvailable:   99999999 kB" > meminfo
 truncate -s 1M small.gguf coder-00001-of-00002.gguf coder-00002-of-00002.gguf
 jq -n -S --arg d "$PWD" '{
@@ -549,12 +542,10 @@ mv coder-away.gguf coder-00001-of-00002.gguf
 two down > /dev/null 2>&1 || fail "down after the failed switch failed"
 
 # --- the deployed units, read at eval time: each model unit names the
-# other in Conflicts= and in After= (Conflicts= alone orders nothing, so
-# a by-hand `systemctl --user start` of the other unit could run both
-# servers at once; with the ordering, systemd.unit(5): stop jobs are
-# ordered before start jobs), so systemd itself never holds both loaded;
-# and the gated units (one user drop-in, one system unit) refuse to
-# start while either model's marker stands.
+# other in Conflicts= and After= (Conflicts= alone orders nothing, so a
+# by-hand start of the other could run both servers; with After=, stop jobs
+# run before start jobs), and the gated units refuse to start while either
+# model's marker stands.
 small_conflicts=@small@
 coder_conflicts=@coder@
 case " $small_conflicts " in *" offline-ai-llm-coder.service "*) ;; *) fail "the small model's unit does not conflict with the coder's: '$small_conflicts'" ;; esac

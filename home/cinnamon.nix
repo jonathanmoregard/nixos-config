@@ -18,13 +18,12 @@ in
     gnome-screenshot
   ];
 
-  # The dconf cursor-theme below only reaches Cinnamon's own pointer. Apps
-  # that load cursors through libXcursor (kitty's I-beam, Chrome) read
-  # Xcursor.theme / XCURSOR_THEME and otherwise fall back to X's tiny core
-  # font glyphs. This exports the theme to them via ~/.Xresources, the
-  # session env and ~/.icons/default. gtk stays off so the dconf
-  # cursor-size, which Muffin multiplies by the UI scale, is untouched;
-  # hosts with UI scaling raise the size (hosts/tuxedo).
+  # The dconf cursor-theme reaches only Cinnamon's own pointer. libXcursor
+  # apps (kitty's I-beam, Chrome) read Xcursor.theme / XCURSOR_THEME and
+  # otherwise fall back to X's core glyphs, so the theme is exported via
+  # ~/.Xresources, the session env and ~/.icons/default. gtk stays off so the
+  # dconf cursor-size, which Muffin multiplies by the UI scale, is untouched;
+  # scaled hosts raise the size (hosts/tuxedo).
   home.pointerCursor = {
     enable = true;
     package = pkgs.bibata-cursors;
@@ -33,24 +32,19 @@ in
     x11.enable = true;
   };
 
-  # Notification sound
   home.file.".local/share/sounds/tink.oga".source = ../assets/sounds/tink.oga;
 
-  # Nemo (GTK) sidebar bookmarks. Format: one URI per line, optional
-  # display name after a space. Nemo reads ~/.config/gtk-3.0/bookmarks
-  # and renders each entry in the file-manager left pane.
+  # Nemo's sidebar bookmarks: one URI per line, optional name after a space.
   home.file.".config/gtk-3.0/bookmarks".text = ''
     file:///home/jonathan/Downloads
     file:///home/jonathan/Dropbox
   '';
 
-  # Install desaturate-all applet from nix store
   home.file.".local/share/cinnamon/applets/desaturate-all@hkoosha" = {
     source = "${desaturateApplet}/desaturate-all@hkoosha/files/desaturate-all@hkoosha";
     recursive = true;
   };
 
-  # KeePassXC autostart
   home.file.".config/autostart/org.keepassxc.KeePassXC.desktop".text = ''
     [Desktop Entry]
     Type=Application
@@ -62,10 +56,8 @@ in
 
   # Beeper's autostart entry is in home/beeper.nix, beside its launcher.
 
-  # CopyQ clipboard manager autostart — without a clipboard manager,
-  # gnome-screenshot --clipboard (Print / Shift+Print bindings below)
-  # writes to the X11 CLIPBOARD selection but the data dies when
-  # gnome-screenshot exits since no app holds the selection.
+  # Without a clipboard manager, gnome-screenshot --clipboard's data dies when
+  # it exits, since nothing holds the CLIPBOARD selection.
   home.file.".config/autostart/copyq.desktop".text = ''
     [Desktop Entry]
     Type=Application
@@ -75,7 +67,6 @@ in
     X-GNOME-Autostart-enabled=true
   '';
 
-  # Dropbox autostart
   home.file.".config/autostart/dropbox.desktop".text = ''
     [Desktop Entry]
     Type=Application
@@ -114,7 +105,6 @@ in
   });
 
   dconf.settings = {
-    # --- Cinnamon shell ---
     "org/cinnamon" = {
       alttab-switcher-delay = 100;
       enabled-applets = [
@@ -152,7 +142,6 @@ in
       picture-options = "zoom";
     };
 
-    # --- Cinnamon desktop ---
     "org/cinnamon/desktop/interface" = {
       gtk-theme = "Mint-Y-Dark-Red";
       icon-theme = "Mint-Y-Red";
@@ -197,14 +186,13 @@ in
       tile-maximize = true;
     };
 
-    # --- Cinnamon desktop peripherals ---
     "org/cinnamon/desktop/peripherals/keyboard" = {
       delay = lib.gvariant.mkUint32 500;
       repeat-interval = lib.gvariant.mkUint32 30;
     };
 
     "org/cinnamon/desktop/peripherals/touchpad" = {
-      two-finger-scrolling-enabled = true; # key name fix — "scroll-enabled" was silently ignored
+      two-finger-scrolling-enabled = true; # "scroll-enabled" is silently ignored
       natural-scroll = true;
       tap-to-click = true;
       tap-and-drag = true;
@@ -214,7 +202,6 @@ in
       send-events = "enabled";
     };
 
-    # --- Touchpad gestures ---
     "org/cinnamon/gestures" = {
       swipe-down-2 = "PUSH_TILE_DOWN::end";
       swipe-down-3 = "TOGGLE_OVERVIEW::end";
@@ -231,13 +218,11 @@ in
       tap-3 = "MEDIA_PLAY_PAUSE::end";
     };
 
-    # --- Default apps ---
     "org/cinnamon/desktop/default-applications/terminal" = {
       exec = "kitty";
       exec-arg = "-e"; # kitty supports "-e CMD ARGS..." for Nemo "Open in Terminal"
     };
 
-    # --- Night-light ---
     "org/cinnamon/settings-daemon/plugins/color" = {
       night-light-enabled = true;
       night-light-temperature = lib.gvariant.mkUint32 2400;
@@ -246,7 +231,6 @@ in
       night-light-longitude = 18.03;
     };
 
-    # --- Power ---
     "org/cinnamon/settings-daemon/plugins/power" = {
       # lid-close-{ac,battery}-action: owned by home/lid-guard.nix.
       sleep-display-ac = 1800;
@@ -263,13 +247,9 @@ in
 
     # Keybinding for desaturate-all is in the applet config (Super+G)
 
-    # --- Screenshot keybindings ---
-    # Print          → fullscreen to clipboard (gnome-screenshot --clipboard)
-    # Shift+Print    → region select to clipboard (gnome-screenshot --area --clipboard)
-    # CopyQ holds CLIPBOARD after gnome-screenshot exits (see autostart above).
-    # The default media-keys screenshot bindings save to ~/Pictures by default
-    # (no clipboard) — clear them so they don't double-fire alongside the
-    # custom bindings below.
+    # Print: fullscreen to clipboard; Shift+Print: region to clipboard (CopyQ
+    # keeps the selection alive). The default media-keys bindings save to
+    # ~/Pictures, so they are cleared to avoid firing twice.
     "org/cinnamon/desktop/keybindings/media-keys" = {
       screenshot = [ ];
       area-screenshot = [ ];
@@ -295,7 +275,6 @@ in
       command = "${pkgs.gnome-screenshot}/bin/gnome-screenshot --area --clipboard";
     };
 
-    # --- GNOME / GTK settings ---
     "org/gnome/desktop/interface" = {
       gtk-theme = "Mint-Y-Dark-Red";
       icon-theme = "Mint-Y-Red";
@@ -339,7 +318,6 @@ in
       delay = lib.gvariant.mkUint32 500;
     };
 
-    # --- Nemo ---
     "org/nemo/preferences" = {
       show-hidden-files = true;
       enable-delete = true;
@@ -351,7 +329,6 @@ in
     };
   };
 
-  # XDG MIME defaults (matches Mint)
   xdg.mimeApps = {
     enable = true;
     defaultApplications = {

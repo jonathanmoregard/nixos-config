@@ -1,57 +1,25 @@
 { pkgs, venv, src }:
-# research-agent-mcp wrapper.
+# research-agent-mcp: the wrapper Claude Code spawns as a stdio MCP server;
+# ~/.claude.json and the managed MCP policy name it by store path
+# (modules/nixos/claude-mcp-servers.nix). The injection-scanner honeypot needs
+# ANTHROPIC_API_KEY and OPENAI_API_KEY at startup, or its smoke fails closed
+# and the server exits; the in-VM agent needs a Claude Code OAuth token.
 #
-# Claude Code spawns `research-agent-mcp` as a stdio MCP subprocess
-# (configured in ~/.claude.json). The MCP server has two key dependencies
-# at startup:
-#
-#  1. The injection-scanner L3 honeypot calls Anthropic + OpenAI on every
-#     scan. Without ANTHROPIC_API_KEY / OPENAI_API_KEY in the spawn env,
-#     smoke fails closed and the server exits before binding stdio.
-#  2. The research agent itself (inside the microvm) needs a Claude Code
-#     OAuth token to drive the headless `claude` CLI. Its search, shopping
-#     and trademark API keys are NOT read here: research-broker
-#     (modules/nixos/research-broker.nix) holds them host-side, and the
-#     MCP server registers each run on the broker's admin socket. Only
-#     EXA_API_KEY stays, for the host-side fast path (depth=fast).
-#
-# The MCP server's secret loader prefers env vars before falling back to
-# the GNOME keyring (see `_SECRET_ENV` in mcp_server/server.py). On NixOS
-# the keyring isn't the source of truth — agenix is — so we always
-# populate via env to keep behaviour fully declarative.
-#
-# Claude Code's `env` block in ~/.claude.json takes literal values, not
-# file paths. The shell wrapper deliberately never reads the secrets: it
-# execs the packaged environment's Python on a generated bootstrap with only
-# non-secret configuration. The bootstrap first makes the final Python process
-# non-dumpable, then reads the agenix files and runs the server module in
-# process. This ordering keeps the five values out of the shell
-# environment and blocks same-UID reads through /proc before a value is
-# present in memory. The bootstrap also strips them from Python subprocess
-# environments, because execve would otherwise reset dumpability in each
-# child and recreate the leak there.
-#
-# Post-microvm migration: the SSH transport reads `RESEARCH_SSH_KEY`
-# (default: agenix-decrypted host-to-VM private key path). The MCP
-# server's `_ssh_settings()` reads it lazily at call time so we just
-# export it here.
-#
-# ~/.claude.json and the managed MCP policy name this wrapper by its store
-# path (modules/nixos/claude-mcp-servers.nix), not by a PATH lookup.
+# The shell wrapper never reads a secret. It execs a Python bootstrap that makes
+# itself non-dumpable, loads the agenix files into env (which the server's
+# loader prefers over the keyring), runs the server in process, and strips the
+# secrets from the env of subprocess.Popen children.
 let
-  # Lakera Guard tuned-policy pointer, single-sourced in home/lakera.nix.
   lakera = import ../home/lakera.nix;
-  # Model Armor endpoint ids, single-sourced in home/model-armor.nix.
   modelArmor = import ../home/model-armor.nix;
 
-  # Raw-value agenix files: each contains only the value, with no `NAME=`
-  # prefix. Keep the environment-name -> decrypt-path relationship here so
-  # the generated bootstrap and wrapper cannot drift apart.
+  # Raw-value agenix files (no `NAME=` prefix), mapped here so the bootstrap and
+  # the wrapper cannot drift apart.
   secretPaths = {
     ANTHROPIC_API_KEY = "/run/agenix/anthropic-api-key";
     OPENAI_API_KEY = "/run/agenix/openai-api-key";
-    # injection-scanner L2 (Lakera Guard) is fail-closed — without this the
-    # scanner rejects every report. This must be a real key.
+    # injection-scanner L2 (Lakera Guard) fails closed: without a real key the
+    # scanner rejects every report.
     LAKERA_API_KEY = "/run/agenix/lakera-api-key";
     # Host-side Exa fast path (depth=fast) only; the in-VM search goes
     # through research-broker, which reads its own copy.
@@ -96,9 +64,8 @@ let
         return result
 
 
-    # Same-UID processes may normally read /proc/<pid>/environ. Disable that
-    # access before loading any secret. This must happen in the final Python
-    # process because execve resets PR_SET_DUMPABLE to 1 for a normal binary.
+    # Same-UID processes can read /proc/<pid>/environ. Disable that before
+    # loading any secret, in the final process: execve resets PR_SET_DUMPABLE.
     set_result = prctl(PR_SET_DUMPABLE, 0, "PR_SET_DUMPABLE")
     if set_result != 0:
         print(
@@ -121,9 +88,8 @@ let
     secrets = {}
     for name, path in secret_paths.items():
         try:
-            # Command substitution removed every trailing newline in the old
-            # shell wrapper. Preserve that behavior, including accepting a
-            # deliberately empty placeholder as a configured empty value.
+            # Strip trailing newlines as shell command substitution does; an
+            # empty placeholder counts as a configured empty value.
             secrets[name] = os.fsdecode(Path(path).read_bytes()).rstrip("\n")
         except OSError as error:
             print(
@@ -136,19 +102,16 @@ let
     os.environ.update(secrets)
     secrets.clear()
 
-    # execve resets dumpability, so a subprocess that inherited os.environ
-    # would recreate the same /proc leak in (for example) the server's git and
-    # ssh children. Make Python's subprocess boundary copy the requested
-    # environment and remove only these five secret variables. The server
-    # already sends agent-side credentials to ssh over stdin, not its env.
+    # execve resets dumpability, so a child inheriting os.environ (the server's
+    # git and ssh) would recreate the /proc leak. Popen gets the requested env
+    # minus these secrets; agent-side credentials go to ssh over stdin.
     original_popen = subprocess.Popen
 
 
     class SecretStrippingPopen(original_popen):
         def __init__(self, *args, **kwargs):
-            # `env` is Popen's eleventh positional parameter. Support both
-            # spellings so a future caller cannot bypass the boundary merely
-            # by passing an otherwise equivalent positional argument.
+            # `env` is Popen's eleventh positional parameter; handle both
+            # spellings so a positional caller cannot bypass the boundary.
             env_position = 10
             requested_env = (
                 args[env_position]

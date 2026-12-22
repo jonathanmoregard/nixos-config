@@ -1,22 +1,9 @@
-# auphonic-cli: official Auphonic command-line client.
+# auphonic-cli: the official Auphonic client, used by tts-tool's `--enhance` to
+# remove breaths and mouth noise from voice samples before Fish Audio's
+# voices.create.
 #
-# Used by tts-tool's `--enhance` flag to send recorded voice samples
-# through Auphonic's breath / mouth-noise removal before they hit Fish
-# Audio's voices.create. Auphonic has a dedicated --debreath-amount
-# flag and was chosen over Adobe Podcast Enhance v2 for this preprocess
-# step because Adobe's general denoise underperforms on breaths per
-# practitioner reviews.
-#
-# Why fetchurl + a single binary instead of buildGoModule: upstream
-# ships v1.1.3 as a pre-built static Go binary with no public source
-# tarball (the install script downloads exactly this tarball). Pin
-# version + SRI hash; bump on release. No automation today — the
-# enhance pipeline tolerates a missing binary by falling back to raw.
-#
-# Pinned to linux/amd64 because dellan is x86_64 and the upstream
-# release artifacts don't include arm64-linux yet for the version this
-# project pins. Meta.platforms reflects the actual artifact, not Auphonic
-# CLI's general support matrix.
+# fetchurl, not buildGoModule: upstream ships only a prebuilt static binary.
+# linux/amd64 only, the one artifact pinned here.
 final: prev:
 let
   pname = "auphonic-cli";

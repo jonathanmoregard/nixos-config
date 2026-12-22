@@ -1,12 +1,9 @@
 { config, lib, pkgs, ... }:
 # Builds each microVM's store disk on the host before the VM starts, for every
-# declarative VM whose guest points `microvm.storeDisk` under `dir`.
-#
-# microvm.nix builds that image as a derivation with allowSubstitutes = false,
-# so no machine ever downloads it, yet the runner put it in the host closure
-# and every cachix push uploaded it (1-1.6 GB per VM per guest change). As
-# root-owned state here it is in no closure. Not under /var/lib/microvms/<vm>:
-# that directory is writable by the microvm user qemu runs as.
+# declarative VM whose guest points `microvm.storeDisk` under `dir`. As
+# root-owned state, not a derivation, the image is in no closure, so cachix
+# pushes do not upload it (1-1.6 GB per guest change). Not under
+# /var/lib/microvms/<vm>: the microvm user qemu runs as can write there.
 let
   dir = "/var/lib/microvm-store-disks";
   unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
@@ -76,7 +73,7 @@ in
             summary = "store disk of MicroVM '${name}' did not build, so the VM is down; likely disk space under ${dir}";
           })
         ];
-        # 40-55 s on a loaded host; the oneshot default is 90 s.
+        # 40-55 s on a loaded host; oneshot has no start timeout by default.
         TimeoutStartSec = "15min";
       };
     }) runtimeVms;

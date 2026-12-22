@@ -13,12 +13,8 @@ clone_if_missing() {
   fi
 }
 
-# router-agent lives outside ~/Repos because router-services.nix
-# configures the systemd units' WorkingDirectory to
-# %h/.local/share/router-agent (uv-managed venv lands alongside).
-# uv will bootstrap the venv on first `uv run`; if resolution fails
-# the unit goes into Restart=on-failure (journal-visible, not
-# silent).
+# router-services.nix sets the units' WorkingDirectory here; uv creates the
+# venv beside it on first run.
 clone_if_missing router-agent "$HOME/.local/share/router-agent"
 
 clone_if_missing autodoro "$HOME/Repos/autodoro"

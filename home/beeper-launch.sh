@@ -1,12 +1,9 @@
-# beeper — start Beeper's self-updating AppImage, from the menu and at login.
-#
-# Beeper ships its AppImage without the type-2 magic bytes ('AI' 0x02 at
-# offset 8), so neither the binfmt handler nor appimage-run
-# (modules/nixos/laptop.nix) takes it. The image's own runtime still mounts
-# it; what the app then lacks is the libraries an FHS system has, and nix-ld
-# loads those from NIX_LD_LIBRARY_PATH. Exported here, the extra libraries
-# reach Beeper's process tree only, which includes the restart Beeper does
-# itself after a self-update.
+# beeper: starts Beeper's self-updating AppImage, from the menu and at login.
+# The image lacks the type-2 magic bytes ('AI' 0x02 at offset 8), so neither the
+# binfmt handler nor appimage-run (modules/nixos/laptop.nix) takes it. Its own
+# runtime still mounts it, and nix-ld supplies the FHS libraries from
+# NIX_LD_LIBRARY_PATH, exported here so they reach only Beeper's process tree,
+# including its own restart after a self-update.
 
 img="$HOME/@image@"
 icon="$HOME/@icon@"

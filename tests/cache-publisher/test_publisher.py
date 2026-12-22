@@ -67,7 +67,7 @@ class World:
         # Make evaluation report a drvPath that is really a nix flag, as a
         # hostile flake can: `--version` is accepted, exits 0 and prints
         # non-JSON. `unexpected`/`unexpected_for` raise something that is
-        # neither Retry nor Skip, which used to escape run() entirely.
+        # neither Retry nor Skip.
         self.drv_flag = False
         self.unexpected = None
         self.unexpected_for = None
@@ -146,14 +146,10 @@ class World:
                                    "outs": o} for a, o in self.packages.items()})
         if args[0] == "derivation":
             assert args[2:4] == ["--store", "/eval"], args
-            # Real `nix derivation show` (json version 4, the pinned Nix)
-            # keys the graph by BASENAME and reports outputs.<n>.path as a
-            # basename too — verified against nix 2.34.9. Reproducing that
-            # exactly is load-bearing: a stub that hands back absolute paths
-            # lets an absolute-path lookup pass here and skip every candidate
-            # in production. The graph includes the derivation asked about, so
-            # the candidate's own drv is present with the outputs IT declares,
-            # which is what binds a pushed path to the audited recipe.
+            # Keyed by basename, with outputs.<n>.path a basename too, as real
+            # `nix derivation show` does: absolute paths here would hide a lookup
+            # that matches nothing in production. The candidate's own drv lists
+            # the outputs it declares, which binds a pushed path to the recipe.
             g = dict(self.graph)
             for a, evaluated in self.packages.items():
                 real = self.drv_outs.get(a, evaluated)
@@ -226,13 +222,11 @@ class Case(unittest.TestCase):
     def log(self):
         return "\n".join(self.logs)
 
-    # ── happy path ──────────────────────────────────────────────────────────
     def test_public_repo_pushes_built_output_only(self):
         self.run_once()
         self.assertEqual(self.w.pushed, [[OUT]])
         self.assertEqual(self.pending(), [])
         self.assertEqual(len(self.done()), 1)
-        # every nix eval/fetch targets the github ref, never a local checkout
         refs = [a for c in self.w.nix_calls for a in c if a.startswith("github:") or "#" in a]
         self.assertTrue(refs and all(r.startswith(f"github:me/tool/{SHA}") for r in refs), refs)
 
@@ -243,7 +237,6 @@ class Case(unittest.TestCase):
         self.assertEqual(len(self.w.gh_calls), calls)
         self.assertEqual(len(self.w.pushed), 1)
 
-    # ── visibility ──────────────────────────────────────────────────────────
     def test_private_repo_404_never_pushes(self):
         self.w.repos["me/tool"] = "private"
         self.run_once()
@@ -252,10 +245,9 @@ class Case(unittest.TestCase):
         self.assertEqual(self.w.nix_calls, [])  # nothing private is even fetched
 
     def test_200_but_private_or_internal_never_pushes(self):
-        # A distinct sha per visibility, because the first iteration retires
-        # its sha into `done` and `run` drops a later entry for a done sha —
-        # with one sha the second case silently never ran, and deleting the
-        # `visibility == "public"` check kept the whole suite green.
+        # A distinct sha per visibility: the first iteration retires its sha
+        # into `done`, and `run` drops a later entry for a done sha, so with one
+        # sha the second case would never run.
         for sha, v in ((SHA, "private200"), (SHA2, "internal")):
             self.w.commits.add(f"me/tool@{sha}")
             self.w.repos["me/tool"] = v
@@ -303,7 +295,6 @@ class Case(unittest.TestCase):
         self.assertEqual(st["next"], int(self.w.t) + 900)
         self.assertEqual(self.w.pushed, [])
 
-    # ── lock audit ──────────────────────────────────────────────────────────
     def test_private_github_lock_input_skips(self):
         self.w.meta["locks"] = lock(nixpkgs=NIXPKGS, secret={"type": "github", "owner": "me", "repo": "kestrel", "rev": SHA2})
         self.w.repos["me/kestrel"] = "private"
@@ -335,7 +326,7 @@ class Case(unittest.TestCase):
         self.assertEqual(self.w.pushed, [])
 
     def test_github_tarball_input_skips(self):
-        # Round-4 review: would bypass the pre-upload rev re-check
+        # Would bypass the pre-upload rev re-check.
         self.w.meta["locks"] = lock(nixpkgs=NIXPKGS, x={
             "type": "tarball", "url": "https://github.com/NixOS/nixpkgs/archive/" + NIXPKGS_REV + ".tar.gz"})
         self.run_once()
@@ -381,15 +372,9 @@ class Case(unittest.TestCase):
         self.assertEqual(len(self.pending()), 1)
 
     def test_rate_limited_archive_fetch_retries_not_retires(self):
-        """A 403 from inside nix must not retire the sha permanently.
-
-        Verbatim stderr shape from nix 2.34.9 for a `github:` input (measured:
-        the status arrives inside a "Failed to open archive" wrapper, and the
-        "unable to download" prefix is what classifies it). GitHub answers
-        anonymous rate limiting with 403, not 429, and the hourly scan enqueues
-        hundreds of commits, so this is the path a busy queue actually takes.
-        If it ever classified as Skip, `done` would be written and the repo
-        would never be reconsidered."""
+        """nix wraps the status in "Failed to open archive", and the "unable to
+        download" prefix is what classifies it. GitHub answers anonymous rate
+        limiting with 403, not 429."""
         self.w.nix_fail = (
             "error: Failed to open archive (Source threw exception: error: unable to download "
             "'https://github.com/me/tool/archive/333333333333.tar.gz': HTTP error 403\n\n"
@@ -400,21 +385,15 @@ class Case(unittest.TestCase):
         self.assertEqual(self.done(), [])
 
     def test_git_repository_fetch_failure_retries_not_retires(self):
-        """A failed git fetch of a lock input must not retire the sha either.
-
-        Measured shape for a `git+https` input: nix reports "Failed to fetch
-        git repository" and the HTTP status never appears, so none of the
-        status-based needles can catch it. Same class as the 404 above — a
-        network-shaped failure is a "not now", not a verdict about the repo."""
+        """For a `git+https` input nix reports "Failed to fetch git repository"
+        without any HTTP status, so no status-based needle can catch it."""
         self.w.nix_fail = "error: Failed to fetch git repository 'https://github.com/me/tool'"
         self.run_once()
         self.assertEqual(self.w.pushed, [])
         self.assertEqual(len(self.pending()), 1)
         self.assertEqual(self.done(), [])
 
-    # ── selection + closure audit ───────────────────────────────────────────
     def test_tiny_closure_not_pushed(self):
-        # only upstream bytes beyond a tiny output: nothing worth pushing
         self.w.closure = {OUT: {"narSize": 4096}, GLIBC: {"narSize": 30 * MiB}}
         self.run_once()
         self.assertEqual(self.w.pushed, [])
@@ -444,13 +423,10 @@ class Case(unittest.TestCase):
         self.run_once()
         self.assertEqual(self.w.pushed, [])
 
-    # ── output paths are bound to the audited derivation ────────────────────
-    # `candidates` reads drvPath and outPath out of the flake, and a flake can
-    # state them independently: a hand-written attrset may pair a harmless
-    # derivation's drvPath with any string as its outPath, which pure
-    # evaluation accepts (a literal instantiates nothing). Auditing the
-    # harmless graph then says nothing about the path being uploaded, so the
-    # paths that decide the upload come from the derivation itself.
+    # A flake can pair a harmless derivation's drvPath with any string as its
+    # outPath (a literal instantiates nothing), so auditing that graph says
+    # nothing about the uploaded path: the paths that decide the upload come
+    # from the derivation itself.
     def test_output_path_not_declared_by_candidate_drv_never_pushes(self):
         self.w.drv_outs["default"] = [OUT]          # what the recipe builds
         self.w.packages = {"default": [PRIV]}       # what the flake claims
@@ -477,12 +453,8 @@ class Case(unittest.TestCase):
         self.run_once()
         self.assertEqual(self.w.pushed, [[OUT, DEP]])
 
-    # ── local availability is not a verdict ─────────────────────────────────
-    # Nothing built locally yet is a "not yet", not a "no": the hook enqueues
-    # on push, which routinely happens before the build finishes. Retiring the
-    # commit there would discard every later entry for that sha (`done` is
-    # checked before the spool entry becomes pending), suppressing the upload
-    # permanently.
+    # Not built yet is "not yet", not "no": the hook enqueues on push, usually
+    # before the build finishes, and a retired sha drops every later entry for it.
     def test_unbuilt_commit_is_not_retired(self):
         self.w.local = {}
         self.run_once()
@@ -500,8 +472,8 @@ class Case(unittest.TestCase):
         self.assertEqual(self.w.pushed, [[OUT]])
 
     def test_unbuilt_commit_reenqueued_after_build_publishes(self):
-        # The reviewer's reproduction: process unbuilt, build it, enqueue the
-        # same sha again (hook push or hourly scan).
+        # Process unbuilt, build it, enqueue the same sha again (hook push or
+        # hourly scan).
         built = dict(self.w.local)
         self.w.local = {}
         self.run_once()
@@ -511,7 +483,6 @@ class Case(unittest.TestCase):
         self.assertEqual(self.w.pushed, [[OUT]])
 
     def test_unbuilt_commit_eventually_expires(self):
-        # Bounded: an entry that never gets built must not be retried forever.
         self.w.local = {}
         self.run_once()
         self.w.t += 49 * 3600
@@ -522,13 +493,12 @@ class Case(unittest.TestCase):
 
     def test_partially_built_multi_output_pushes_and_stays_queued(self):
         # One output built, one not. The built one goes, and the commit must
-        # NOT be retired, or the second output is lost for good.
+        # not be retired, or the second output is lost for good.
         self.w.packages = {"default": [OUT, DEP]}
         self.run_once()
         self.assertEqual(self.w.pushed, [[OUT]])
         self.assertEqual(len(self.pending()), 1)
         self.assertEqual(self.done(), [])
-        # now the second output appears
         self.w.local[DEP] = {"ultimate": True, "ca": None, "narSize": 3 * MiB,
                              "deriver": OUT + ".drv"}
         self.w.t += 4000
@@ -536,11 +506,10 @@ class Case(unittest.TestCase):
         self.assertEqual(self.w.pushed[-1], [OUT, DEP])
         self.assertEqual(self.pending(), [])
 
-    # ── a single entry cannot wedge the queue ───────────────────────────────
     def test_drv_path_that_is_a_nix_flag_is_skipped(self):
         # `nix derivation show --store /eval --version` exits 0 and prints
-        # non-JSON, which crashed the run. Entries are processed in sorted
-        # order, so one such entry starved every entry after it, every run.
+        # non-JSON. Entries run in sorted order, so a crash on one would starve
+        # every entry after it, every run.
         self.w.packages = {"default": [OUT]}
         self.w.drv_flag = True
         self.run_once()
@@ -561,8 +530,7 @@ class Case(unittest.TestCase):
         self.assertEqual(len(self.done()), 1)
 
     def test_one_poison_entry_does_not_starve_later_entries(self):
-        # '0bad' sorts before 'me', which is the starvation order that made
-        # this fatal rather than merely noisy.
+        # '0bad' sorts before 'me', so a crash on it would starve me/tool.
         self.w.repos["0bad/repo"] = "public"
         self.w.commits.add(f"0bad/repo@{SHA}")
         self.w.unexpected_for = "0bad/repo"
@@ -574,14 +542,13 @@ class Case(unittest.TestCase):
     def test_small_built_output_with_unbuilt_sibling_stays_queued(self):
         # One output built but below the threshold, one not built at all. The
         # sibling can take the total over the threshold once it exists, so
-        # this is not a verdict — `size < min_nar` must not retire it.
+        # `size < min_nar` must not retire it.
         self.w.packages = {"default": [OUT, DEP]}
         self.w.closure = {OUT: {"narSize": 4096}, GLIBC: {"narSize": 30 * MiB}}
         self.run_once()
         self.assertEqual(self.w.pushed, [])
         self.assertEqual(len(self.pending()), 1)
         self.assertEqual(self.done(), [])
-        # the sibling is built, and now the pair is worth pushing
         self.w.local[DEP] = {"ultimate": True, "ca": None, "narSize": 40 * MiB,
                              "deriver": OUT + ".drv"}
         self.w.closure = {OUT: {"narSize": 4096}, DEP: {"narSize": 40 * MiB}}
@@ -590,7 +557,6 @@ class Case(unittest.TestCase):
         self.assertEqual(self.w.pushed, [[OUT, DEP]])
         self.assertEqual(self.pending(), [])
 
-    # ── rate limiting is bounded like every other retry ─────────────────────
     def test_rate_limited_entry_expires_instead_of_blocking_forever(self):
         self.w.rate_limited = True
         self.run_once()
@@ -608,7 +574,6 @@ class Case(unittest.TestCase):
         st = read_state(os.path.join(self.cfg["state"], "pending", self.pending()[0]))
         self.assertEqual(st["tries"], 1)
 
-    # ── the preliminary input answers survive a run ─────────────────────────
     def test_input_answers_are_reused_by_the_next_run(self):
         self.w.commits.add(f"me/tool@{SHA2}")
         self.run_once()
@@ -661,8 +626,8 @@ class Case(unittest.TestCase):
         self.assertEqual(self.w.pushed, [[OUT]])
 
     def test_fod_with_public_looking_url_but_private_hash_never_pushes(self):
-        # Review finding: an allowlisted URL is not proof. The hash matches
-        # private bytes in the local store; anonymously the URL can't produce it.
+        # An allowlisted URL is not proof: the hash matches private bytes in the
+        # local store, which the URL cannot produce anonymously.
         self.add_fod(url="https://registry.npmjs.org/looks-public.tgz")
         self.w.unfetchable.add("vendored.drv")
         self.run_once()
@@ -723,15 +688,11 @@ class Case(unittest.TestCase):
         self.assertIn("stopped being public before upload", self.log())
 
     def test_input_cache_not_used_for_final_recheck(self):
-        # The first entry warms the preliminary cache, which now persists
-        # across runs. The pre-upload recheck must still ask GitHub, so a lock
-        # input that has since gone private stops the upload.
-        #
-        # Stated as a flat visibility rather than a ["public", "private"]
-        # sequence on purpose: the sequence form consumes one element per
-        # repo_public call, so it silently re-aimed at a different call when
-        # the number of preliminary calls changed, and the test passed while
-        # asserting nothing. A flat value holds however many calls are made.
+        # The first entry warms the preliminary cache, which persists across
+        # runs; the pre-upload recheck must still ask GitHub.
+        # A flat visibility, not a ["public", "private"] sequence: a sequence is
+        # consumed one element per repo_public call, so it re-aims whenever the
+        # number of preliminary calls changes.
         self.run_once()
         self.w.commits.add(f"me/tool@{SHA2}")
         self.w.repos["NixOS/nixpkgs"] = "private"
@@ -746,7 +707,6 @@ class Case(unittest.TestCase):
         self.assertEqual(self.w.pushed, [])
         self.assertEqual(len(self.done()), 1)
 
-    # ── spool hygiene ───────────────────────────────────────────────────────
     def test_malformed_entries_dropped(self):
         for bad in ["me/tool", f"me/tool {SHA} extra", f"../x {SHA}", "me/tool; rm -rf / " + SHA, f"me/tool {SHA[:39]}"]:
             self.enqueue(bad)
@@ -758,10 +718,10 @@ class Case(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("nix"), "needs a real nix")
 class RealNixEval(unittest.TestCase):
-    """Round-3 review: in plain pure eval, `fetchTree { type = "path"; narHash }`
-    copies a host store path into the fresh store, so a public flake could
-    smuggle private bytes into the "anonymous" evaluation. The publisher's
-    NIX_CONFIG_FRESH (restrict-eval + allowed-uris) must refuse it."""
+    """In plain pure eval, `fetchTree { type = "path"; narHash }` copies a host
+    store path into the fresh store, so a public flake could smuggle private
+    bytes into the anonymous evaluation. NIX_CONFIG_FRESH (restrict-eval +
+    allowed-uris) must refuse it."""
 
     def probe(self, nix_config):
         with tempfile.TemporaryDirectory() as d:
@@ -790,14 +750,13 @@ class RealNixEval(unittest.TestCase):
         self.assertIn("access to URI", p.stderr)
 
     def test_candidates_expression_accepts_unrelated_drv_and_out(self):
-        """Why Publisher.drv_outputs exists. Under the publisher's own
-        fresh-store config, a derivation-shaped attrset can pair one
-        derivation's drvPath with any string as its outPath: the expression
-        reads two independent attributes, and a literal instantiates nothing.
-        So `outs` carries no provenance and must never decide an upload.
+        """Why Publisher.drv_outputs exists: under the publisher's fresh-store
+        config, a derivation-shaped attrset can pair one derivation's drvPath
+        with any string as its outPath, so `outs` carries no provenance and must
+        never decide an upload.
 
-        If this starts failing, Nix began enforcing the binding itself and the
-        guard can be revisited — it is not a regression in the publisher."""
+        If this starts failing, Nix enforces the binding itself and the guard
+        can be revisited."""
         attrs = ('{ evil = { type = "derivation"; '
                  'drvPath = "/nix/store/00000000000000000000000000000001-harmless.drv"; '
                  'outputs = [ "out" ]; '
@@ -817,12 +776,10 @@ class RealNixEval(unittest.TestCase):
 @unittest.skipUnless(shutil.which("nix"), "needs a real nix")
 class RealNixDrvOutputs(unittest.TestCase):
     """`drv_outputs` parses `nix derivation show`, whose shape only real Nix
-    can settle. The pinned 2.34.9 (json version 4) keys the graph by BASENAME
-    and reports `outputs.<n>.path` as a basename, while `drvPath` from
-    evaluation is absolute. An absolute-only lookup therefore matches nothing,
-    skips every candidate and retires the commit: publication silently off,
-    and no stub notices, because the stub's fidelity is the only thing under
-    test there. Hence this runs against the real thing."""
+    can settle: the graph is keyed by basename and `outputs.<n>.path` is a
+    basename, while evaluation's `drvPath` is absolute. An absolute-only lookup
+    would match nothing and silently turn publication off, which no stub can
+    catch."""
 
     def run_nix(self, env, args):
         p = subprocess.run(["nix", "--extra-experimental-features", "nix-command flakes", *args],
@@ -848,9 +805,9 @@ class RealNixDrvOutputs(unittest.TestCase):
                 "eval", "--impure", "--store", store, "--json", "--expr",
                 f'map (o: (builtins.getAttr o {probe}).outPath) [ "out" "lib" ]']))
 
-            # `drv_outputs` itself runs under exactly what World.nix sets in
-            # production — NIX_CONFIG_FRESH, with restrict-eval and pure-eval.
-            # Reading a .drv needs no evaluation, so it must work there.
+            # `drv_outputs` runs under what World.nix sets in production
+            # (NIX_CONFIG_FRESH, with restrict-eval and pure-eval); reading a
+            # .drv needs no evaluation.
             prod = dict(os.environ, NIX_CONFIG=cp.NIX_CONFIG_FRESH, HOME=d)
 
             class W:

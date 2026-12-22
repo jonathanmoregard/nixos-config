@@ -1,24 +1,11 @@
-# vm-camera-relay: v4l2loopback ↔ gst v4l2sink producer survival.
+# vm-camera-relay: a v4l2-relayd producer survives a consumer attaching.
 #
-# Reproduces (and guards against) the IPU6 webcam relay death: with
-# v4l2loopback's default of 2 write buffers per device, GStreamer
-# v4l2sink's buffer pool has zero headroom. While no consumer is
-# attached the loopback recycles producer buffers instantly, but the
-# moment a consumer attaches and holds buffers for reading,
-# videoconvert's next allocation from the pool fails → "Internal data
-# stream error" → v4l2-relayd exits 0 silently → systemd restart-loops
-# it, dying ~2 frames after every re-attach. On dellan: camera shows
-# 1-2 s of video then "camera not found" in every Google Meet call
-# (relay observed at restart counter 480). Fix + full post-mortem:
-# modules/nixos/v4l2loopback-buffers.nix (imported below — the exact
-# module prod imports via laptop.nix).
-#
-# The bug needs NO camera hardware: any v4l2-relayd producer with a
-# videoconvert stage hits it. This lane runs the real prod machinery —
-# the v4l2-relayd binary, the nixpkgs service module, v4l2loopback-ctl
-# device creation — with videotestsrc standing in for icamerasrc, then
-# attaches a consumer the way Chrome does and asserts the producer
-# SURVIVES. Red without v4l2loopback-buffers.nix; green with it.
+# With v4l2loopback's default of 2 write buffers per device, v4l2sink's pool has
+# no headroom: once a consumer holds buffers, videoconvert's next allocation
+# fails, the relay exits 0 and systemd restart-loops it. The fix is
+# modules/nixos/v4l2loopback-buffers.nix, imported below as production does.
+# No camera is needed: videotestsrc stands in for icamerasrc, and a consumer
+# attaches the way Chrome does. Red without that module, green with it.
 #
 # Run: nix build .#checks.x86_64-linux.vm-camera-relay -L
 { pkgs, inputs }:
@@ -31,15 +18,10 @@
         enable = true;
         cardLabel = "Test Relay Camera";
         input.pipeline = "videotestsrc";
-        # NV12 mirrors the prod ipu6ep instance (nixpkgs ipu6.nix sets
-        # input.format = "NV12"). The format mismatch vs the YUY2 output
-        # makes the service module insert `videoconvert ! queue` before
-        # v4l2sink — REQUIRED to trigger the bug: videoconvert is the
-        # element that allocates from v4l2sink's proposed buffer pool
-        # and dies when the pool has no headroom. With YUY2-in (no
-        # conversion) v4l2sink copies in its own render path, which
-        # BLOCKS on DQBUF instead of failing, and the lane
-        # false-passes (verified empirically via GST_DEBUG).
+        # NV12, as the production ipu6ep instance: the mismatch with the YUY2
+        # output makes the module insert `videoconvert ! queue`, and videoconvert
+        # is what allocates from v4l2sink's pool. With YUY2 in, v4l2sink copies
+        # and blocks on DQBUF instead of failing, and the lane falsely passes.
         input.format = "NV12";
       };
       environment.systemPackages = [ pkgs.v4l-utils ];
@@ -52,11 +34,9 @@
     dev = workstation.succeed("cat /run/v4l2-relayd-test/device").strip()
     print(f"[diag] loopback device: {dev}")
 
-    # The loopback is created with exclusive caps (-x 1): the capture
-    # side only advertises formats once the producer's v4l2sink has
-    # completed STREAMON (splash preroll). Without this gate v4l2-ctl
-    # exits 0 with "unsupported stream type" WITHOUT streaming and the
-    # frame assertions below would be hollow.
+    # The loopback has exclusive caps (-x 1): capture formats appear only once
+    # the producer's v4l2sink is streaming. Before that, v4l2-ctl exits 0
+    # without streaming and the frame assertions would be hollow.
     workstation.wait_until_succeeds(
         f"v4l2-ctl -d {dev} --list-formats 2>&1 | grep -q YUYV", timeout=60
     )
@@ -64,27 +44,23 @@
     pid_before = workstation.succeed(
         "systemctl show -p MainPID --value v4l2-relayd-test.service"
     ).strip()
-    # Baseline, not assumed 0: a benign restart during early startup
-    # (before the format gate passed) must not false-red the lane. The
-    # assertions below check the DELTA across the consumer sessions.
+    # A baseline, not 0: a restart before the format gate passed must not fail
+    # the lane. The assertions check the delta across consumer sessions.
     restarts_before = workstation.succeed(
         "systemctl show -p NRestarts --value v4l2-relayd-test.service"
     ).strip()
 
-    # Attach a consumer exactly like a browser does: open the capture
-    # side and stream frames. This is what flips the producer from
-    # instant buffer recycling to consumer-paced recycling — and, with
-    # only 2 write buffers, kills it ~2 frames in. 90 frames @30fps =
-    # 3s of sustained streaming, well past the failure point.
-    # timeout(1) bounds the hang when the producer dies mid-stream and
-    # the consumer's DQBUF blocks forever.
+    # Attach a consumer as a browser does, which switches the producer to
+    # consumer-paced recycling; 90 frames at 30 fps is well past the failure
+    # point, about 2 frames in. timeout bounds the hang when the producer dies
+    # and the consumer's DQBUF blocks.
     consumer = workstation.execute(
         f"timeout 30 v4l2-ctl -d {dev} --stream-mmap --stream-count=90 "
         "--stream-to=/dev/null 2>&1"
     )
     print(f"[diag] consumer rc={consumer[0]} out={consumer[1]!r}")
 
-    # Diagnostics BEFORE assertions — once one fails the VM is gone.
+    # Diagnostics before assertions: once one fails the VM is gone.
     print("[diag] relay journal:\n" + workstation.succeed(
         "journalctl -u v4l2-relayd-test.service --no-pager | tail -40"
     ))
@@ -107,10 +83,7 @@
         f"consumer dequeued only {frames}/90 frames — producer starved or died "
         f"mid-stream: {consumer[1]!r}"
     )
-    # 2. The producer must survive the consumer attach — same PID, no
-    #    restarts. Without buffer headroom the relay hits "Internal
-    #    data stream error", exits 0 silently ~2 frames after attach,
-    #    and systemd restart-loops it.
+    # 2. The producer survives the attach: no restart, same PID.
     assert restarts == restarts_before, (
         f"v4l2-relayd-test restarted ({restarts_before} -> {restarts}) during "
         "a consumer attach — v4l2sink buffer-pool starvation (v4l2loopback "
@@ -120,9 +93,8 @@
         f"relay main PID changed {pid_before} -> {pid_after} during consumer attach"
     )
 
-    # 3. Detach/re-attach: a second consumer session must work too
-    #    (Meet rejoin path). Guards against wedges that only appear on
-    #    the second open — prod also died 0.3s after consumer DETACH.
+    # 3. A second consumer session works too (rejoining a call): a wedge can
+    #    appear only on the second open or after a detach.
     consumer2 = workstation.execute(
         f"timeout 30 v4l2-ctl -d {dev} --stream-mmap --stream-count=30 "
         "--stream-to=/dev/null 2>&1"

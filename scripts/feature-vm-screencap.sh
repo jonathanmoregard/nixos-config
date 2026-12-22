@@ -8,9 +8,8 @@ if [ ! -S "$sock" ]; then
   echo "[feature-vm-screencap] no QMP socket at $sock — is the VM running?" >&2
   exit 1
 fi
-# QEMU writes the screendump to a path it can access.
-# Drop it next to the socket so the path is already
-# under the launcher's run dir.
+# QEMU writes the screendump itself; next to the socket it lands in the
+# launcher's run dir.
 ppm="$(dirname "$sock")/screenshot.ppm"
 rm -f "$ppm"
 {

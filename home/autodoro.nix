@@ -1,33 +1,14 @@
 { pkgs, lib, ... }:
-# Autodoro pomodoro timer.
-#
-# The script lives in ~/Repos/autodoro and is iterated on outside this
-# flake. The Nix side here owns:
-#
-#   1. the launch *environment* — a wrapper that injects every binary
-#      and GI/pixbuf path the script's bash + python3+gi code needs at
-#      runtime. NixOS has no /bin/bash and no global GI typelib, so
-#      without this wrapper the service either exits 203/EXEC or
-#      crashes inside python with "Namespace Gtk not available" /
-#      "Couldn't recognize the image file format".
-#
-#   2. the *reload trigger* — one entry in the shared pre-push git
-#      hook (home/git-hooks.nix owns the file at
-#      ~/.config/git/hooks/pre-push and dispatches by repo toplevel).
-#      Fires only on `git push` from the autodoro repo and restarts
-#      the service. Replaces the older `.githooks/post-push` flow,
-#      which silently no-op'd: (a) `post-push` is not a real git hook
-#      (git only defines `pre-push`), and (b) the user's global
-#      `core.hooksPath=~/.config/git/hooks` overrode the per-repo
-#      `.githooks/` dir anyway.
+# Autodoro pomodoro timer. The script lives in ~/Repos/autodoro; this module
+# provides its runtime environment (NixOS has no /bin/bash and no global GI
+# typelibs, so without the wrapper the service fails with 203/EXEC or "Namespace
+# Gtk not available") and restarts the service on `git push` from that repo.
 let
   pythonEnv = pkgs.python3.withPackages (ps: with ps; [ pygobject3 ]);
 
-  # Typelibs the script's gi imports actually touch (Gtk 3, Gdk,
-  # GdkPixbuf, GLib via blocker.py + popup.py). Pango/Atk/HarfBuzz
-  # come along because Gtk's typelib references them.
-  # NOTE: must reference `.out` explicitly — several of these pkgs
-  # default to `.bin` and ship typelibs in `.out`.
+  # Typelibs the script's gi imports touch; Pango/Atk/HarfBuzz because Gtk's
+  # typelib references them. `.out` explicitly: several of these default to
+  # `.bin` but ship their typelibs in `.out`.
   giTypelibPath = lib.makeSearchPath "lib/girepository-1.0" [
     pkgs.gtk3.out
     pkgs.gdk-pixbuf.out
@@ -38,14 +19,9 @@ let
     pkgs.gobject-introspection.out
   ];
 
-  # Re-query gdk-pixbuf loaders against the base set + the webp
-  # loader, then point GDK_PIXBUF_MODULE_FILE at the regenerated
-  # cache. blocker.py loads a .webp screen image; without this the
-  # base loader cache (built without webp) would crash with
-  # "Couldn't recognize the image file format".
-  # gdk-pixbuf-query-loaders takes loader .so paths as args — its
-  # GDK_PIXBUF_MODULEDIR env honors only a single directory, so
-  # passing two dirs separated by `:` quietly drops one.
+  # A loader cache with the webp loader added, since blocker.py loads a .webp
+  # image. Loader .so paths go as arguments: GDK_PIXBUF_MODULEDIR honors only
+  # one directory and silently drops a second.
   pixbufModuleFile = pkgs.runCommand "autodoro-gdk-pixbuf-loaders.cache" {
     nativeBuildInputs = [ pkgs.gdk-pixbuf ];
   } (import ../lib/script.nix ./autodoro-gdk-pixbuf-loaders.sh {
@@ -68,9 +44,6 @@ let
     export GDK_PIXBUF_MODULE_FILE="${pixbufModuleFile}"
   '';
 
-  # The actual systemd ExecStart. Sources the env, then execs the
-  # repo script — the script body itself stays in ~/Repos/autodoro
-  # and is reloaded via the pre-push git hook below on `git push`.
   launcher = pkgs.writeShellApplication {
     name = "autodoro";
     inherit runtimeInputs;
@@ -80,10 +53,8 @@ let
     '';
   };
 
-  # Same env+PATH as the launcher, but execs an arbitrary command.
-  # Used by the VM test to run smoke checks (e.g. python3 importing
-  # gi + listing pixbuf loaders) under the exact runtime profile the
-  # service sees.
+  # Same env and PATH as the launcher for any command; the VM test runs its
+  # smoke checks through it.
   envWrapper = pkgs.writeShellApplication {
     name = "autodoro-env";
     inherit runtimeInputs;
@@ -101,9 +72,7 @@ in
       Description = "Autodoro pomodoro timer";
       After = [ "graphical-session.target" ];
       PartOf = [ "graphical-session.target" ];
-      # Cap restarts so a script that segfaults right after a bad
-      # push doesn't wedge the user's session in a tight restart
-      # loop. Next push of a fixed script re-triggers the hook.
+      # Caps a crash loop after a bad push; the next push restarts it.
       StartLimitIntervalSec = 30;
       StartLimitBurst = 5;
     };
@@ -122,12 +91,8 @@ in
     };
   };
 
-  # Register a pre-push dispatch: restart autodoro.service after a
-  # push from ~/Repos/autodoro. The shared hook (see home/git-hooks.nix)
-  # already lives in the user's core.hooksPath and dispatches by repo
-  # toplevel; here we just contribute one entry. Restart is
-  # fire-and-forget under `|| true` so a systemd error never blocks
-  # the push itself.
+  # Restart after a push from ~/Repos/autodoro, via the shared pre-push hook
+  # (home/git-hooks.nix). `|| true` so a systemd error never blocks the push.
   homeGitHooks.prePush = [
     {
       name = "autodoro-reload";

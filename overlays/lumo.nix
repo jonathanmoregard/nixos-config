@@ -1,16 +1,10 @@
-# lumo: Proton's Lumo Desktop, a Tauri shell around lumo.proton.me.
+# lumo: Proton's Lumo Desktop, a Tauri shell around lumo.proton.me. Linux
+# builds ship only as .deb from Proton's download host, so the official .deb is
+# unpacked, autoPatchelf'd against nixpkgs' webkitgtk_4_1 and wrapped for
+# GSettings schemas.
 #
-# Not in nixpkgs. Upstream (github.com/ProtonLumo/lumo-desktop, GPL-3.0)
-# publishes no GitHub releases; Linux builds ship only as .deb/.rpm from
-# Proton's download host (the same URL the AUR lumo-bin package uses).
-# Repackage the official .deb: unpack, autoPatchelf the single binary
-# against nixpkgs' webkitgtk_4_1 stack, wrap for GSettings schemas.
-#
-# libayatana-appindicator is dlopen'd by Tauri's tray code (not a NEEDED
-# entry), so it goes in runtimeDependencies to land on the RPATH.
-#
-# Pin version + hash; bump on release (no automation). The URL embeds
-# the version; Proton offers no stable "latest" .deb URL.
+# libayatana-appindicator is dlopen'd by Tauri's tray code (not NEEDED), so it
+# goes in runtimeDependencies to land on the RPATH.
 final: prev:
 let
   pname = "lumo";

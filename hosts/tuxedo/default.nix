@@ -30,28 +30,20 @@
 
   networking.hostName = "tuxedo";
 
-  # Let TRIM through LUKS. Without it dm-crypt drops every discard
-  # (discard_max_bytes=0 on cryptroot), so weekly fstrim only ever reached
-  # /boot and btrfs could not enable discard=async: the DRAM-less SN7100
-  # saw nearly all 4 TB as live and stalled in garbage collection under
-  # write bursts (100% busy at single-digit MB/s, ~1 GB writeback stuck
-  # for ~18 s, 2026-11-11). Cost: free-block layout is visible on the raw
-  # disk; contents are not.
-  # bypassWorkqueues: standard dm-crypt tuning for fast NVMe — do the
-  # crypto inline instead of queueing every bio through kcryptd /
-  # dmcrypt_write, which showed up in D state during those stalls.
-  # Applied when initrd opens the device, i.e. on the next boot.
+  # Let TRIM through LUKS: dm-crypt otherwise drops every discard, and this
+  # DRAM-less SSD, seeing nearly all of itself as live, stalls in garbage
+  # collection under write bursts. Cost: the free-block layout is visible on the
+  # raw disk. bypassWorkqueues does the crypto inline instead of through kcryptd.
+  # Both take effect on the next boot.
   boot.initrd.luks.devices."cryptroot" = {
     allowDiscards = true;
     bypassWorkqueues = true;
   };
 
-  # Flash the Corne (QMK, ATmega32U4) without sudo. The rules tag the
-  # bootloader devices `uaccess`, so the seat's logged-in user gets an ACL;
-  # no group membership is involved. The toolchain is declared here because
-  # upstream qmk_firmware dropped its shell.nix; the flashing-corne skill
-  # calls qmk (compile) and avrdude (caterina flash) from PATH. nixpkgs' qmk
-  # does not put avrdude on PATH, hence both.
+  # Flash the Corne (QMK) without sudo: the rules tag bootloader devices
+  # `uaccess`, so the seat's user gets an ACL. The toolchain is declared here
+  # because upstream qmk_firmware has no shell.nix; the flashing-corne skill
+  # calls qmk and avrdude from PATH, and nixpkgs' qmk does not provide avrdude.
   hardware.keyboard.qmk.enable = true;
   environment.systemPackages = [
     pkgs.qmk
@@ -62,9 +54,8 @@
   # claude-code-dev-box (public: `gh api /apps/claude-code-dev-box`).
   services.githubAppBroker.appId = 3433130;
 
-  # The install created the agents before uids were pinned, so they took
-  # 1000-1002 and jonathan 1003. Pin those live values rather than rewrite
-  # uids on a running system; nothing depends on the number.
+  # Pinned to the uids the install assigned rather than rewritten on a running
+  # system; nothing depends on the number.
   users.users.jonathan.uid = 1003;
   services.claudeAgentUsers.uidBase = 999;
 
@@ -74,17 +65,11 @@
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINT9HeHhu82OoNsAHe/QAh116pSEANuZUr1h5m8R8kpp jonathan@dellan"
   ];
 
-  # The 15.3" 2560x1600 panel is ~197 DPI. Muffin only does integer scale on
-  # X11 and auto-picks 2x for it (a 1280x800 desktop), where Dellan's
-  # ~162 DPI panel gets 1x. 1x with larger text was tried first and left the
-  # panel, menu and Qt apps too small, so use Muffin's X11 fractional
-  # scaling at 150% instead: toolkits render at 2x and the output is scaled
-  # down through RandR. The scale must be one Muffin offers for this mode;
-  # 1.502347469329834 is its 150% step for 2560x1600. Muffin reads
-  # monitors.xml from XDG_CONFIG_DIRS as the system default; a layout saved
-  # from Display settings (~/.config/cinnamon-monitors.xml) still overrides
-  # it, and layouts with an external monitor attached are not covered by
-  # this entry.
+  # The ~197 DPI panel: Muffin does only integer scale on X11 and picks 2x, so
+  # this uses its X11 fractional scaling at 150% (rendered at 2x, scaled down
+  # through RandR). The scale must be one Muffin offers for this mode:
+  # 1.502347469329834 is its 150% step for 2560x1600. A layout saved from
+  # Display settings overrides this, and external-monitor layouts are not covered.
   environment.etc."xdg/monitors.xml".text = ''
     <monitors version="2">
       <configuration>
@@ -118,9 +103,8 @@
   # libXcursor apps (kitty, Chrome) take Xcursor.size as-is; match the 2x.
   home-manager.users.jonathan.home.pointerCursor.size = 48;
 
-  # agenix-rekey per-host config — see hosts/dellan/default.nix. The host
-  # key was generated on the machine during install; only its public half
-  # is here.
+  # agenix-rekey per-host config, as in hosts/dellan/default.nix. Only the
+  # public half of the host key is here.
   age.rekey.hostPubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO87IyCf5NBoDUYvRmjqmqa4bB02YItZu3RgeJ/JHgyu root@tuxedo";
   age.rekey.localStorageDir = ../../secrets/rekeyed/tuxedo;
 }

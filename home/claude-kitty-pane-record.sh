@@ -10,12 +10,10 @@
         printf '%s' "$input" | jq -r '.transcript_path // empty'
       )
 
-      # Codex exposes no reliable "this is the interactive TUI" hook
-      # variable: CODEX_THREAD_ID is absent from real SessionStart hook
-      # processes, and `codex exec` fires the same event. Walk /proc to
-      # find the owning codex argv and reject every known one-shot or
-      # service subcommand. Unknown positional text remains valid because
-      # a root Codex invocation accepts an arbitrary prompt.
+      # Codex has no reliable "interactive TUI" hook variable (CODEX_THREAD_ID
+      # is absent in real hooks, and `codex exec` fires the same event), so walk
+      # /proc to the owning codex argv and reject known one-shot or service
+      # subcommands. Unknown positional text is a prompt to the root TUI.
       classify_codex_parent() {
         local pid="$PPID" parent comm arg skip image_values index
         local -a args=()
@@ -121,21 +119,18 @@
         --session-id "$session_id" \
         --cwd "$cwd"
 
-      # A restored Codex pane was already bound by the in-pane bootstrap.
-      # Codex 0.146 may emit this hook only after the user's first input;
-      # replacing the same row is harmless, but inserting a recovery draft
-      # at that late point is not. The restore launcher owns delivery.
+      # A restored Codex pane was bound by the in-pane bootstrap, and Codex
+      # may fire this hook only after the user's first input, too late to
+      # insert a draft. The restore launcher owns delivery.
       if [ "$kind" = codex ] && [ -n "${KITTY_RESTORE_BOOTSTRAP:-}" ]; then
         exit 0
       fi
 
-      # Manual recovery-context pickup. Restore puts a private note path
-      # in this pane's environment; SessionStart waits until kitty confirms
-      # this exact numeric window exists, then types one constant draft.
-      # The draft references the env var rather than interpolating the path,
-      # so paths cannot become TUI commands. Every failure is best-effort:
-      # identity recording above remains successful and a pending marker is
-      # retained when the target cannot be proven.
+      # Manual recovery-context pickup: restore puts a private note path in
+      # this pane's env; once kitty confirms this window exists, one constant
+      # draft is typed. It names the env var, not the path, so a path cannot
+      # become a TUI command. Best effort; a pending marker stays when the
+      # target cannot be proven.
       deliver_restore_note() {
         local note="${KITTY_RESTORE_NOTE:-}"
         local sock="${KITTY_LISTEN_ON:-}"

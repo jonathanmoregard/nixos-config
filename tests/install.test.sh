@@ -1,16 +1,7 @@
 #!/usr/bin/env bash
-# tests/install.test.sh — end-to-end test for scripts/install.sh.
-#
-# Runs install.sh against a fake CONFIG_PATH with throwaway SSH keys
-# we own (so we can decrypt + verify content). Stubs sudo via DRY_RUN,
-# injects token values via TEST_PAT (no prompts).
-#
-# Asserts:
-#   - Both .age files (deploy key, webhook secret) materialize at $FAKE/secrets/
-#   - Each ciphertext is > 350 bytes (above empty-plaintext baseline)
-#   - Each decrypts to the expected plaintext
-#   - Phase 3 git commit lands in the fake repo
-#   - Idempotent: second run skips everything
+# End-to-end test for scripts/install.sh: runs it with DRY_RUN against a fake
+# CONFIG_PATH, with throwaway SSH keys so the secrets can be decrypted and
+# checked, and TEST_PAT instead of a prompt.
 #
 # Run via:
 #   nix shell nixpkgs#rage nixpkgs#openssl nixpkgs#jq nixpkgs#gh \
@@ -29,10 +20,6 @@ FAILED=0
 ok()   { echo "  ✓ $*"; PASSED=$((PASSED+1)); }
 nope() { echo "  ✗ $*"; FAILED=$((FAILED+1)); }
 heading() { echo; echo "▸ $*"; }
-
-# -------------------------------------------------------------------------
-# Setup: throwaway SSH keys + fake CONFIG_PATH
-# -------------------------------------------------------------------------
 
 heading "Setup"
 
@@ -83,10 +70,6 @@ git -C "$FAKE" -c user.name=test -c user.email=test@test add -A
 git -C "$FAKE" -c user.name=test -c user.email=test@test commit -qm "init"
 ok "Fake CONFIG_PATH at $FAKE (branch: main)"
 
-# -------------------------------------------------------------------------
-# Run install.sh with DRY_RUN + injected PAT
-# -------------------------------------------------------------------------
-
 heading "Run install.sh with DRY_RUN=1"
 
 EXPECTED_PAT="ghp_DUMMY_TEST_PAT_VALUE_FOR_TESTING"
@@ -103,10 +86,6 @@ else
   exit 1
 fi
 
-# -------------------------------------------------------------------------
-# Assertion: both .age files exist
-# -------------------------------------------------------------------------
-
 heading "Both .age files present"
 
 for name in deploy-ssh-key github-webhook-secret; do
@@ -117,10 +96,6 @@ for name in deploy-ssh-key github-webhook-secret; do
     nope "$name.age MISSING"
   fi
 done
-
-# -------------------------------------------------------------------------
-# Assertion: each ciphertext > 350 bytes
-# -------------------------------------------------------------------------
 
 heading "Ciphertext sizes above empty-baseline (>350)"
 
@@ -134,19 +109,15 @@ for name in deploy-ssh-key github-webhook-secret; do
   fi
 done
 
-# -------------------------------------------------------------------------
-# Assertion: decrypt and verify plaintext content
-# -------------------------------------------------------------------------
-
 heading "Decrypted plaintext matches expectations"
 
 decrypt() {
   rage -d -i "$TESTDIR/k1" "$1"
 }
 
-# The rulesets PAT is a one-shot bootstrap credential: Phase 7 uses it and
-# unsets it. It must never be written to disk, encrypted or not — a stored
-# full-`repo` PAT decrypted on every boot with no reader is pure exposure.
+# The rulesets PAT is one-shot: Phase 7 uses it and unsets it. It must never
+# be written to disk, encrypted or not: a stored full-repo PAT decrypted on
+# every boot with no reader is pure exposure.
 if [ -e "$FAKE/secrets/gh-janitor-token.age" ]; then
   nope "install.sh stored the rulesets PAT as secrets/gh-janitor-token.age"
 else
@@ -173,10 +144,6 @@ else
   nope "deploy-ssh-key isn't a recognizable SSH key: ${actual_sshkey:0:60}..."
 fi
 
-# -------------------------------------------------------------------------
-# Assertion: Phase 3 commit landed
-# -------------------------------------------------------------------------
-
 heading "Phase 3 git commit"
 
 last_commit_msg=$(git -C "$FAKE" log -1 --format=%s)
@@ -185,10 +152,6 @@ if [[ "$last_commit_msg" =~ "encrypt CI/CD secrets" ]]; then
 else
   nope "Expected install commit not found. Last commit: $last_commit_msg"
 fi
-
-# -------------------------------------------------------------------------
-# Idempotence: re-run should be a no-op (skip all secret phases)
-# -------------------------------------------------------------------------
 
 heading "Idempotence: second run is a no-op"
 
@@ -202,17 +165,12 @@ else
   tail -20 "$TESTDIR/install2.log" | sed 's/^/    /'
 fi
 
-# All three "already exists; skipping" should appear
 skip_count=$(grep -c "already exists; skipping" "$TESTDIR/install2.log")
 if [ "$skip_count" -ge 2 ]; then
   ok "Both secret phases skipped as expected (skip count: $skip_count)"
 else
   nope "Expected >=2 skip messages, got $skip_count"
 fi
-
-# -------------------------------------------------------------------------
-# Summary
-# -------------------------------------------------------------------------
 
 echo
 echo "Passed: $PASSED"

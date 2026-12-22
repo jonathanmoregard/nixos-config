@@ -16,22 +16,18 @@ mkdir -p "$HOME"
 git config --global user.email "harness@example.invalid"
 git config --global user.name "harness"
 git config --global init.defaultBranch main
-# Model production, not a permissive sandbox. home/jonathan.nix sets this,
-# and it is precisely what broke the sweep once (#184): every
-# `git -C <bare-repo>` call returns "cannot use bare repository" and the
-# fail-closed predicates turn the whole run into a silent no-op. Without
-# this line the harness passes against a bare anchor that cannot work on
-# the real host — a green gate over a broken workflow.
+# Model production: home/jonathan.nix sets safe.bareRepository explicit,
+# under which `git -C <bare-repo>` fails and the fail-closed predicates turn
+# the whole run into a silent no-op.
 git config --global safe.bareRepository explicit
 
 OLD=$(date -d "10 days ago" +%Y-%m-%dT%H:%M:%S)
 NEW=$(date -d "1 day ago" +%Y-%m-%dT%H:%M:%S)
 
 # --- fixture: bare repo + registered worktrees, real layout ---------
-# The bare repo stays — it is still the shared object store on the real
-# host. What changed is the ANCHOR: every command addresses the `main`
-# worktree instead of the bare directory, because safe.bareRepository
-# above forbids discovering the latter. Same refs, same worktree list.
+# The bare repo is the shared object store, but every command addresses the
+# `main` worktree as anchor, since safe.bareRepository forbids discovering
+# the bare directory.
 mkfixture() {
   local root="$1"
   local bare="$root/nixos-config"
@@ -44,10 +40,8 @@ mkfixture() {
   git -C "$root/seed" commit -qm init
   git clone -q --bare "$root/seed" "$bare"
   mkdir -p "$wts"
-  # Bootstrap only. Creating the first worktree is the one operation with
-  # no anchor to use yet, and naming GIT_DIR explicitly is exactly the
-  # escape hatch `explicit` is defined around. Everything after this goes
-  # through $anchor.
+  # Bootstrap only: creating the first worktree has no anchor yet, and naming
+  # GIT_DIR explicitly is what `explicit` allows.
   GIT_DIR="$bare" git worktree add -q "$anchor" main
 
   mkwt() {  # <name> <commit-date>
@@ -161,10 +155,8 @@ chmod +x bin/gh
 # Run 1: gh healthy — mixed keep/delete decisions
 # =====================================================================
 mkfixture "$PWD/fix1"
-# Single-repo mode gets the ANCHOR, not the bare dir: under
-# safe.bareRepository the sweeper cannot operate on the latter at all.
-# The script documents this input as "a bare repo, or the main checkout's
-# toplevel"; on this host only the second half is reachable.
+# Single-repo mode gets the anchor, not the bare dir, which
+# safe.bareRepository makes unusable.
 export FIXTURE_ANCHOR="$PWD/fix1/nixos-config-worktrees/main"
 WTS1="$PWD/fix1/nixos-config-worktrees"
 
@@ -203,7 +195,7 @@ done
 grep -qF "local edit must survive" "$WTS1/assume-unchanged/file.txt" \
   || fail "assume-unchanged worktree lost its tracked edit"
 
-# 3. live cwd → kept, logged (the incident-class predicate)
+# 3. live cwd → kept, logged
 [ -d "$WTS1/live-cwd" ] || fail "live-cwd worktree was deleted (2026-07-07 incident class)"
 has_branch feat/live-cwd || fail "feat/live-cwd branch was deleted"
 grep -qF "kept worktree $WTS1/live-cwd (branch feat/live-cwd): live" run1.log \
@@ -325,10 +317,8 @@ grep -q "gh auth unavailable.*age-only cleanup remains active" run2.log \
 # =====================================================================
 # Run 3: discovery mode — repos found from the roots, not named
 # =====================================================================
-# Three repos, each a normal checkout OUTSIDE the swept root with its
-# worktrees INSIDE it. That layout is the production one (~/.claude
-# and ~/worktrees) and is what keeps a repo's own checkout safe: it is
-# never a candidate because it never lives under a root.
+# Each repo is a normal checkout outside the swept root with its worktrees
+# inside it, as in production, so a repo's own checkout is never a candidate.
 ROOT3="$PWD/fix3/roots"
 mkdir -p "$ROOT3"
 
@@ -350,13 +340,10 @@ mkwt3() {  # <repo-name> <branch> <worktree-path> <commit-date>
     git -C "$path" commit -qm "work on $branch"
 }
 
-# A standalone CLONE sitting under a root, checked out on a merged,
-# old, clean feature branch. ~/Repos/nixos-config-worktrees holds one
-# of these (scraper-microvm) — discovery resolves it to a repo whose
-# only "worktree" is itself, so without the own-checkout guard the
-# sweep would try to delete a full clone, objects and all. Its own
-# unpushed commits are invisible to `git status`, so this fails closed
-# regardless of the other predicates.
+# A standalone clone under a root, on a merged, old, clean feature branch.
+# Discovery resolves it to a repo whose only worktree is itself, so without
+# the own-checkout guard the sweep would delete a full clone; its unpushed
+# commits are invisible to `git status`.
 mkstandalone3() {  # <path> <branch> <commit-date>
   local path="$1" branch="$2" date="$3" seed="$PWD/fix3/seed-standalone"
   git init -q -b main "$seed"
@@ -423,8 +410,8 @@ if git -C "$PWD/fix3/repoB" show-ref --verify -q refs/heads/feat/b-merged-old
 grep -q -- "--repo jonathanmoregard/dotclaude" gh.log \
   || fail "repoB was not queried with its derived slug"
 
-# 14. each repo's own checkout and default branch are untouched —
-#     repoB's default is master, which the old main-only guard missed
+# 14. each repo's own checkout and default branch are untouched, including
+#     repoB's default, master.
 for r in repoA repoB repoC repoD; do
   [ -d "$PWD/fix3/$r" ] || fail "$r checkout was deleted"
 done

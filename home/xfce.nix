@@ -28,7 +28,6 @@
     X-GNOME-Autostart-enabled=true
   '';
 
-  # Desaturate-all toggle script
   home.file.".local/bin/desaturate-toggle" = {
     executable = true;
     text = ''
@@ -51,7 +50,6 @@
       /home/jonathan/.local/bin/desaturate-toggle
   '';
 
-  # Autostart sxhkd with the XFCE session
   home.file.".config/autostart/sxhkd.desktop".text = ''
     [Desktop Entry]
     Type=Application

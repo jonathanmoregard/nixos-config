@@ -1,89 +1,24 @@
-# claude-egress-observe — phase 1 of 2: OBSERVE the egress of interactive
-# Claude Code sessions. Log, never block.
+# claude-egress-observe: log, never block, the new outbound connections of
+# interactive Claude Code sessions, matched by cgroup (claude-egress.slice):
+# Claude Code shares uid 1000 with the browser, so `meta skuid` cannot tell
+# them apart. Blocking needs an allowlist built from this data first, since an
+# unlisted destination under `drop` hangs to the client's timeout.
+# Test: nix build .#checks.x86_64-linux.vm-claude-egress
 #
-# Spec: ~/.claude/tasks/nixos-config/claude-egress-phase1-spec.md
-# Gate: nix build .#checks.x86_64-linux.vm-claude-egress
+# `socket cgroupv2` takes a path relative to /sys/fs/cgroup and resolves it to
+# an inode when the rule is parsed: a ruleset naming a missing cgroup fails to
+# load, and a recreated slice silently matches nothing. So the table loads
+# without the rule, and claude-egress-bind adds it at runtime and re-checks it
+# on a timer. `level N` matches the ancestor at depth N, so everything below
+# the slice matches, MCP servers included.
 #
-# ── What problem this solves ──────────────────────────────────────────
+# nft `log` is rate-limited printk and can drop lines in a burst: the report is
+# a lower bound on the destinations.
 #
-# CLAUDE.md denies WebFetch / WebSearch / curl / wget at the PERMISSION
-# layer. That is cooperation, not enforcement: a subprocess that opens a
-# raw socket ignores it completely. Claude Code runs as uid 1000, the
-# same uid as the browser and the IDE, so `meta skuid` cannot
-# discriminate — scoping has to be by cgroup.
-#
-# Phase 2 (a separate PR) flips this to `drop` using the allowlist the
-# phase-1 data produces. It deliberately does NOT happen here: nobody
-# knows yet what the six MCP servers actually dial, and a `drop` against
-# a guessed allowlist reproduces the research-agent's 2026-06 incident,
-# where an unlisted destination did not fail — it HUNG to the client
-# timeout, burning whole research budgets on dead waits.
-#
-# ── F1: `socket cgroupv2` binds an INODE at parse time ────────────────
-#
-# nftables 1.1.6 src/datatype.c:1716 cgroupv2_type_parse() does
-#
-#     snprintf(path, sizeof(path), "/sys/fs/cgroup/%s", sym->identifier);
-#     if (stat(path, &st) < 0) return error(...);
-#     ino = st.st_ino;
-#
-# so the rule carries st_ino as a CONSTANT. Three consequences, all
-# verified empirically in the VM harness before this module was written:
-#
-#   1. The path argument is RELATIVE to /sys/fs/cgroup. Passing an
-#      absolute path yields "cgroupv2 path fails: No such file or
-#      directory".
-#   2. A ruleset naming a not-yet-existing cgroup FAILS TO LOAD. That is
-#      why the table below loads with NO cgroup rule in it and the rule
-#      is added at runtime by claude-egress-bind.service — boot can never
-#      fail on an unlaunched slice.
-#   3. A slice destroyed and recreated gets a new inode, and the rule
-#      then matches NOTHING while still looking armed. This is the same
-#      silent-no-op class as PR #184. claude-egress-bind.service therefore
-#      re-checks the binding on a timer and repairs it.
-#
-# Repairing is possible because nft reverse-resolves the stored inode
-# when listing: a live binding prints the cgroup path, a dead one prints
-# a bare integer. Comparing the printed path against the live slice is an
-# exact staleness test that needs no bookkeeping.
-#
-# ── The level index is 5, not 4 ───────────────────────────────────────
-#
-# `socket cgroupv2 level N` matches the socket's cgroup ANCESTOR at depth
-# N (root = 0), so matching the slice matches every descendant — MCP
-# servers are covered without naming a single binary. The naive
-# arithmetic for
-#
-#   /user.slice/user-1000.slice/user@1000.service/claude-egress.slice
-#
-# gives 4, and 4 is WRONG: systemd derives a slice's parent from the
-# dashes in its own name, so claude-egress.slice actually lands under an
-# auto-created claude.slice at
-#
-#   /user.slice/user-1000.slice/user@1000.service/claude.slice/claude-egress.slice
-#
-# which is level 5. A level-4 rule parses fine, loads fine, and matches
-# nothing — verified. Nothing here hardcodes either number: the bind unit
-# DISCOVERS the cgroup with `find` and derives the level from the path it
-# found, so a future rename cannot silently un-arm the control.
-#
-# ── Logging is lossy ──────────────────────────────────────────────────
-#
-# nft `log` rides kernel printk and is net_ratelimit()-ed, so a bursty
-# MCP startup CAN lose lines. `log group` + a userspace collector (ulogd)
-# would be lossless but adds a daemon and a config surface for no phase-1
-# benefit. The accepted consequence: a lost line is a missing allowlist
-# entry and therefore a phase-2 breakage, so treat `claude-egress-report`
-# output as a lower bound on the destination set, never as complete.
-#
-# ── Blast radius ──────────────────────────────────────────────────────
-#
-# This module does NOT touch `networking.firewall` and does NOT set
-# `networking.nftables.enable` (asserted below). It loads a standalone
-# `inet claude_egress` table from its own unit, coexisting with the
-# running iptables backend. Flipping the backend on a host running
-# docker, libvirt/QEMU and tailscale — all of which install their own
-# rules — is risk this change does not need to take.
+# A standalone `inet claude_egress` table beside the iptables backend; it never
+# touches networking.firewall or enables networking.nftables (asserted), since
+# switching the backend on a host running docker, libvirt and tailscale is a
+# risk this module does not take.
 { config, lib, pkgs, ... }:
 
 let
@@ -98,13 +33,9 @@ let
   # survives the reboot between an observation and the report that reads it.
   libDir = "/var/lib/claude-egress";
 
-  # The chain the rule is added to. Deliberately EMPTY of cgroup matches
-  # — see F1 consequence 2 in the header.
-  #
-  # `table` then `delete table` is the idiomatic idempotent preamble: the
-  # bare `table` line creates it when absent so the delete cannot fail,
-  # and the delete guarantees a restart starts from a known-clean chain
-  # instead of stacking duplicates.
+  # Holds no cgroup match: a missing cgroup would fail the load. The bare `table`
+  # line makes the delete unable to fail, and the delete makes a restart start
+  # from a clean chain.
   baseRulesetText = ''
     table inet ${tableName}
     delete table inet ${tableName}
@@ -118,8 +49,7 @@ let
 
   baseRuleset = pkgs.writeText "claude-egress-base.nft" baseRulesetText;
 
-  # The verdict half of the runtime rule. Isolated as its own string so
-  # the phase-1 assertion below can prove it observes and nothing more.
+  # Its own string so the assertion below can check it for `drop`.
   ruleVerdict = ''ct state new counter log prefix "${logPrefix}"'';
 
   bindScript = pkgs.writeShellApplication {
@@ -139,26 +69,11 @@ let
     ${lib.concatMapStrings (h: "  ${lib.escapeShellArg h}\n") cfg.candidateHosts}
     )'';
 
-  # ── Why the resolution table has to ROLL ──────────────────────────────
-  #
-  # Resolving the candidate list only when the report is run is not enough.
-  # api.anthropic.com and the Google/GitHub surfaces are CDN-fronted with
-  # short TTLs, so an address observed on Tuesday may resolve from nothing
-  # by Friday and would be filed as "unmatched" — indistinguishable from a
-  # genuinely unknown destination, which is the one signal this report
-  # exists to surface. Snapshotting the forward resolution on a timer, from
-  # this host and this resolver, keeps a near-in-time answer available for
-  # every observation window. The reporter unions the snapshot with a fresh
-  # resolution so it still works before the timer has ever fired.
-  #
-  # The same short TTLs are why entries have to AGE OUT as well as roll.
-  # An address that belonged to a candidate host in March may belong to
-  # someone else entirely by June; a snapshot row with no expiry would go
-  # on vouching for it, and the new occupant — a genuinely unknown
-  # destination — would be filed as matched and never reach section 2.
-  # Both writer and reader therefore honour resolutionTtlDays: the roll
-  # drops expired rows, and the reporter ignores any that survive in a
-  # file it did not write.
+  # Candidate hosts sit behind CDNs with short TTLs, so an address observed days
+  # ago may no longer resolve to its name and would be filed as unmatched. A
+  # timer snapshots the forward resolution near the observation; the reporter
+  # unions it with a fresh one. Rows expire after resolutionTtlDays in both
+  # writer and reader, since a recycled address would vouch for a new occupant.
   resolveScript = pkgs.writeShellApplication {
     name = "claude-egress-resolve";
     runtimeInputs = with pkgs; [ coreutils gawk getent ];
@@ -173,11 +88,7 @@ let
       # shellcheck disable=SC2064
       trap "rm -f '$tmp'" EXIT
 
-      # Third column: when this pair was observed to be true. Without it a
-      # pair is true forever, and cloud/CDN addresses are recycled to other
-      # operators — so a months-old row keeps filing a NEW occupant of that
-      # address as a known destination, suppressing the unmatched signal in
-      # section 2 of the report, which is the one thing that section is for.
+      # Third column: when the pair was seen, so rows can expire.
       now="$(date +%s)"
       cutoff=$(( now - ${toString cfg.resolutionTtlDays} * 86400 ))
 
@@ -189,32 +100,16 @@ let
       done > "$tmp"
 
       new_count="$(wc -l < "$tmp")"
-      # `if`, not `[ -r … ] && …`: as the last command of a top-level list
-      # under `set -e`, a false test is a non-zero exit status and takes
-      # the whole unit down on the very first run, when the table does not
-      # exist yet.
       old_count=0
       if [ -r "$table" ]; then
         old_count="$(wc -l < "$table")"
       fi
 
-      # Newest first, aged out, de-duplicated, then capped. `sort -u` would
-      # be simpler but would throw away recency, and the cap is what keeps
-      # an ever-rotating CDN from growing this file without bound.
-      #
-      # The dedup key is the ip/name PAIR, not the whole line: with a
-      # timestamp on every row, keying on $0 would make each refresh a new
-      # unique row and the file would grow one copy per pass.
-      #
-      # A row whose third field is missing or non-numeric evaluates to 0
-      # and is dropped, so a legacy two-column file ages out on the first
-      # pass rather than living on as un-expirable rows.
-      #
-      # One awk over both files, deliberately NOT `cat … | awk | head`:
-      # under `set -o pipefail`, `head` closing the pipe early SIGPIPEs its
-      # upstream and the whole pipeline exits 141, which `set -e` then
-      # turns into a failed unit — a bug that only appears once the table
-      # exceeds the cap, i.e. months in, on the busiest host.
+      # Newest first, aged out, deduplicated on the ip/name pair (the whole line
+      # carries a timestamp), then capped so a rotating CDN cannot grow the file
+      # without bound. A missing or non-numeric timestamp reads as 0 and is dropped.
+      # One awk over both files, not cat | awk | head: under pipefail, head closing
+      # early turns the pipeline into exit 141 once the table exceeds the cap.
       touch "$table"
       awk -F'\t' -v max=${toString cfg.resolutionTableMaxEntries} -v cutoff="$cutoff" \
         '$3 + 0 >= cutoff && !seen[$1 FS $2]++ { print; if (++n >= max) exit }' \
@@ -244,27 +139,15 @@ let
       echo "claude-egress-report — window: $since"
       echo
 
-      # ── observed destinations ────────────────────────────────────────
-      # nft log lines are printk records, so they land in the kernel
-      # journal. DST/DPT are the two fields an allowlist needs.
-      #
-      # `_TRANSPORT=kernel`, never `-k`: journalctl(1) says -k "implies -b",
-      # so `journalctl -k --since '-7 days'` silently returns only what
-      # happened since the last boot, with nothing in the output admitting
-      # the window was cut. On this host that was 1349 lines versus 27368
-      # for the same 30-day window. A truncated window here is a phase-2
-      # allowlist with holes in it, which is a hang-to-timeout later.
+      # nft log lines are printk records, in the kernel journal. `_TRANSPORT=kernel`,
+      # not `-k`, which implies -b and silently cuts the window at the last boot.
       observed="$(journalctl _TRANSPORT=kernel --no-pager --since "$since" 2>/dev/null \
         | grep -F ${lib.escapeShellArg logPrefix} \
         | sed -n 's/.*DST=\([0-9a-fA-F.:]*\).*DPT=\([0-9]*\).*/\1 \2/p' \
         | sort | uniq -c | sort -rn || true)"
 
-      # ── forward-resolution join table ────────────────────────────────
-      # Reverse DNS cannot produce an allowlist: api.anthropic.com is
-      # CDN-fronted, PTRs on CloudFront/Fastly ranges are opaque, and
-      # MagicDNS hides names entirely. So resolve a candidate list
-      # FORWARD from this host, with this resolver, near in time to the
-      # observation, and join on the addresses.
+      # Reverse DNS cannot name CDN addresses and MagicDNS hides names, so join on a
+      # forward resolution of the candidate list from this host and resolver.
       declare -A names=()
 
       remember() {
@@ -274,23 +157,16 @@ let
         esac
       }
 
-      # The rolling snapshot first — it holds answers from when the
-      # traffic was actually observed, which is the whole point.
-      #
-      # Expired rows are skipped rather than trusted. The roll normally
-      # removes them, but the reader must not depend on the writer having
-      # run: a resolve unit that has been failing for a month leaves a
-      # table full of pairs that are all quietly out of date, and that is
-      # precisely when joining against them is most wrong.
+      # The snapshot first: it holds answers from when the traffic was seen. Expired
+      # rows are skipped here too, since the roll may not have run.
       snap_used=0
       snap_expired=0
       ttl_cutoff=$(( $(date +%s) - ${toString cfg.resolutionTtlDays} * 86400 ))
       if [ -r "$lib_dir/resolutions.tsv" ]; then
         while IFS=$'\t' read -r ip host ts; do
           [ -n "$ip" ] && [ -n "$host" ] || continue
-          # Non-numeric or absent timestamp counts as expired: a pair that
-          # cannot prove its age is a pair that cannot be trusted to still
-          # be true, and over-reporting section 2 is the safe direction.
+          # A row that cannot prove its age counts as expired; over-reporting section 2
+          # is the safe direction.
           case "''${ts:-}" in
             ""|*[!0-9]*) snap_expired=$((snap_expired + 1)); continue ;;
           esac
@@ -343,11 +219,6 @@ let
       fi
       echo
 
-      # ── health ───────────────────────────────────────────────────────
-      # Not decoration. PR #184 went unnoticed for four hours because the
-      # failure presented as silence; a control that can die quietly must
-      # be able to say it is alive. Everything below is derived
-      # INDEPENDENTLY of the bind unit's own claim wherever possible.
       echo "== 3. health =="
       if [ ! -r "$state_dir/state" ]; then
         echo "  UNKNOWN: no $state_dir/state — has claude-egress-bind.service ever run?"
@@ -390,19 +261,14 @@ let
           echo "  live check:      STALE — recorded cgroup path no longer exists"
         fi
 
-        # `systemctl is-active` prints the state AND exits non-zero for
-        # every state that is not "active", so `|| echo unknown` appends
-        # a second line rather than substituting one. Capture, then
-        # default only when the capture is genuinely empty.
+        # `systemctl is-active` prints the state and exits non-zero for any state but
+        # active, so `|| echo unknown` would add a second line.
         timer_state="$(systemctl is-active claude-egress-bind.timer 2>/dev/null || true)"
         table_state="$(systemctl is-active claude-egress-table.service 2>/dev/null || true)"
         echo "  bind timer:      ''${timer_state:-unknown}"
         echo "  table unit:      ''${table_state:-unknown}"
       fi
 
-      # The join is only as good as the snapshot behind it: an empty or
-      # stale resolution table silently turns every known destination into
-      # an "unmatched" one, which reads as alarming rather than as broken.
       if [ -r "$lib_dir/resolutions.tsv" ]; then
         echo "  resolution snapshot: $(wc -l < "$lib_dir/resolutions.tsv") pairs, last refreshed $(cat "$lib_dir/resolved-at" 2>/dev/null || echo never)"
         echo "                       $snap_used within the ${toString cfg.resolutionTtlDays}-day TTL, $snap_expired aged out and ignored"
@@ -410,21 +276,13 @@ let
         echo "  resolution snapshot: MISSING — section 2 will over-report until claude-egress-resolve.service has run"
       fi
 
-      # How much of the requested window the journal can actually answer
-      # for. The gap between the two is the difference between "no
-      # unknown destinations" and "no records", and a report that cannot
-      # tell those apart is worse than no report. Scoped to the window so
-      # it costs no more than the query above.
-      #
-      # `awk NR==1` without an `exit`, never `head -1`: an early-exiting
-      # reader SIGPIPEs journalctl, and under writeShellApplication's
-      # `set -o pipefail` that exits 141 and kills the script.
+      # How much of the window the journal can answer for: "no unknown destinations"
+      # versus "no records". `awk NR==1` without exit, not `head -1`: an early-exiting
+      # reader SIGPIPEs journalctl into exit 141 under pipefail.
       oldest_kernel="$(journalctl _TRANSPORT=kernel --no-pager -o short-iso \
         --since "$since" 2>/dev/null | awk 'NR == 1 { print $1 }' || true)"
       echo "  kernel journal:  oldest record in window ''${oldest_kernel:-(none readable)}"
 
-      # Reading the ruleset needs CAP_NET_ADMIN; say so rather than
-      # printing a blank section when run unprivileged.
       if rules="$(nft list chain inet ${tableName} ${chainName} 2>/dev/null)"; then
         echo "  live rule:"
         printf '%s\n' "$rules" | sed -n 's/^/    /p'
@@ -497,12 +355,12 @@ in
         "mcp.tavily.com"
         # MCP: injection scanner used by the research-agent wrappers
         "api.lakera.ai"
-        # Model Armor (token exchange via oauth2.googleapis.com, listed below)
+        # Model Armor
         "modelarmor.europe-west4.rep.googleapis.com"
         # MCP: reddit
         "www.reddit.com"
         "oauth.reddit.com"
-        # Google OAuth token exchange (Model Armor, above)
+        # Google OAuth token exchange for Model Armor
         "oauth2.googleapis.com"
         "www.googleapis.com"
         # MCP: ticktick / calendly (aggregator + chief-of-staff surfaces)
@@ -521,9 +379,6 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        # Blast radius, stated as a build-time gate rather than a comment.
-        # Flipping the backend on a host running docker, libvirt and
-        # tailscale is not risk this change takes.
         assertion = !config.networking.nftables.enable;
         message = ''
           services.claudeEgressObserve loads a standalone `inet claude_egress`
@@ -532,9 +387,6 @@ in
         '';
       }
       {
-        # Phase-1 tripwire. The whole point of shipping observation first
-        # is that nobody knows yet what the MCP servers dial; a `drop`
-        # here would reproduce the 2026-06 hang-to-timeout incident.
         assertion =
           !(lib.hasInfix "drop" baseRulesetText) && !(lib.hasInfix "drop" ruleVerdict);
         message = ''
@@ -545,10 +397,9 @@ in
       }
     ];
 
-    # Without linger, user@<uid>.service is destroyed at logout and every
-    # cgroup inode beneath it changes — F1's second half, on a schedule.
-    # mkDefault so this cannot conflict with nixos-auto-deploy.nix, which
-    # already lingers its notify user.
+    # Without linger, user@<uid>.service is destroyed at logout and every cgroup
+    # inode beneath it changes. mkDefault: nixos-auto-deploy.nix lingers its notify
+    # user too.
     users.users.${cfg.user}.linger = lib.mkDefault true;
 
     environment.systemPackages = [ reportScript ];
@@ -569,17 +420,12 @@ in
 
     systemd.services.claude-egress-bind = {
       description = "Bind the claude_egress log rule to ${sliceUnit}'s live cgroup";
-      # wantedBy the table service, the pattern the former
-      # research-agent-egress-init used (`wantedBy = [ … "nftables.service" ]`):
-      # a reload of the table must pull the rule back in rather than
-      # leave the chain empty.
+      # Wanted by the table service, so reloading the table pulls the rule back in.
       wantedBy = [ "multi-user.target" "claude-egress-table.service" ];
       after = [ "claude-egress-table.service" ];
       requires = [ "claude-egress-table.service" ];
-      # PartOf so restarting the table restarts this in the same
-      # transaction — the chain is recreated empty by the table unit, and
-      # without this the rule would simply be gone until the next timer
-      # tick (up to 5 minutes of silent non-observation).
+      # Restarting the table empties the chain, so this restarts in the same
+      # transaction instead of waiting for the next tick.
       partOf = [ "claude-egress-table.service" ];
       environment.CLAUDE_EGRESS_USER = cfg.user;
       serviceConfig = {
@@ -606,12 +452,8 @@ in
       description = "Refresh the claude-egress forward-resolution snapshot";
       wantedBy = [ "timers.target" ];
       timerConfig = {
-        # OnCalendar rather than a monotonic pair, because Persistent=
-        # only has an effect on OnCalendar= and this is a laptop that
-        # suspends: without catch-up, a machine asleep over a boundary
-        # skips the snapshot and the window it covers loses its names.
-        # Same reasoning as the claude-config puller in
-        # modules/nixos/claude-runtime-deploy.nix.
+        # Calendar, not monotonic: it catches up after suspend, and Persistent=
+        # (calendar timers only) catches up on time powered off.
         OnCalendar = "*:0/30";
         Persistent = true;
         AccuracySec = "1min";

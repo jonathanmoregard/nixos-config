@@ -1,42 +1,7 @@
 # local-stt: runtime harness for the router tuxedo deploys
-# (modules/nixos/local-stt.nix), run against two stub whisper servers. No VM,
-# no model, no GPU: the stubs answer like whisper-server does, each with its
-# own text, and record what they were asked.
-#
-# What must hold, whatever the models are:
-#   - English audio is answered by the general model alone;
-#   - audio the general model detects as Swedish is answered by the Swedish
-#     model, with the caller's prompt passed on;
-#   - a caller that says the audio is Swedish goes straight to the Swedish
-#     model, and one that names another language is not re-routed;
-#   - a clip of at most LOCAL_STT_SHORT_SECONDS (14 by default) is answered by
-#     the short-window general model (a second turbo server with a 15-second
-#     encoder window: half the latency, same text); longer clips and audio of
-#     unknown length go to the full-window one, Swedish re-transcription always
-#     uses the full window, and with the short-window model down, or accepting
-#     but not answering within LOCAL_STT_SHORT_TIMEOUT seconds, short clips
-#     fall back to the full-window one;
-#   - with the Swedish model down, Swedish audio still gets the general
-#     model's text; with the general model down, the caller gets a 502, not a
-#     hang or an empty 200;
-#   - the detected language is the most probable candidate, wherever it
-#     sits in whisper-server's list;
-#   - with LOCAL_STT_LANGUAGES=sv:no:is,en (Swedish, two look-alikes,
-#     English), only Swedish or English is chosen: a clip
-#     whisper hears as Portuguese but finds Swedish likelier than English goes
-#     to the Swedish model; one it finds English likelier is transcribed again
-#     by turbo as English; one naming neither goes to the first listed,
-#     Swedish; one heard as Icelandic (a look-alike listed for Swedish)
-#     goes to the Swedish model even with English likelier than Swedish
-#     itself. Unset, any detected language stands;
-#   - text whisper-server split mid-word across segments comes back whole;
-#   - the model list and a request without audio are answered like the
-#     OpenAI API would;
-#   - GET or POST /v1/prepare (the record-start ping) answers 204, holds the
-#     performance power profile once at a time through powerprofilesctl and
-#     leaves ai-throttle's foreground hint; a transcription takes the same
-#     hold; without powerprofilesctl the hint is still left and 204 still
-#     answered.
+# (modules/nixos/local-stt.nix), run against stub whisper servers. No VM,
+# model or GPU: each stub answers like whisper-server with its own text and
+# records what it was asked. The assertions are in local-stt-check.sh.
 #
 # Run: nix build .#checks.x86_64-linux.local-stt -L
 { pkgs, routerCommand }:

@@ -1,18 +1,10 @@
 """The `upstream` node of vm-research-egress: "the internet", hermetically.
 
 One HTTPS listener on :443 (a test-CA leaf with every lane name as a SAN)
-serves stub APIs and pages by Host header:
-
-  api.exa.ai          search JSON whose result URLs are shop.test articles
-  shop.test           articles with outlinks, a store page for browse
-                      sessions
-  canary.test         anything (the lane asserts no request ever reaches it)
-  api.anthropic.com   200 for the jail's TLS probe
-
-Every request is logged as one JSON line to /var/log/upstream/requests.jsonl
-(client address, host, method, path, and a digest of any Authorization or
-x-api-key header), so the lane can prove which host was reached from where
-and with which credential. No real external service is ever contacted.
+serves stub APIs and pages by Host header. Every request is logged as one
+JSON line to /var/log/upstream/requests.jsonl (client address, host, method,
+path, and a digest of any Authorization or x-api-key header), so the lane
+can prove which host was reached from where and with which credential.
 """
 from __future__ import annotations
 

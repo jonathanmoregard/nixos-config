@@ -1,35 +1,21 @@
 { config, pkgs, ... }:
-# research-broker: the host-side, credential-injecting egress broker for
-# the research agent (research-agent docs/egress-broker.md).
-#
-# The research VM holds no third-party API key. Every keyed API call (Exa,
-# Tavily, eBay, Tradera, EUIPO) and every scraper call goes through this
-# host process, which injects the key or the scraper bearer itself and
-# gates model-authored URLs against a per-run ledger.
+# research-broker: the host-side egress broker for the research agent
+# (research-agent docs/egress-broker.md). The research VM holds no third-party
+# key: every keyed API call and every scraper call goes through this process,
+# which injects the key or scraper bearer and gates model-authored URLs against
+# a per-run ledger.
 #
 #   research VM ──10.0.2.2:8124 (SLIRP = host 127.0.0.1)──▶ research-broker.socket
 #   host MCP server (jonathan) ──/run/research-broker/admin.sock──▶ research-broker-admin.socket
-#   research-broker.service ──▶ api.exa.ai, api.tavily.com, api.ebay.com, …
-#                           ──▶ 127.0.0.1:8123 (scraper microvm hostfwd)
+#   research-broker.service ──▶ keyed APIs, 127.0.0.1:8123 (scraper microvm hostfwd)
 #
-# Interface contract with the research-agent repo (broker/server.py):
-#   - two inherited sockets, told apart by $LISTEN_FDNAMES: `vm` (TCP
-#     127.0.0.1:8124, every route needs a per-run bearer token) and `admin`
-#     (unix socket, 0600 jonathan: only the host MCP server and root can
-#     register runs);
-#   - keys arrive as files in $CREDENTIALS_DIRECTORY, one per agenix secret
-#     below, under the secret's own name. Never env, never argv, never the
-#     store: PID 1 reads /run/agenix/* as root at start;
-#   - code is the pinned research-agent source the MCP wrapper is built
-#     from (pkgs.research-agent-mcp.src), bind-mounted read-only at
-#     /run/rb/{broker,scraper}. Only those two dirs, never the rest of it;
-#   - the scraper bearer is re-read from /var/lib/scraper-bearer/token per
-#     request (readable under ProtectSystem=strict).
-#
-# Lifecycle: the code is an immutable store path, so a pin bump changes
-# this unit and the switch restarts it, like every other input. A restart
-# fails runs in flight closed (their per-run tokens die with the process);
-# the MCP registers the next call afresh. No reload, no state directory.
+# Contract with research-agent's broker/server.py: two inherited sockets named
+# by $LISTEN_FDNAMES, `vm` (every route needs a per-run bearer) and `admin`
+# (0600 jonathan: only the host MCP and root register runs); keys as files in
+# $CREDENTIALS_DIRECTORY under the secret's name, never env, argv or the store;
+# code bind-mounted read-only at /run/rb/{broker,scraper}; the scraper bearer
+# re-read from /var/lib/scraper-bearer/token per request. A restart fails
+# in-flight runs closed (their tokens die with the process).
 let
   src = pkgs.research-agent-mcp.src;
 
@@ -37,9 +23,8 @@ let
   # TLS fingerprints). Same package the research VM already ships.
   python = pkgs.python3.withPackages (ps: [ ps.curl-cffi ]);
 
-  # The keyed APIs the broker owns. Reused agenix secrets; no new ones.
-  # exa-api-key stays jonathan-owned for the MCP's host-side fast path
-  # (depth=fast); LoadCredential reads every file as root regardless.
+  # exa-api-key stays jonathan-owned for the MCP's host-side fast path;
+  # LoadCredential reads every file as root regardless.
   credentials = [
     "exa-api-key"
     "tavily-api-key"
@@ -84,10 +69,9 @@ in
     # of the socket that shares its name.
     requires = [ "research-broker.socket" "research-broker-admin.socket" ];
     after = [ "research-broker.socket" "research-broker-admin.socket" ];
-    # A new source restarts the broker on switch. Key rotation: LoadCredential
-    # copies the secrets once, at start, from /run/agenix/<name>, a path that
-    # never changes; each secret's encrypted store file does change on a
-    # rekey, so naming it here restarts the broker with the new keys.
+    # Key rotation: LoadCredential copies each secret once, at start, from
+    # /run/agenix/<name>, a path that never changes. The encrypted store file
+    # changes on a rekey, so it is the trigger.
     restartTriggers = [ src ] ++ map (name: "${config.age.secrets.${name}.file}") credentials;
     serviceConfig = {
       Sockets = [ "research-broker.socket" "research-broker-admin.socket" ];

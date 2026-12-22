@@ -91,9 +91,7 @@ EOF
     # Happy path without --owner: export prefixes, CRLF, quoted values, trailing
     # spaces and an unquoted trailing comment parse as shell syntax while the
     # personal installation remains selected. KEY_PATH and TOKEN_ROOT are
-    # inert, even with a `$` in them: the key is the broker's, not the
-    # wrapper's. Caller policy args become the rest of the header, and the
-    # caller's stdin is the relay's stdin.
+    # inert, even with a `$` in them: the key is the broker's, not the wrapper's.
     home_dir=$(make_home success)
     write_shell_syntax_config "$home_dir"
     capture="$PWD/capture"

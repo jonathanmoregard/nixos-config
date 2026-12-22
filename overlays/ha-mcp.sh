@@ -14,7 +14,7 @@ export ENABLE_BETA_FEATURES=false ENABLE_CODE_MODE=false \
 # Stdio mode otherwise spawns a localhost settings web server
 # that outlives the session. Tools are configured here instead.
 export HA_MCP_DISABLE_SETTINGS_UI=1
-# The version is pinned above; no PyPI polling.
+# The version is pinned in the overlay; no PyPI polling.
 export HA_MCP_DISABLE_UPDATE_CHECK=1 FASTMCP_CHECK_FOR_UPDATES=off
 # HA is upgraded through the smarthome repo, never from HA itself.
 export DISABLED_TOOLS=ha_manage_updates

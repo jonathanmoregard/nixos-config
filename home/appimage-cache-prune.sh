@@ -1,18 +1,11 @@
-# appimage-cache-prune — remove the appimage-run extractions that a newer
-# version of the same app has replaced.
+# Removes appimage-run extractions that a newer version of the same app replaced.
+# appimage-run unpacks every AppImage into $XDG_CACHE_HOME/appimage-run/<sha256>
+# and never removes one, so each self-update strands a full extraction.
 #
-# appimage-run unpacks every AppImage it runs into
-# $XDG_CACHE_HOME/appimage-run/<sha256 of the file> and never removes one.
-# Wispr Flow replaces its AppImage on every self-update, so each update
-# strands a full extraction (~0.5 GB). (Beeper's launcher, home/beeper.nix,
-# runs its image without appimage-run, so it leaves nothing here.)
-#
-# Extractions of one app share the name of the .desktop entry at their root.
-# unsquashfs keeps file times from the image, so that entry's mtime is the
-# build time and orders an app's versions. For each app the newest
-# extraction is kept. An older one is removed unless a live process still
-# maps a file from it. An extraction with no root .desktop entry yet (one
-# still being unpacked) is never touched.
+# An app's extractions share the name of the .desktop entry at their root, and
+# unsquashfs keeps the image's file times, so that entry's mtime orders versions.
+# The newest is kept, and an older one while a live process maps a file from it.
+# One with no root .desktop entry yet is still unpacking and is never touched.
 
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/appimage-run"
 [ -d "$cache" ] || exit 0

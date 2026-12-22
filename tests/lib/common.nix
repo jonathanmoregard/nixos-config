@@ -1,32 +1,20 @@
-# Shared scaffolding for the per-feature checks
-# (tests/base.nix, tests/desktop.nix, tests/keyring.nix, tests/kitty.nix,
-# tests/claude-pane.nix).
+# Shared builders for the per-feature VM checks:
+#   mkTest         full primary-host import (HM, autoLogin, everything), for
+#                  lanes that exercise the integrated graphical stack.
+#   mkMinimalTest  base profile + extraModules; no HM, no autoLogin.
+#   mkFeatureTest  base profile + extraModules + a per-test HM entrypoint
+#                  (`hm` → home/_test-<lane>.nix), so the hash ignores HM
+#                  modules that entrypoint does not import.
 #
-# Three builders:
-#   mkTest         — full primary-host import (HM + autoLogin + everything).
-#                    Lanes that exercise the integrated graphical stack
-#                    use this; closure tracks the prod system.
-#   mkMinimalTest  — base profile + caller-supplied extraModules. No HM,
-#                    no autoLogin. Use when the lane only touches a
-#                    specific system profile (e.g. keyring → /etc/pam.d/login).
-#   mkFeatureTest  — base profile + extraModules + caller-supplied per-test
-#                    HM entrypoint (`hm` arg → home/_test-<lane>.nix). Use
-#                    when the lane exercises HM-installed bits but only a
-#                    subset of feature modules. Cache hash is invariant to
-#                    edits in HM modules NOT imported by the per-test
-#                    entrypoint.
-#
-# Every builder names its node `workstation`, never a physical host: the
-# host mkTest models is flake.nix's `primaryHost`, so a machine upgrade is
-# a change to that one binding and no lane is touched.
+# Every node is named `workstation`; the host mkTest models is flake.nix's
+# `primaryHost`.
 { pkgs, inputs }:
 
 let
   lib = pkgs.lib;
 
-  # Full-host node — the primary workstation (flake.nix `primaryHost`)
-  # under the test framework's read-only nixpkgs injection. See
-  # ./workstation-vm.nix for what is stripped and why.
+  # Full-host node: flake.nix `primaryHost` under the test framework's
+  # read-only nixpkgs. ./workstation-vm.nix says what is stripped.
   node = { config, ... }: {
     imports = [ (import ./workstation-vm.nix { inherit (inputs) workstation; }) ];
 
@@ -35,83 +23,34 @@ let
       initialPassword = lib.mkForce "test";
     };
 
-    # Production's 200/300 GiB guard exceeds this disposable VM's 12 GiB
-    # disk and would trigger auto-GC on every build. Keep equivalent scaled
-    # protection here.
+    # Scaled down from production's GC thresholds, which exceed this VM's disk
+    # and would auto-GC on every build.
     nix.settings = {
       min-free = 128 * 1024 * 1024;
       max-free = 1024 * 1024 * 1024;
     };
 
-    # Auto-login into a real X session so kitty has a DISPLAY to attach to
-    # and we can drive it via remote control — the e2e signal the no-op
-    # path alone misses.
+    # Auto-login into a real X session so kitty has a DISPLAY and can be driven
+    # by remote control.
     services.displayManager.autoLogin = {
       enable = true;
       user = "jonathan";
     };
 
-    # GitHub Actions ubuntu-latest gives 16 GiB / 4 cores. 4 GiB / 2-core
-    # (the prior sizing) had jonathan's HM activation on the knife's edge
-    # of systemd's default 5min TimeoutStartSec — PR #171 moved
-    # claude-desktop out of home.packages to fit, PR #175 vm-autodoro
-    # still tripped it at 316s. modules/common.nix now raises the ceiling
-    # to 20min AND we give the VM more headroom here so the activation
-    # runs faster. The former 8 GiB guest disk also filled nondeterministically
-    # during full Home Manager activation; 12 GiB keeps 50% capacity headroom
-    # while remaining sparse on the host.
+    # Fits GitHub Actions ubuntu-latest (16 GiB / 4 cores) and keeps jonathan's
+    # HM activation inside its start timeout; a smaller disk filled up.
     virtualisation = {
       memorySize = 6144;
       cores = 4;
       diskSize = 12288;
     };
 
-    # Do not boot the production microvms inside a test VM, and stub the
-    # host paths they share. This node imports the primary host, so without
-    # both halves every full-host lane inherits research-agent and
-    # scraper and tries to run them nested.
-    #
-    # Measured 2026-08-27, in that order, in real (uncached) vm-base runs:
-    #
-    #   1. With neither: virtiofsd EXITS when a share source is missing
-    #      rather than degrading, so the microvm restart-loops. 64
-    #      restarts in one execution, each logging
-    #      `/home/jonathan/Repos/research-agent/reports does not exist`.
-    #      vm-base went ~340s -> ~1840s and CI failed the lane on its
-    #      wall-clock budget with no assertion failing anywhere.
-    #
-    #   2. With the tmpfiles stubs ALONE: the restart loop is gone (2
-    #      start events, zero virtiofsd errors) but the microvm now boots
-    #      far enough to reach research-agent-egress-init, which resolves
-    #      allowlist FQDNs into an nftables set. That unit retries DNS
-    #      forever under TimeoutStartSec=infinity — deliberately, so an
-    #      offline laptop cannot strand the host — and a test VM has no
-    #      egress, so multi-user.target blocks indefinitely. Observed
-    #      hanging past 11min on a single start job. Strictly worse than
-    #      the crash loop, which at least terminated.
-    #
-    # So the property every lane needs is not "make the share exist", it
-    # is "do not boot nested production microvms". The stubs stay because
-    # tests/base.nix builds under /home/jonathan/Repos and expects the
-    # path to be present, and because scraper-microvm.nix shares the
-    # research-agent level too.
-    #
-    # This mirrors tests/microvm.nix, which had both halves from the
-    # start; that is why vm-microvm was immune and why the pattern read
-    # as microvm-lane-specific rather than as a property of every
-    # full-host lane. It also hid behind cachix, which serves a cached
-    # vm-base for any PR that does not perturb the HM closure, so no CI
-    # run had actually EXECUTED the lane since the microvm landed.
-    # Living here, in the node every full-host lane builds on, no future
-    # lane has to remember either half.
-    #
-    # Unit installation and the qemu runner contract are still asserted,
-    # by vm-microvm. Full boot + ssh + egress smoke lives in the
-    # interactive `nix run .#feature-vm`, per the SessionStart HARD RULE.
-    #
-    # All three tmpfiles levels are listed deliberately: tmpfiles creates
-    # missing parents as root, and the jonathan -> root -> jonathan
-    # ownership hop makes it refuse with "unsafe path transition".
+    # Do not boot the production microvms nested: with no egress,
+    # research-agent-egress-init retries DNS forever and blocks
+    # multi-user.target, and a missing share makes virtiofsd exit and the
+    # microvm restart-loop. The share paths are still stubbed for tests/base.nix.
+    # All three levels are listed: tmpfiles creates missing parents as root,
+    # then refuses the jonathan -> root -> jonathan hop as an unsafe transition.
     systemd.tmpfiles.rules = [
       "d /home/jonathan/Repos 0755 jonathan users -"
       "d /home/jonathan/Repos/research-agent 0755 jonathan users -"
@@ -147,11 +86,9 @@ let
     };
   };
 
-  # Feature node — base + agenix + extraModules + a per-test HM
-  # entrypoint. The HM entrypoint (e.g. home/_test-claude-pane.nix)
-  # imports only the HM modules the lane exercises, so the resulting
-  # vm-* derivation hash is independent of HM modules NOT in that import
-  # graph.
+  # Feature node: base + agenix + extraModules + a per-test HM entrypoint
+  # (such as home/_test-claude-pane.nix) that imports only what the lane
+  # exercises, so other HM modules do not change the vm-* hash.
   mkFeatureNode = { extraModules, hm }: { config, ... }: {
     imports = [
       inputs.agenix.nixosModules.default
@@ -181,9 +118,8 @@ let
   };
 in
 {
-  # skipTypeCheck mirrors the original monolith — mypy mis-parses some
-  # of the testScript heredocs (e.g. `import json` indent in claude-pane);
-  # keeping it uniform across lanes avoids surprise when blocks move.
+  # mypy mis-parses some testScript heredocs, so type checking is off, the
+  # same in every lane.
   mkTest = { name, testScript, extraModules ? [] }: pkgs.testers.runNixOSTest {
     inherit name testScript;
     skipTypeCheck = true;

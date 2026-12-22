@@ -99,15 +99,9 @@ def find(texts) -> dict[str, str]:
 def generic_key(attempts: int = 10) -> str:
     """A random value that gitleaks' generic-api-key rule actually flags.
 
-    Not every draw is. Measured on the pinned gitleaks, a few draws in a
-    hundred are read straight through even inside `api_key = "..."`, so an
-    assertion that draws once and assumes detection fails at that rate — it
-    cost a green PR run on 2026-10-27, with "batching never changes a text's
-    result" named as the failure while batching was working correctly.
-
-    A fixed literal would be the obvious alternative, but a real-looking
-    32-char secret committed here is precisely what the scanners in CI exist
-    to reject. So draw, verify against the pinned binary, redraw.
+    A few draws in a hundred pass undetected even inside `api_key = "..."`, and
+    a fixed real-looking literal is what CI's scanners reject, so draw, verify
+    against the pinned binary, and redraw.
     """
     for _ in range(attempts):
         value = rand(31) + "k"

@@ -1,40 +1,9 @@
-# vm-claude-egress: behavioural gate for the phase-1 Claude Code egress
-# observer (modules/nixos/claude-egress-observe.nix +
-# home/claude-egress-slice.nix).
+# vm-claude-egress: behavioural gate for the Claude Code egress observer
+# (modules/nixos/claude-egress-observe.nix + home/claude-egress-slice.nix).
+# Every assertion checks behaviour, never a setting read back: settings can all
+# be present and correct while the workflow is broken.
 #
 # Run: nix build .#checks.x86_64-linux.vm-claude-egress -L
-#
-# Every assertion here is behavioural. None of them read a setting back
-# and call that proof — that is the PR #184 lesson, where a green gate, a
-# self-review and a twelve-value read-back all passed while the primary
-# workflow was broken, because every check verified that settings were
-# present and correct rather than that the workflow still worked.
-#
-# Six assertions, in the spec's numbering:
-#
-#   1. Observer captures    — traffic from inside the slice is logged
-#   2. Scoping holds        — identical traffic outside it is NOT
-#   3. Slice absent         — table loads, networking survives, bind exits 0
-#   4. Rebind               — a recreated cgroup is re-bound, not silently dead
-#   5. Launcher resolution  — the zsh function beats a planted ~/.local/bin
-#  5b. GUI spawn path       — claude-egress-launch, called the way the
-#                             VSCodium extension calls it (by name, no
-#                             shell function in sight), still lands in the
-#                             slice, degrades loudly without a user bus,
-#                             and exits 127 when no CLI exists
-#   6. Firewall untouched   — iptables backend still owns the firewall
-#
-# 2 is deliberately ordered AFTER 1 and written as a count DELTA: as a
-# presence check it would pass vacuously whenever the observer is simply
-# broken, which is the one situation it is supposed to catch.
-#
-# Three invariants ride along inside those sections rather than as
-# sections of their own, because each one needs state the section around
-# it has already built:
-#
-#   - the reporter's window spans a REBOOT (inside 3, which reboots)
-#   - an aged-out resolution pair stops matching (inside the report block)
-#   - the launcher does not leak XDG_RUNTIME_DIR (inside 5)
 { pkgs, inputs }:
 let
   nft = "${pkgs.nftables}/bin/nft";
@@ -47,11 +16,9 @@ in
     ../modules/nixos/claude-egress-observe.nix
     {
       services.claudeEgressObserve.enable = true;
-      # Fixture for the reporter's forward-resolution join. The VM has no
-      # DNS, so without a resolvable candidate name section 1 would be
-      # empty for the trivial reason and the join itself would never run.
-      # .98 stands in for a known destination, .99 for an unknown one, and
-      # the report has to sort them into different sections.
+      # The VM has no DNS: without a resolvable candidate name the reporter's
+      # forward-resolution join would never run. .98 stands in for a known
+      # destination, .99 for an unknown one.
       networking.hosts."192.168.1.98" = [ "api.anthropic.com" ];
     }
   ];
@@ -62,20 +29,17 @@ in
     workstation.wait_for_unit("home-manager-jonathan.service")
     workstation.wait_for_unit("default.target", "jonathan")
     workstation.wait_for_unit("claude-egress-table.service")
-    # home-manager-jonathan.service going active does NOT mean the user
-    # units it just linked have finished starting — it queues them and
-    # returns. Observed flaking here on a slow run: the slice cgroup was
-    # still absent one line later. Prod tolerates the same race via the
-    # bind timer's OnBootSec=1min; the test has to wait explicitly.
+    # home-manager-jonathan.service going active does not mean the user units
+    # it linked have started; it queues them. Production tolerates the race
+    # through the bind timer's OnBootSec; the test waits explicitly.
     workstation.wait_for_unit("claude-egress.slice", "jonathan")
 
     uid = workstation.succeed("id -u jonathan").strip()
     RUNTIME = f"XDG_RUNTIME_DIR=/run/user/{uid}"
 
-    # The bind timer fires on its own schedule (OnBootSec=1min /
-    # OnUnitActiveSec=5min). Stop it so a tick cannot land in the middle
-    # of the stale-binding window assertion 4 constructs; every rebind
-    # below is then an explicit, synchronous `systemctl start`.
+    # Stop the bind timer so a tick cannot land in the stale-binding window
+    # that assertion 4 builds; every rebind below is an explicit
+    # `systemctl start`.
     workstation.succeed("systemctl stop claude-egress-bind.timer")
 
     def nft_chain():
@@ -147,11 +111,9 @@ in
         workstation.sleep(2)
 
     def dial_sibling_slice(target=None):
-        # Same uid, same user manager, DIFFERENT slice — jonathan's browser
-        # and IDE live here. This is the control that separates
-        # cgroup-scoped from uid-scoped and from
-        # whole-user-manager-scoped; the plain outside dial above runs in
-        # the driver's root session and would still pass against a rule
+        # Same uid and user manager, different slice (where the browser and
+        # IDE live): separates cgroup scoping from uid or user-manager
+        # scoping. The root-session dial would still pass against a rule
         # bound one level too high.
         target = target or dial_ip
         workstation.succeed(
@@ -163,16 +125,11 @@ in
     def run_bind():
         workstation.succeed("systemctl start claude-egress-bind.service")
 
-    # ── The level index is DISCOVERED, never computed ─────────────────
-    #
-    # systemd derives a slice's parent from the dashes in its own name,
-    # so claude-egress.slice does not sit directly under
-    # user@<uid>.service — it sits under an auto-created claude.slice,
-    # one level deeper. The naive arithmetic gives level 4; the truth is
-    # 5. A level-4 rule parses, loads, and matches nothing — a silent
-    # no-op that looks armed, i.e. exactly the PR #184 shape. This block
-    # pins the discovery, so a future refactor that starts computing the
-    # level instead of finding it fails here.
+    # ── The level index is discovered, never computed ─────────────────
+    # systemd derives a slice's parent from the dashes in its name, so
+    # claude-egress.slice sits under an auto-created claude.slice, one level
+    # deeper than the naive arithmetic. A wrong-level rule loads and matches
+    # nothing.
     cg = slice_cgroup()
     assert cg, (
         "claude-egress.slice has no cgroup — the HM slice unit did not start"
@@ -180,8 +137,7 @@ in
     rel = cg[len("/sys/fs/cgroup/"):]
     level = len(rel.split("/"))
     # The arithmetic a reader would write without knowing about the
-    # auto-created parent slice. Naming it here makes the gap explicit
-    # rather than leaving "5, not 4" as prose in the module header.
+    # auto-created parent slice.
     naive_rel = f"user.slice/user-{uid}.slice/user@{uid}.service/claude-egress.slice"
     naive_level = len(naive_rel.split("/"))
     print(f"[setup] slice cgroup={cg}\n[setup] rel={rel} level={level} naive={naive_level}")
@@ -205,9 +161,8 @@ in
     assert st.get("state") == "bound", f"state file does not report bound: {st}"
     assert st.get("level") == str(level), f"state file level {st} != {level}"
 
-    # nft is what proves the level index is load-bearing rather than
-    # decorative: the SAME cgroup at the WRONG ancestor level must match
-    # nothing. This is the negative control for the discovery above.
+    # The same cgroup at the wrong ancestor level must match nothing: the
+    # negative control for the discovery above.
     workstation.succeed(
         f'${nft} add rule inet claude_egress output socket cgroupv2 level 4 \\"{rel}\\" '
         'counter comment \\"wrong-level control\\"'
@@ -243,9 +198,9 @@ in
     )
 
     # ── 2. Scoping holds ─────────────────────────────────────────────
-    # A count DELTA around the action, ordered after 1 has proven the
-    # observer live. As a presence check ("no line mentioning X") this
-    # would pass on a completely dead observer.
+    # A count delta around the action, after 1 has proven the observer live.
+    # As a presence check ("no line mentioning X") this would pass on a dead
+    # observer.
     for label, dial in [
         ("root session", dial_outside),
         ("jonathan's app.slice", dial_sibling_slice),
@@ -265,9 +220,9 @@ in
         )
 
     # ── 4. Rebind after recreation ───────────────────────────────────
-    # F1's second half: the rule carries the cgroup INODE as a constant,
-    # so a slice that is destroyed and recreated leaves a rule that looks
-    # armed and matches nothing.
+    # The rule carries the cgroup inode as a constant, so a slice that is
+    # destroyed and recreated leaves a rule that looks armed and matches
+    # nothing.
     ino1 = workstation.succeed(f"stat -c %i {cg}").strip()
     user_systemctl("stop claude-egress.slice")
     user_systemctl("start claude-egress.slice")
@@ -290,7 +245,6 @@ in
         "the rule still resolves to the slice path after the cgroup was "
         f"recreated — this run is not testing staleness:\n{stale_chain}"
     )
-    # And the stale rule really is dead, not merely cosmetic.
     pre_c = counter()
     dial_in_slice()
     assert counter() == pre_c, (
@@ -324,11 +278,10 @@ in
     )
 
     # ── 5. Launcher resolution ───────────────────────────────────────
-    # F2: home/jonathan.nix prepends $HOME/.local/bin to PATH so the
-    # self-updating native installer wins over the nixpkgs build. A
-    # wrapper shipped in the home-manager profile sits behind it and is
-    # never reached — and a VM test of such a wrapper passes green,
-    # because no native installer exists in a VM. So the VM plants one.
+    # home/jonathan.nix puts $HOME/.local/bin first on PATH so the
+    # self-updating native installer wins; a wrapper in the home-manager
+    # profile would never be reached. A VM has no native installer, so the
+    # test plants one.
     workstation.succeed(
         "mkdir -p /home/jonathan/.local/bin && "
         "printf '%s\\n' "
@@ -345,12 +298,9 @@ in
         "chown -R jonathan:users /home/jonathan/.local /home/jonathan/fake-claude.log"
     )
 
-    # The FIRST interactive zsh in a cold VM pays for compinit and the whole
-    # rc chain before it runs anything: 77s on a green run, and then 124
-    # (timeout) on the next one under a 120s cap. Warm it once outside any
-    # assertion — after this the dump is cached and the calls below take
-    # ~10s — and keep the cap far enough above the cold cost that a slow
-    # runner cannot turn a passing gate red.
+    # The first interactive zsh in a cold VM pays for compinit and the whole
+    # rc chain. Warm it once outside any assertion, with a cap well above that
+    # cold cost.
     workstation.succeed(
         f"timeout 600 su - jonathan -c '{RUNTIME} TERM=xterm zsh -ic true' || true"
     )
@@ -367,8 +317,6 @@ in
     def clear_fake_log():
         workstation.succeed("truncate -s 0 /home/jonathan/fake-claude.log")
 
-    # The function must shadow every PATH entry, and `whence -p` must
-    # resolve the planted installer rather than the profile copy.
     resolution = zsh("whence -p claude; whence -w claude")
     print("[5] resolution:\n" + resolution)
     assert "/home/jonathan/.local/bin/claude" in resolution, (
@@ -392,7 +340,7 @@ in
     assert "claude-egress.slice" in log, (
         f"the launched binary did not end up inside claude-egress.slice:\n{log}"
     )
-    # The launcher must NOT exec: `exec` in an interactive zsh function
+    # The launcher must not exec: `exec` in an interactive zsh function
     # replaces the login shell, so quitting Claude Code would close the
     # terminal instead of returning to the prompt.
     assert "STILL_ALIVE" in out, (
@@ -400,7 +348,6 @@ in
         f"and would close the user's terminal on quit:\n{out}"
     )
 
-    # claudee: same placement, no --continue.
     clear_fake_log()
     zsh("claudee --version")
     log = fake_log()
@@ -412,17 +359,9 @@ in
     )
 
     # ── 5b. The GUI spawn path ────────────────────────────────────────
-    # home/vscodium.nix points the Claude Code extension's
-    # claudeCode.claudeProcessWrapper at claude-egress-launch — the same
-    # store path the zsh function above calls. The extension spawns a
-    # process, so it never sees a shell function: before that wrapper,
-    # every editor-launched session ran outside the slice while looking
-    # identical from the user's side.
-    #
-    # Called by NAME here, deliberately: that resolves the package on
-    # PATH rather than the `claude()` function, which is exactly what the
-    # editor does. VSCodium itself is not built into this VM — the
-    # wrapper is the whole contract between them.
+    # home/vscodium.nix sets the extension's claudeProcessWrapper to the store
+    # path of claude-egress-launch, so no shell function is involved. VSCodium
+    # is not in this VM: the wrapper is the contract.
     wrapper = zsh("command -v claude-egress-launch").strip().splitlines()[-1]
     print("[5b] wrapper: " + wrapper)
 
@@ -469,19 +408,9 @@ in
     )
 
     # ── --continue must not override an explicit session selection ────
-    # `--continue` means "the most recent conversation in this directory"
-    # and it WINS over `--resume <sid>`, so the wrapper's unconditional
-    # prepend silently opened the wrong transcript. Real incident
-    # (2026-09-04): two `claude --resume <sid>` calls both reattached to
-    # the session already running, and pane-sessions.tsv ended up with
-    # three kitty window ids mapped to one session id.
-    #
-    # The predicate is _claude_selects_session (home/jonathan.nix), called
-    # by both this launcher and the jonathan.nix wrapper it shadows. Each
-    # accepted argument SHAPE gets its own case, because the CLI accepts
-    # more than `--resume <value>` — verified against claude 2.1.260:
-    # `--resume=<sid>` (commander's --long=VALUE) and `-r<sid>` / `-cv`
-    # (attached short values and clustered short booleans) all parse.
+    # `--continue` wins over `--resume <sid>`, so prepending it unconditionally
+    # opens the wrong transcript. The predicate is _claude_selects_session
+    # (home/jonathan.nix); each argument shape the CLI accepts gets a case.
     SID = "11111111-2222-3333-4444-555555555555"
 
     def argv_case(cmd, want, forbid_continue, label):
@@ -544,14 +473,10 @@ in
         False, "-- ends option scanning",
     )
 
-    # ── --fork-session is a MODIFIER, not a session selector ──────────
-    # `claude --help` (2.1.260): "When resuming, create a new session ID
-    # instead of reusing the original (use with --resume or --continue)".
-    # It cannot select a session on its own, so treating it as a selector
-    # made bare `claude --fork-session` suppress --continue and silently
-    # open a FRESH session — the fork workflow lost, the same class of
-    # bug as the one the predicate exists to fix. Bare, it must expand to
-    # `--continue --fork-session`: fork the most recent conversation.
+    # ── --fork-session is a modifier, not a session selector ──────────
+    # It only applies when resuming, so bare it must expand to
+    # `--continue --fork-session` (fork the most recent conversation), not
+    # open a fresh session.
     argv_case(
         "claude --fork-session --version",
         "argv: --continue --fork-session --version",
@@ -569,8 +494,7 @@ in
         True, "--fork-session -r <sid> passthrough",
     )
     # Control 3: `-f` has no short form in the CLI and is not in the
-    # `-*[crp]*` class, so dropping --fork-session must not have shifted
-    # the short-cluster catch-all either way.
+    # `-*[crp]*` class, so it does not select a session.
     argv_case(
         "claude -f --version",
         "argv: --continue -f --version",
@@ -582,9 +506,7 @@ in
         True, "a short cluster containing c still selects",
     )
 
-    # Degradation path: with no user bus reachable the launcher must warn
-    # and STILL start the tool. Observation degrades; the tool never
-    # fails to start.
+    # With no user bus reachable the launcher warns and still starts the tool.
     clear_fake_log()
     out = workstation.succeed(
         "timeout 300 su - jonathan -c \"XDG_RUNTIME_DIR=/run/nonexistent "
@@ -603,15 +525,10 @@ in
     )
 
     # ── XDG_RUNTIME_DIR must not leak into the caller ────────────────
-    # The launcher has to default XDG_RUNTIME_DIR when the caller has none,
-    # but a bare `export` sets it in the CALLING interactive shell, so every
-    # later command in that terminal inherits a value the user never set —
-    # and on the fallback path that value is a guess the launcher itself
-    # just proved wrong. The probe lives in a file so no outer shell layer
-    # can expand the variable before zsh sees it.
-    # The brackets are the delimiters that make an empty value visible, and
-    # they MUST be quoted: zsh globs an unquoted `[...]` and dies with
-    # "no matches found" before printing anything.
+    # A bare export of the default would leak XDG_RUNTIME_DIR into the calling
+    # shell. The probe is a file so no outer shell expands the variable first;
+    # the brackets show an empty value and must be quoted, or zsh globs
+    # `[...]` and dies with "no matches found".
     workstation.succeed(
         "cat > /run/leak-probe.zsh <<'PROBE'\n"
         "print -r -- \"BEFORE=[$XDG_RUNTIME_DIR]\"\n"
@@ -639,19 +556,14 @@ in
     )
 
     # ── claude-egress-report ─────────────────────────────────────────
-    # Three sections, run as the unprivileged user (which is who runs it).
-    #
-    # Reverse DNS cannot produce an allowlist — api.anthropic.com is
-    # CDN-fronted and MagicDNS hides names — so the reporter joins
-    # observed addresses against a FORWARD resolution of a candidate list
-    # from this host. Both branches of that join have to be exercised, or
-    # a reporter that files everything into one section passes.
+    # Reverse DNS cannot produce an allowlist (CDN fronting, MagicDNS), so the
+    # reporter joins observed addresses against a forward resolution of
+    # candidate names. Run as the unprivileged user, who is who runs it.
     dial_in_slice(known_ip)
 
-    # The snapshot half. Resolving only at report time is not enough: the
-    # CDN-fronted candidates rotate addresses, so a destination observed on
-    # Tuesday can resolve from nothing by Friday and get filed as unknown —
-    # indistinguishable from the signal the report exists to surface.
+    # The snapshot half: CDN-fronted candidates rotate addresses, so
+    # resolving only at report time would file a destination observed days
+    # ago as unknown.
     workstation.succeed("systemctl start claude-egress-resolve.service")
     snapshot = workstation.succeed("cat /var/lib/claude-egress/resolutions.tsv")
     print("[report] resolution snapshot:\n" + snapshot)
@@ -659,9 +571,9 @@ in
         f"the resolve unit did not snapshot the candidate host:\n{snapshot}"
     )
 
-    # Proof the reporter actually READS the snapshot rather than relying on
-    # its own live resolution: plant a pair no live lookup can produce, and
-    # dial that address. If the snapshot is ignored, it lands in section 2.
+    # Proof the reporter reads the snapshot rather than only its own live
+    # resolution: plant a pair no live lookup can produce, and dial that
+    # address. If the snapshot is ignored, it lands in section 2.
     snap_only_ip = "192.168.1.97"
     workstation.succeed(
         f"printf '%s\\t%s\\t%s\\n' {snap_only_ip} snapshot-only.invalid \"$(date +%s)\" "
@@ -671,11 +583,9 @@ in
     dial_in_slice(snap_only_ip)
 
     # ── Aged-out pairs must stop matching ────────────────────────────
-    # A pair with no expiry is a pair that is right forever. CDN and cloud
-    # addresses get recycled to different operators, so a months-old row
-    # keeps filing a NEW owner of that address as "matched" — silently
-    # suppressing section 2, which exists to surface exactly that. Planted
-    # with a 1970 timestamp so no plausible TTL can keep it alive.
+    # Recycled CDN and cloud addresses change owner, so a months-old row
+    # would file a new owner as matched and hide it from section 2. A 1970
+    # timestamp outlives no plausible TTL.
     expired_ip = "192.168.1.96"
     workstation.succeed(
         f"printf '%s\\t%s\\t%s\\n' {expired_ip} expired.invalid 1 "
@@ -717,15 +627,12 @@ in
     matched_section = report.split("== 1. matched")[1].split("== 2. unmatched")[0]
     unmatched_section = report.split("== 2. unmatched")[1].split("== 3. health")[0]
     health_section = report.split("== 3. health")[1]
-    # The address that forward-resolves from a candidate name becomes a
-    # phase-2 allowlist candidate, carrying the name it resolved from.
     assert known_ip in matched_section and "api.anthropic.com" in matched_section, (
         f"the reporter did not join {known_ip} back to its candidate name:\n{report}"
     )
     assert known_ip not in unmatched_section, (
         f"{known_ip} was filed as unmatched despite resolving:\n{report}"
     )
-    # The address that resolves from nothing is the interesting signal.
     assert dial_ip in unmatched_section, (
         f"the observed unknown destination {dial_ip} is not reported as "
         f"unmatched:\n{report}"
@@ -741,9 +648,6 @@ in
         "the reporter ignored the rolling resolution snapshot and joined only "
         f"against a live lookup:\n{report}"
     )
-    # And the aged-out pair must fall through to section 2 — the signal the
-    # report exists to surface — rather than be silently absorbed by a row
-    # that stopped being true months ago.
     assert expired_ip in unmatched_section, (
         f"{expired_ip} was joined off an expired snapshot row instead of "
         f"being reported as an unknown destination:\n{report}"
@@ -770,10 +674,9 @@ in
     )
 
     # ── 6. Firewall untouched ────────────────────────────────────────
-    # The host firewall stays on the iptables backend. Flipping the
-    # backend on a machine running docker, libvirt and tailscale is not
-    # risk this change takes; the module carries an eval-time assertion
-    # against networking.nftables.enable, and this is its runtime half.
+    # The host firewall stays on the iptables backend (docker, libvirt and
+    # tailscale run here). The module asserts against
+    # networking.nftables.enable at eval time; this is the runtime half.
     fw = workstation.succeed("systemctl is-active firewall.service").strip()
     assert fw == "active", f"firewall.service is not active: {fw!r}"
     nftsvc = workstation.succeed(
@@ -782,7 +685,7 @@ in
     assert nftsvc != "active", (
         f"nftables.service is active — the firewall backend was flipped: {nftsvc!r}"
     )
-    # Our chain must be observe-only: accept policy, no blocking verdict.
+    # The observer's chain must be observe-only: accept policy, no blocking verdict.
     chain = nft_chain()
     assert "policy accept" in chain, f"claude_egress chain is not accept-policy:\n{chain}"
     for banned in [" drop", "reject", "policy drop"]:
@@ -795,12 +698,9 @@ in
     )
 
     # ── 3. Boot with the slice absent ────────────────────────────────
-    # F1's first half. Done last because it reboots the machine.
-    #
-    # First the negative control that makes the design decision
-    # meaningful: a ruleset that DOES name a cgroup fails to load
-    # outright when that cgroup is absent. Had the table shipped with the
-    # cgroup rule baked in, this is what boot would have done.
+    # Done last because it reboots the machine. First the negative control:
+    # a ruleset that names a cgroup fails to load when that cgroup is absent,
+    # so a table with the cgroup rule baked in would fail at boot.
     workstation.succeed(
         "printf '%s\\n' "
         "'table inet probe_absent {' "
@@ -825,16 +725,12 @@ in
         f"has not been started:\n{shipped}"
     )
 
-    # Now prove it for real: mask the slice so it can never start, REBOOT,
-    # and check the machine comes up healthy with nothing to bind to.
-    #
-    # `systemctl --user mask` cannot be used: home-manager already owns
-    # ~/.config/systemd/user/claude-egress.slice, so masking there refuses
-    # ("already exists and is a symlink to /nix/store/...-home-manager-files").
-    # ~/.config/systemd/user.control sits ABOVE that directory in the user
-    # manager's load path (systemd.unit(5), "Load path when running in user
-    # mode") and home-manager does not manage it, so a /dev/null symlink
-    # there is a mask that both wins and survives the reboot.
+    # Mask the slice so it can never start, reboot, and check the machine
+    # comes up healthy with nothing to bind to. Not `systemctl --user mask`:
+    # home-manager owns ~/.config/systemd/user/claude-egress.slice, so it
+    # refuses. ~/.config/systemd/user.control comes earlier in the user load
+    # path (systemd.unit(5)) and home-manager does not manage it, so a
+    # /dev/null symlink there wins and survives the reboot.
     workstation.succeed(
         "mkdir -p /home/jonathan/.config/systemd/user.control && "
         "ln -sf /dev/null "
@@ -879,9 +775,6 @@ in
     assert "cgroupv2" not in nft_chain(), (
         f"a cgroup rule is bound although no slice exists:\n{nft_chain()}"
     )
-    # The report has to survive — and be honest about — exactly this state.
-    # "Nothing is being observed" is the single most important thing it can
-    # say, and it is the state its health section is least exercised in.
     absent_report = workstation.succeed(
         "timeout 120 su - jonathan -c 'claude-egress-report \"-1 hour\"' 2>&1"
     )
@@ -893,18 +786,14 @@ in
         "the report must say plainly that nothing is being observed, not "
         f"merely omit a section:\n{absent_report}"
     )
-    # It must not invent a stale-binding diagnosis out of an empty path.
     assert "STALE" not in absent_report, (
         f"absent was misreported as a stale binding:\n{absent_report}"
     )
 
     # ── Observations must survive the reboot ─────────────────────────
-    # `journalctl -k` implies `-b`, so a reporter that uses it silently
-    # truncates its window at the last boot however long a window was
-    # asked for — and the phase-2 allowlist is then built from whatever
-    # happened since the machine last came up, with nothing in the output
-    # saying so. Every address below was dialled BEFORE the reboot above,
-    # inside the one-hour window this report was given.
+    # `journalctl -k` implies `-b`, so a reporter using it would silently cut
+    # its window at the last boot. Every address below was dialled before the
+    # reboot, inside the report's one-hour window.
     print("[3] cross-boot window check, dialled pre-reboot: "
           f"{dial_ip} {known_ip} {snap_only_ip}")
     assert dial_ip in absent_report, (
@@ -929,12 +818,9 @@ in
     fw = workstation.succeed("systemctl is-active firewall.service").strip()
     assert fw == "active", f"firewall.service not active after reboot: {fw!r}"
 
-    # home-manager-jonathan.service fails on this boot, and that is the
-    # MASK's doing, not the module's: HM activation starts the user units
-    # it manages, and starting a masked unit is an error. Recorded here
-    # rather than left as an unexplained red unit for the next reader —
-    # and proven to be the cause by unmasking and re-running activation
-    # clean below.
+    # home-manager-jonathan.service fails on this boot because of the mask:
+    # activation starts the user units it manages, and starting a masked unit
+    # is an error. Unmasking and re-running activation below proves it.
     hm_after_mask = workstation.succeed(
         "systemctl is-failed home-manager-jonathan.service || true"
     ).strip()

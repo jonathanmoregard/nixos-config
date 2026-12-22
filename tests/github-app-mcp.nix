@@ -1,10 +1,6 @@
-# github-app-mcp — runtime-invocation harness for the GitHub MCP wrapper. It
-# drives the real wrapper text against a fake relay that records the header
-# the wrapper would send to the App key broker's MCP socket
-# (modules/nixos/github-app-broker), exercising fail-closed config parsing,
-# inert parsing, personal/org installation routing and header construction.
-# The broker side (key, allowlist, server) is exercised by vm-base.
-# Boots nothing; runs in seconds.
+# github-app-mcp: runs the real GitHub MCP wrapper against a fake relay that
+# records the header it would send to the App key broker's MCP socket
+# (modules/nixos/github-app-broker). The broker side is vm-base's.
 #
 # Run: nix build .#checks.x86_64-linux.github-app-mcp -L
 { pkgs, deployedBin }:

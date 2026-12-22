@@ -1,27 +1,9 @@
-# `network-online` — shared "is this host online right now?" probe for the
-# failure toasts (lib/unit-failure.nix, `quietOffline`).
-#
-# Why it exists: every background sync on this laptop talks to GitHub, so a
-# flaky Wi-Fi hour turned into a stream of CRITICAL toasts —
-# 2026-09-23..28 on dellan: nixos-config-fetch 39, aggregator-ingest 31,
-# ai-client-config-codex-sync 20, sota-watch 3, every one of them
-# `Could not resolve host: github.com`. A toast for "you are offline" is a
-# toast the operator learns to ignore, which then hides the real failures.
-#
-# Contract for callers (the failure recorder): ALWAYS write the record and
-# journal marker first, THEN ask this probe; offline → log that the toast was
-# suppressed and exit 0. The unit that failed stays failed in systemd and the
-# journal, so nothing is lost — only the desktop interruption is. A genuine
-# fault (bad credentials, broken repo, code bug) keeps failing once the
-# network is back, and the next failure is announced normally.
-#
-# What it measures: DNS resolution plus a TCP connect to github.com:443 —
-# exactly what every gated unit needs, and what `Could not resolve host`
-# says was missing. A GitHub outage also reads as "offline"; that is not a
-# local fault either. Bounded by a 5s timeout so a notifier can never hang.
-#
-# NETWORK_ONLINE_PROBE (host:port) overrides the target; tests use it to
-# drive the online branch against a local listener.
+# network-online: can this host reach github.com:443 right now (DNS plus a TCP
+# connect, 5 s timeout)? The failure recorder (lib/unit-failure.nix,
+# quietOffline) writes its record first, then asks this and suppresses the
+# toast when offline: every background sync talks to GitHub, and offline toasts
+# would teach the operator to ignore the real ones. A GitHub outage reads as
+# offline too. NETWORK_ONLINE_PROBE (host:port) overrides the target for tests.
 { pkgs }:
 pkgs.writeShellApplication {
   name = "network-online";

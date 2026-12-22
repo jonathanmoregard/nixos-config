@@ -7,24 +7,17 @@ BURST_FILE="$STATE_DIR/restart-burst-count"
 GAVEUP_FILE="$STATE_DIR/gave-up"
 NOTIFY_FILE=/run/microvm-healthcheck-notify/scraper
 THRESHOLD=3
-# Consecutive watchdog restarts with no healthy probe in between
-# before giving up — see research-agent twin for rationale.
+# Consecutive watchdog restarts without a healthy probe before giving up.
 GIVEUP_AFTER=2
-# Hourly notify re-touch while given up — see research-agent twin.
+# Re-touch the notify flag this often while given up;
+# research-agent-healthcheck.sh says why.
 RENOTIFY_S=3600
-# 5-min cooldown — same rationale as research-agent watchdog:
-# tight-looping restarts on a deeply broken VM burns disk and
-# clutters the journal; operator gets visible breathing room.
 COOLDOWN_S=300
 
 mkdir -p "$STATE_DIR"
 
-# Read a non-negative integer from a state file. Strips everything
-# except digits and clamps to 12 chars. Empty / non-existent /
-# corrupted input → 0. Under `set -u`, unsanitized arithmetic on
-# non-numeric input aborts the script and bricks the watchdog —
-# one bad byte on disk = no more restarts. This guard makes that
-# impossible. Mirrors the read_int in research-agent-microvm-healthcheck.nix.
+# Non-negative integer from a state file; missing or corrupt reads as 0,
+# because under `set -u` arithmetic on garbage would stop the watchdog for good.
 read_int() {
   local v
   v=$(cat "$1" 2>/dev/null | tr -cd '0-9' | head -c 12)
@@ -32,8 +25,7 @@ read_int() {
   printf '%s' "$v"
 }
 
-# Restart the VM unless the burst budget is exhausted — mirrors
-# the research-agent twin; see that file for full rationale.
+# Restart unless the burst budget is spent, as in research-agent-healthcheck.sh.
 restart_or_give_up() {
   local why="$1" now burst
   now=$(date +%s)
@@ -61,10 +53,8 @@ restart_or_give_up() {
   exit 0
 }
 
-# State machine — same shape as research-agent watchdog. Only
-# 'active' / 'failed' warrant attention; 'inactive' is operator
-# action (silently exit), 'activating' / 'deactivating' are
-# transient and systemd's own timeouts handle them.
+# 'inactive' is an operator's stop and is left alone; systemd's own timeouts
+# handle 'activating' and 'deactivating'.
 state=$(systemctl is-active microvm@scraper.service 2>/dev/null || true)
 case "$state" in
   active) ;;
@@ -85,14 +75,8 @@ esac
 
 count=$(read_int "$COUNT_FILE")
 
-# ssh-keyscan does the protocol banner exchange only — no auth,
-# no known_hosts mutation. -T sets the connect timeout. Piping to
-# grep ensures we got a real key line, not just an empty response.
-# -T 10 (was 5): journal 2026-06-05 shows this probe flapping on a
-# healthy-but-busy VM (probe failed 1/3 → recovered, repeatedly),
-# killing a warm guest every ~15min once 3 misses lined up. The
-# scraper renders JS with chromium on 2 vcpus — banner latency
-# spikes past 5s under load are routine, not a liveness signal.
+# Banner exchange only; any key line means sshd is alive. -T 10: chromium on
+# 2 vCPUs routinely delays the banner past 5 s on a healthy VM.
 if ssh-keyscan -t @keyscanTypes@ -p 2225 -T 10 127.0.0.1 2>/dev/null | grep -q '^[^#]'; then
   if [ "$count" -gt 0 ]; then
     echo "healthcheck: recovered after $count consecutive failures"

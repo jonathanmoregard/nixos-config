@@ -47,12 +47,10 @@ EVICT = {
     True: os.environ.get("OFFLINE_AI_EVICT_USER", "").split(),
 }
 EVICTED = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/offline-ai-{os.getuid()}") / "offline-ai" / "evicted.json"
-# When the listed units are not enough, other large units of this user give
-# way too, largest first, until the model fits: frozen with their memory
-# pushed to swap, or, when they hold GPU memory (pinned RAM on this APU, which
-# only goes with the process), stopped and started again afterwards. Desktop
-# applications, terminals, the session bus and whatever this CLI itself runs
-# inside are never touched.
+# When the listed units are not enough, this user's other large units give way
+# too, largest first: frozen with their memory pushed to swap, or stopped and
+# started again later when they hold GPU memory (pinned RAM on this APU, freed
+# only with the process).
 MEMINFO = Path(os.environ.get("OFFLINE_AI_MEMINFO", "/proc/meminfo"))
 SWAPS = Path(os.environ.get("OFFLINE_AI_SWAPS", "/proc/swaps"))
 SYS_BLOCK = Path(os.environ.get("OFFLINE_AI_SYS_BLOCK", "/sys/block"))  # zramN/mm_stat lives here
@@ -63,11 +61,10 @@ FREEZE_MIN = 512 * 2**20  # units holding less than this are not worth freezing
 HEADROOM = 2**30  # free memory left over once the model is in
 NEVER_FREEZE = re.compile(r"^(app-|kitty-|tmux-|dbus|offline-ai|init\.scope|session-)")
 LIBRARY_UNIT = os.environ.get("OFFLINE_AI_LIBRARY_UNIT", "offline-ai-library.service")
-# While the model's memory reservation (a system unit the model unit starts
-# and stops around itself) is active, this path exists, and the units that
-# gave way refuse to start (ConditionPathExists=!MARKER): a deploy or a timer
-# cannot bring them back into the model's memory. restore() must therefore
-# only run once the marker is gone, and must notice when it is not.
+# While the model's memory reservation is active this path exists, and the
+# units that gave way refuse to start (ConditionPathExists=!MARKER), so a
+# deploy or a timer cannot bring them back. restore() must run only once the
+# marker is gone, and must notice when it is not.
 MARKER = os.environ.get("OFFLINE_AI_MODE_MARKER", "/run/memory-reserve/offline-ai")
 RESERVATION = os.environ.get("OFFLINE_AI_RESERVATION", "memory-reserve-offline-ai.service")
 READY_TIMEOUT = int(os.environ.get("OFFLINE_AI_READY_TIMEOUT", "900"))  # seconds to wait for the model
@@ -80,7 +77,7 @@ def load_models():
     """The models this machine can serve, name -> {unit, model, reservation,
     marker, fetch}, from OFFLINE_AI_MODELS (JSON, written by the module).
     Without it, the one model the single-model settings above describe,
-    named "small", so every setting still means what it did."""
+    named "small"."""
     spec = os.environ.get("OFFLINE_AI_MODELS", "")
     if not spec:
         return {"small": {"unit": UNIT, "model": MODEL, "reservation": RESERVATION, "marker": MARKER,
@@ -102,7 +99,6 @@ MODELS = load_models()
 DEFAULT_MODEL = os.environ.get("OFFLINE_AI_DEFAULT_MODEL") or ("small" if "small" in MODELS else next(iter(MODELS)))
 if DEFAULT_MODEL not in MODELS:
     sys.exit(f"OFFLINE_AI_DEFAULT_MODEL names no model: {DEFAULT_MODEL!r}; the models are: {', '.join(MODELS)}")
-# The default first wherever the models are listed (JSON from Nix comes sorted by name).
 MODELS = {DEFAULT_MODEL: MODELS[DEFAULT_MODEL], **{name: entry for name, entry in MODELS.items() if name != DEFAULT_MODEL}}
 SELECTED = DEFAULT_MODEL
 
@@ -137,14 +133,11 @@ DOC_DIRS = list(COLLECTIONS.values())
 CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "offline-ai"
 
 MAX_STEPS = 8
-# Tool output is budgeted so a conversation stays inside the model's context
-# (32k tokens on this host): one result is cut at MAX_TOOL_CHARS, and once the
-# results kept in the conversation add up to more than TOOL_BUDGET_CHARS the
-# oldest are replaced by a stub naming the call (trim_tool_results). Measured
-# 2026-10-02: 61k chars of tool results (layout-extracted PDF pages, about 5
-# chars per token) made a 16k-token prompt; the model spent the other 16k
-# tokens thinking and was cut off with nothing said. 40k chars keeps the
-# prompt near 12k tokens and leaves the rest for the answer.
+# Tool output is budgeted so a conversation stays inside the model's context:
+# one result is cut at MAX_TOOL_CHARS, and once the results kept in the
+# conversation exceed TOOL_BUDGET_CHARS the oldest are replaced by a stub naming
+# the call (trim_tool_results). PDF text runs about 5 chars per token; too much
+# of it leaves a thinking model no room to answer.
 MAX_TOOL_CHARS = int(os.environ.get("OFFLINE_AI_TOOL_CHARS", 6000))
 TOOL_BUDGET_CHARS = int(os.environ.get("OFFLINE_AI_TOOL_BUDGET_CHARS", 40000))
 UNIT_NAME = re.compile(r"^[A-Za-z0-9@:._\\-]+$")
@@ -157,8 +150,6 @@ def clip(text, limit=MAX_TOOL_CHARS):
     return text[:limit] + (f"\n[... {len(text) - limit} more characters not shown; ask for a narrower range "
                            "or a later start, or search for the part you need]")
 
-
-# ---------------------------------------------------------------- options
 
 _options = {}
 
@@ -204,7 +195,6 @@ def stem(word):
 
 
 def keywords(text):
-    """Distinct search terms of a free-text question, stop words removed."""
     seen = []
     for word in WORD.findall(text.lower()):
         if word in STOPWORDS:
@@ -299,9 +289,6 @@ def show_option(name, source="nixos"):
     return "\n".join(parts)
 
 
-# ----------------------------------------------------------- config files
-
-
 def allowed_path(path):
     resolved = Path(path).expanduser().resolve()
     for root in [CONFIG_ROOT, *DOC_DIRS]:
@@ -346,9 +333,6 @@ def read_file(path, start=1, lines=120):
     chunk = content[start - 1 : start - 1 + max(1, min(int(lines), 200))]
     body = "\n".join(f"{start + i}: {line}" for i, line in enumerate(chunk))
     return f"{target} (lines {start}-{start + len(chunk) - 1} of {len(content)})\n{body}"
-
-
-# ---------------------------------------------------------------- systemd
 
 
 def run(argv, timeout=15):
@@ -409,9 +393,6 @@ def list_units(match, user=None):
         label = "user units (systemctl --user)" if scoped else "system units"
         parts.append(f"## {label}\n" + ("\n".join(hits[:30]) if hits else "none"))
     return "\n\n".join(parts)
-
-
-# ------------------------------------------------------------ diagnostics
 
 
 def quiet(argv, timeout):
@@ -500,8 +481,6 @@ def network_status():
         parts.append(f"## {title}\n" + "\n".join(text.splitlines()[:20]))
     return "\n\n".join(parts)
 
-
-# -------------------------------------------------------------- man pages
 
 MAN_NAME = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.:+@\[-]*$")
 MAN_SECTION = re.compile(r"^[0-9][A-Za-z0-9]*$")
@@ -601,9 +580,6 @@ def read_man(name, section="", search="", start=1, lines=150):
     if start - 1 + len(chunk) < len(body):
         footer = f"\n[more: call again with start={start + len(chunk)}]"
     return f"{name} (lines {start}-{start + len(chunk) - 1} of {len(body)})\n" + "\n".join(chunk) + footer
-
-
-# -------------------------------------------------------------- documents
 
 
 class Sections(html.parser.HTMLParser):
@@ -819,9 +795,6 @@ def read_doc_page(document, page):
     return f"{matches[0]}, page {page} of {len(pages)}\n{pages[page - 1].strip()}"
 
 
-# ---------------------------------------------------------------- library
-
-
 def xml_field(block, tag):
     found = re.search(rf"<{tag}>(.*?)</{tag}>", block, re.DOTALL)
     return html.unescape(found[1]) if found else ""
@@ -909,9 +882,6 @@ def search_notes(query):
     except subprocess.TimeoutExpired:
         return "the notes search timed out"
     return done.stdout.strip() or f"no notes found (exit {done.returncode}): {done.stderr.strip()[-300:]}"
-
-
-# ------------------------------------------------------------------ tools
 
 
 def tool(name, description, properties, required):
@@ -1044,17 +1014,14 @@ def is_dropped(message):
 
 
 def result_of(messages, call_id):
-    """The tool message answering a call, or None."""
     return next((m for m in messages if m.get("role") == "tool" and m.get("tool_call_id") == call_id), None)
 
 
 def trim_tool_results(messages, budget=TOOL_BUDGET_CHARS):
-    """Keep the tool results held in the conversation within the budget: the
-    oldest are replaced by stubs until the rest fit. The model's own turns
-    stay as they are. llama-server reuses its prompt cache up to the first
-    changed token, so a result rewritten this far back costs one re-prompt of
-    everything after it; that is the price of staying inside the context at
-    all. Returns how many were dropped."""
+    """Keep the tool results in the conversation within the budget by replacing
+    the oldest with stubs; the model's own turns stay. llama-server reuses its
+    prompt cache only up to the first changed token, so a drop costs one
+    re-prompt of everything after it. Returns how many were dropped."""
     calls, results = {}, []
     for message in messages:
         if message.get("role") == "assistant":  # ids may repeat across turns: the latest assistant turn owns them
@@ -1073,9 +1040,6 @@ def trim_tool_results(messages, budget=TOOL_BUDGET_CHARS):
         message["content"] = stub
         dropped += 1
     return dropped
-
-
-# ------------------------------------------------------------------- chat
 
 
 def system_prompt():
@@ -1251,8 +1215,7 @@ def retrieved_sources(messages):
 def cited(answer, sources):
     """True when the answer has a Sources line naming at least one retrieved document or article.
     Names match as whole words or phrases, so "burn" does not vouch for "burns";
-    a one-word article title that is also the topic word can still be echoed by
-    a made-up citation, which only a structured citation format would catch."""
+    a made-up citation can still echo a one-word title that is also the topic."""
     found = SOURCE_LINE.search(answer or "")
     if not found:
         return False
@@ -1369,14 +1332,11 @@ def answer(messages, out=sys.stdout, log=sys.stderr):
     out.write("\n")
     if cut_off(message, finish, out, log):
         return False
-    # The same gate as above: an answer forced out of the model after it ran
-    # out of steps is the one most likely to be uncited, and it must not pass
-    # as checked. No second round: there are no steps left.
+    # safety_gate again: an answer forced out after the steps ran out is the most
+    # likely to be uncited. No second round: there are no steps left.
     safety_gate(question, message["content"], messages, out, log, may_nudge=False)
     return True
 
-
-# ---------------------------------------------------------------- service
 
 # The words main() dispatches on. The help text must name each of them, each
 # option build_parser() defines and each model in the table (tests/offline-ai.nix
@@ -1566,10 +1526,9 @@ def systemctl(user, verb, unit):
 
 def read_evicted():
     """What gave way to the model, oldest first, as (user, unit, how, spec) entries.
-
     how is "stop" (start it again), "freeze" (thaw it) or "relaunch" (a
     transient unit, recreated from spec: argv, working directory, environment,
-    slice). Records from older versions have only (user, unit) and were stops."""
+    slice). A record of only (user, unit) is a stop."""
     try:
         return [(bool(entry[0]), entry[1], entry[2] if len(entry) > 2 else "stop",
                  entry[3] if len(entry) > 3 else None)
@@ -1820,11 +1779,9 @@ def bring_back(user, unit, how, spec):
 
 
 def clear_marker(name=None):
-    """The mode markers must be gone before anything is started again. Stopping
-    a model unit normally stops the reservation that holds its marker; when
-    that did not happen (the stop is best-effort inside the unit), stop the
-    reservation here, and say so if the marker still stands. One model's
-    marker, or every model's."""
+    """Remove one model's mode marker, or every model's, before anything starts
+    again. Stopping a model unit stops its reservation only best-effort, so the
+    reservation is stopped here too; says so if the marker still stands."""
     cleared = True
     for model in ([name] if name else MODELS):
         marker, reservation = MODELS[model]["marker"], MODELS[model]["reservation"]
@@ -1886,10 +1843,9 @@ def mode_on():
 
 
 def stop_other_model():
-    """A model other than the selected one is loaded: stop it, so the memory
-    it held is free before the selected one's needs are measured. Its
-    ExecStopPost drops its reservation; the marker is cleared here in case
-    that did not happen."""
+    """Stop a loaded model other than the selected one, so its memory is free
+    before the selected one's needs are measured. Its ExecStopPost drops its
+    reservation; the marker is cleared here in case that did not happen."""
     other = loaded_model()
     if other is None or other == SELECTED:
         return
@@ -1917,7 +1873,6 @@ def serving_selected():
 
 
 def load_model(force=False):
-    """Bring up the selected model, whatever is loaded now."""
     if serving_selected():
         return
     require_model_on_disk()
@@ -1948,7 +1903,6 @@ def enter_offline_mode(force=False):
 
 
 def leave_offline_mode():
-    """Stop the library and every model unit, clear every marker, restore."""
     systemctl_user("stop", LIBRARY_UNIT)
     stopped = all([systemctl_user("stop", entry["unit"]).returncode == 0 for entry in MODELS.values()])
     cleared = clear_marker()
@@ -1987,9 +1941,6 @@ def up(force=False):
         if healthy():
             print(f"model ready after {time.time() - began:.0f} s", file=sys.stderr)
             if not os.path.exists(MARKER):
-                # The unit starts its reservation best-effort, so the model
-                # answers either way; but without the marker a deploy or a
-                # timer can start what gave way, and builds are not capped.
                 print(f"warning: no mode marker at {MARKER}: the memory reservation ({RESERVATION}) did not "
                       "start, so what gave way to the model may be started again by a deploy or a timer, "
                       f"and builds are not capped; see: journalctl -u {RESERVATION} -b -n 20", file=sys.stderr)
@@ -2019,7 +1970,6 @@ def start_library():
 
 
 def model_words(name, loaded):
-    """What `models` and `status` say about one model."""
     entry = MODELS[name]
     words = ["loaded" if name == loaded else "not loaded"]
     if entry.get("model"):
@@ -2122,9 +2072,8 @@ def main():
         return
 
     # A conversation started from default mode enters offline-AI mode and leaves it
-    # again when it ends, however it ends. One started while the mode is on (after
-    # `up`, or with another model loaded) only makes sure the selected model is the
-    # one loaded, and leaves the mode, and that model, as they are.
+    # when it ends, however it ends. One started while the mode is on only makes
+    # sure the selected model is loaded, and leaves the mode as it is.
     owns_mode = not mode_on()
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, lambda signum, frame: sys.exit(128 + signum))

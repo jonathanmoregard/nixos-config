@@ -2,8 +2,7 @@ set -euo pipefail
 export PATH="$PWD/fakebin:$PATH"
 mkdir -p fakebin fx state
 
-# Fake claude records its argv one argument per record. Recovery
-# context must not appear here: it is picked up manually from a note.
+# Fake claude records its argv, one argument per record.
 cat > fakebin/claude <<'STUB'
 #!/bin/sh
 : > "$ARGV_OUT"
@@ -18,8 +17,6 @@ SID=$(python3 @mkFixtures@ "$PWD/fx" "$PWD/fakebin")
 export HOME="$PWD/fx/home"
 export XDG_CACHE_HOME="$HOME/.cache"
 export XDG_STATE_HOME="$PWD/fx/state-home"
-# Never the real /tmp/kitty-stub-session — that file belongs to the
-# user's live kitty.
 export KITTY_STUB_PATH="$PWD/state/stub-session"
 
 # --- Phase A: the stub is exactly one line, notice or no notice ---
@@ -36,8 +33,7 @@ stub_lines=$(wc -l < "$KITTY_STUB_PATH")
 grep -q '^launch ' "$KITTY_STUB_PATH" || {
   echo "FAIL(A): stub's single line is not a launch directive"; exit 1; }
 
-# Resume argv is canonical and contains no automatically-submitted
-# recovery prompt. The note itself proves the rich context still exists.
+# Resume argv is canonical and carries no auto-submitted recovery prompt.
 kitty-restore-session --dump-panes > state/panes.json
 if jq -e '.[].cmd[]? | select(test("restored by kitty"))' \
     state/panes.json > /dev/null; then
@@ -73,9 +69,8 @@ grep -qF -- "--env KITTY_RESTORE_NOTE=$note" "$KITTY_STUB_PATH" || {
   echo "FAIL(A): pane 0 launch does not carry KITTY_RESTORE_NOTE"
   exit 1; }
 
-# Codex recovery notes always name the recorded cwd. Git repositories
-# get a bounded dirty/staged summary; non-Git directories say explicitly
-# that no status is available instead of silently omitting the cwd.
+# Codex recovery notes always name the recorded cwd: Git repositories get a
+# bounded dirty/staged summary, non-Git directories say no status exists.
 codex_sid=66666666-aaaa-4666-8666-666666666666
 codex_note_case() { # <label> <cwd>
   local label="$1" case_cwd="$2"
@@ -131,17 +126,8 @@ grep -qF 'Git status unavailable (not a Git working tree or status probe failed)
   echo "FAIL(A/Codex): non-Git note did not explain missing status"; exit 1; }
 
 # --- Phase A2: the sanitiser's alphabet is kitty's, not wc's ---
-#
-# Phase A counts with `wc -l`, which sees U+000A and nothing else.
-# kitty does not: kitty/session.py:249 is `for line in
-# raw.splitlines()`, and str.splitlines() breaks on TEN code points.
-# A sanitiser missing any of them writes a stub that is one line to
-# `wc` and several to kitty — and the writer's own single-line
-# invariant, sharing the same character class, cannot see it either.
-#
-# The alphabet is enumerated from CPython at fixture-build time, so
-# this phase covers whatever str.splitlines() actually breaks on
-# rather than whatever a comment claims it does.
+# kitty splits a session file with str.splitlines(), which breaks on more
+# code points than the U+000A `wc -l` counts; the list comes from CPython.
 mkdir -p breaks
 python3 @mkBreakFixtures@ "$PWD/breaks" > state/break-labels
 echo "str.splitlines() breaks on:" \
@@ -177,11 +163,8 @@ while read -r label; do
 done < state/break-labels
 
 # --- Phase B: pane 0 receives no prompt argv; hook types one draft ---
-#
-# Driven through the STUB rather than by calling --exec-pane0 bare:
-# the argv kitty parses off the launch line is half of what decides
-# what pane 0 becomes (phase J), so a test that skips the line is
-# testing a call nothing makes.
+# Driven through the stub, not a direct --exec-pane0 call: the launch line's
+# argv is half of what pane 0 becomes (phase J).
 export ARGV_OUT="$PWD/state/pane0-argv"
 python3 @mkStubExec@ "$KITTY_STUB_PATH" 2> state/pane0-stderr
 echo "--- pane0 stderr ---"; cat state/pane0-stderr
@@ -351,9 +334,8 @@ cmp -s "$note" "$atomic_note" || {
   diff -u "$note" "$atomic_note" || true
   exit 1; }
 
-# Legacy loose leaf symlinks are cleanup inputs now that active notes are
-# generation-scoped. Unlink the legacy name without following it, keep the
-# canary untouched, and launch only from the private generation.
+# A leaf symlink of the legacy layout is unlinked without being followed;
+# launch uses only the private generation.
 leaf_state="$PWD/fx/leaf-symlink-state"
 leaf_dir="$leaf_state/claude/kitty-restore"
 mkdir -p "$leaf_dir"
@@ -398,10 +380,9 @@ grep -q -- '--env KITTY_RESTORE_NOTE=.*/generation-' \
   exit 1
 }
 
-# Existing state directories are repaired to private mode. A symlink at
-# the restore-directory boundary is refused without touching its target;
-# pane 0 degrades to a plain shell instead of launching an agent whose
-# pickup note cannot be trusted.
+# State directories are repaired to private mode. A symlink at the
+# restore-directory boundary is refused without touching its target, and
+# pane 0 degrades to a plain shell.
 mode_state="$PWD/fx/mode-state"
 mkdir -p "$mode_state/claude/kitty-restore"
 chmod 755 "$mode_state/claude/kitty-restore"
@@ -433,10 +414,9 @@ if grep -qE -- '--exec-pane0|KITTY_RESTORE_NOTE' \
   exit 1
 fi
 
-# Kitty's session parser expands `$VARS` after tokenization. A literal
-# dollar or splitlines character in pane 0's state path is therefore
-# unrepresentable without changing the path. Fail closed on note/draft
-# injection while still emitting a plain-shell launch stub.
+# Kitty's session parser expands `$VARS` after tokenization, so a `$` or
+# splitlines character in pane 0's state path cannot be represented. The
+# note/draft injection fails closed; the stub still launches a plain shell.
 dollar_state="$PWD/fx/\$UNSET-state"
 (
   export XDG_STATE_HOME="$dollar_state"
@@ -459,15 +439,10 @@ grep -qx 'launch' state/stub-line-state || {
   exit 1; }
 
 # --- Phase C: grid dispatch counts real panes only ---
-#
-# kitty-pane-add picks vsplit / hsplit-left / hsplit-right / new-tab
-# from the number of windows in the active tab, assuming that number
-# starts at 1. An `__show_error__` overlay makes it start at 2, and
-# every subsequent pane lands in one column — the user-visible
-# "stacked instead of a 2x2 grid".
-#
-# Never uses /tmp/kitty.sock-*: those belong to the user's live
-# kitty. KITTY_LISTEN_ON points kitty-pane-add at the fake instead.
+# kitty-pane-add picks its split from the window count of the active tab, so
+# an `__show_error__` overlay counted as a pane stacks every later pane in
+# one column. /tmp/kitty.sock-* belongs to the user's live kitty;
+# KITTY_LISTEN_ON points kitty-pane-add at the fake instead.
 mkdir -p grid
 python3 @mkGridFixtures@ "$PWD/grid"
 cat > fakebin/kitty <<'STUB'
@@ -484,10 +459,8 @@ if [ "$4" = "ls" ]; then
   fi
   exit 0
 fi
-# A non-ls command means kitty has actually been driven. When the
-# caller armed LS_SWITCHED that is the moment the modelled user
-# alt-tabs to another kitty OS window, so every later `ls` reports
-# a different one as focused.
+# With LS_SWITCHED armed, the first non-ls command models the user switching
+# OS window: later `ls` calls report another one focused.
 if [ -n "${LS_SWITCHED:-}" ]; then : > "$LS_SWITCHED"; fi
 shift 3
 printf '%s\n' "$*" >> "$KITTY_CMD_LOG"
@@ -508,14 +481,8 @@ pane_add() { # <fixture-name>
   cat "$KITTY_CMD_LOG"
 }
 
-# 1 real pane + an internal overlay must dispatch as ONE pane:
-# a plain vsplit, no focus-window hop.
-#
-# The overlay class is not `__show_error__` plus `ask`: kitty
-# opens `hints`, `unicode_input` and `command-palette` from its
-# own default bindings through the same call, and `resize_window`
-# through the +runpy branch of it. Each of those is a window a
-# snapshot can capture and a restore can bring back as a pane.
+# One real pane plus an internal overlay must dispatch as one pane: a plain
+# vsplit, no focus-window hop.
 for case in error-overlay ask-dialog hints-overlay \
             unicode-input-overlay command-palette-overlay \
             resize-window-overlay; do
@@ -531,8 +498,8 @@ for case in error-overlay ask-dialog hints-overlay \
   fi
 done
 
-# Controls: two genuine panes — including a public kitten the user
-# ran themselves — must still take the 2-pane branch.
+# Controls: two genuine panes, one of them a public kitten the user ran,
+# must still take the 2-pane branch.
 for case in two-real user-kitten; do
   pane_add "$case"
   grep -q '^focus-window --match=id:1' "$PWD/state/$case.log" || {
@@ -559,9 +526,9 @@ fi
   echo "FAIL(C/convert): expected exactly one launch directive"
   exit 1; }
 
-# last.session is a session file too, and a claude pane's live argv
-# carries the restore notice kitty-pane-add handed it — so convert
-# can emit the same multi-line directive that broke the stub.
+# last.session is a session file too, and a claude pane's live argv carries
+# the restore notice kitty-pane-add gave it, so convert can emit the same
+# multi-line directive.
 kitty-session-convert < grid/multiline-cmd.json > state/multi.session
 echo "--- converted multiline-cmd ---"; cat state/multi.session
 [ "$(wc -l < state/multi.session)" -eq 2 ] || {
@@ -575,9 +542,8 @@ echo "--- converted multiline-cmd ---"; cat state/multi.session
   echo "FAIL(C/convert): expected exactly one launch directive"
   exit 1; }
 
-# The normal cold restore already canonicalizes Codex to
-# `codex resume <UUID>`. last.session is independently executable and
-# must enforce the same no-replayed-prompt boundary.
+# last.session is executable on its own, so it too renders Codex as
+# `codex resume <UUID>` and replays no prompt.
 kitty-session-convert < grid/codex-with-id.json \
   > state/codex-with-id.session
 grep -qxF \
@@ -674,17 +640,8 @@ for label in mixed-ambiguous claude-print-short claude-print-long \
 done
 
 # --- Phase D: snapshot retention ---
-#
-# The 60s save timer had no rotation and no guard, so within
-# minutes of the bad restore the degraded topology overwrote the
-# good 6-pane snapshot, and then the single surviving pane
-# overwrote that. By the third relaunch load_panes() returned one
-# pane, hit `len(panes) <= 1`, and returned early: "nothing
-# opened", with the good state unrecoverable.
-#
-# Thresholds are READ OUT of the deployed script rather than
-# transcribed here, so this phase tests the shipped inputs and
-# fails if they are renamed away.
+# Thresholds are read from the deployed script, so renaming them fails this
+# phase.
 commit_bin=$(command -v kitty-session-commit)
 KEEP=$(sed -n 's/^HISTORY_KEEP = \([0-9]*\)$/\1/p' "$commit_bin")
 GRACE=$(sed -n 's/^COLLAPSE_GRACE_S = \([0-9]*\)$/\1/p' "$commit_bin")
@@ -728,8 +685,7 @@ have_hist() { # <pane-count>
 [ "$(real_panes sess/snapshot.json)" -eq 6 ] || {
   echo "FAIL(D1): committed snapshot is not the candidate"; exit 1; }
 
-# D2 — the incident: a 1-pane snapshot arriving one tick after a
-# 6-pane one must NOT overwrite it.
+# D2: a 1-pane snapshot one tick after a 6-pane one must not overwrite it.
 [ "$(commit_rc cands/c1.json)" -eq 3 ] || {
   echo "FAIL(D2): a 6-pane snapshot was overwritten by a 1-pane one"
   echo "  within the grace window — this is the 2026-09-04 loss."
@@ -737,9 +693,8 @@ have_hist() { # <pane-count>
 [ "$(real_panes sess/snapshot.json)" -eq 6 ] || {
   echo "FAIL(D2): prior good snapshot was not preserved"; exit 1; }
 
-# D3 — the guard counts REAL panes. 3 real + 1 error overlay is a
-# collapse from 6; counting the overlay would make it 4 and let the
-# degraded snapshot through.
+# D3: the guard counts real panes. 3 real + 1 error overlay is a collapse
+# from 6; counting the overlay would make it 4 and let it through.
 [ "$(commit_rc cands/c3-plus-overlay.json)" -eq 3 ] || {
   echo "FAIL(D3): a kitty overlay window padded the pane count and"
   echo "  disarmed the collapse guard."
@@ -759,9 +714,8 @@ have_hist 6 || {
   echo "FAIL(D4): the outgoing 6-pane snapshot was not retained"
   exit 1; }
 
-# D5 — history holds distinct topologies, not ticks. A session that
-# sits at the same size cannot flush the good history out by
-# waiting, which is what a 60s timer would otherwise do.
+# D5: history holds distinct topologies, not ticks, so a session idling at
+# one size cannot flush it.
 [ "$(commit_rc cands/c5.json)" -eq 0 ] || exit 1
 before=$(ls sess/history | wc -l)
 [ "$(commit_rc cands/c5.json)" -eq 0 ] || exit 1
@@ -827,26 +781,10 @@ if have_hist 2; then
   exit 1
 fi
 
-# D10 — the history must keep the FRESHEST snapshot of a topology
-# size, not the first one it ever saw at that size.
-#
-# D5 and D6 above both use identical fixtures on either side of the
-# comparison, so neither can see this: a ring keyed on pane count
-# alone treats "6 panes" as one thing, and a 6-pane entry rotated in
-# days ago makes today's 6-pane snapshot look like a duplicate. It
-# is not — it is the only copy holding the CURRENT session ids, and
-# it is the one the incident replay destroys:
-#
-#   1. a 6-pane snapshot rotates into history (stale sids);
-#   2. the session goes on running, snapshot.json is replaced by a
-#      fresh 6-pane one (live sids) — same count, so no rotation;
-#   3. kitty dies, the restore comes back with one pane. The
-#      collapse guard refuses it while it is fresh...
-#   4. ...and stops refusing once the broken state has outlived the
-#      grace window, at which point the fresh 6-pane snapshot is
-#      overwritten. If the rotation on the way out is skipped as a
-#      duplicate, the live state is gone and only the stale copy
-#      remains — the exact loss the ring exists to prevent.
+# D10: history keeps the freshest snapshot per topology size. A ring keyed
+# on count alone skips rotating a fresh 6-pane snapshot as a duplicate of a
+# stale one, so once a collapse outlives the grace window only the stale
+# copy (old sids) remains.
 mkdir -p sess2
 python3 @mkSnapshot@ 6 cands/stale6.json - stale
 python3 @mkSnapshot@ 6 cands/fresh6.json - fresh
@@ -885,9 +823,8 @@ if ! grep -q 'fresh' state/hist-markers; then
   echo "  the ring in place."
   exit 1
 fi
-# One slot per topology size: the fresh entry REPLACED the stale one
-# rather than being appended beside it, so a session that churns
-# between two sizes cannot flush the ring.
+# One slot per topology size: the fresh entry replaced the stale one, so a
+# session that churns between two sizes cannot flush the ring.
 [ "$(ls sess2/history | wc -l)" -eq 1 ] || {
   ls -la sess2/history
   echo "FAIL(D10): history holds more than one entry for a single"
@@ -895,24 +832,9 @@ fi
   exit 1; }
 
 # --- Phase E: kitty-panes-reflow ---
-#
-# Reflow takes the panes a RUNNING kitty already has and moves them
-# into the same 2x2-per-tab grid kitty-pane-add creates, without
-# killing or respawning any of them (every step is a
-# `detach-window` re-parent). The two things that can go wrong here
-# are both invisible to a happy-path test:
-#
-#   * it churns a layout that was already right — the user is
-#     invited to run this on a hunch, so a spurious detach/focus
-#     storm across live claude panes is the headline bug;
-#   * it counts something that is not a pane (kitty's own overlay
-#     windows) and shifts every slot by one, which is exactly the
-#     2026-09-04 grid-dispatch failure one phase up.
-#
-# `--plan` renders the command sequence from a `kitty @ ls` payload
-# on stdin without talking to any kitty, so every assertion below
-# runs with no terminal and no socket — /tmp/kitty.sock-* belongs
-# to the user's live session and is never reachable from here.
+# Reflow moves a running kitty's panes into kitty-pane-add's 2x2-per-tab grid
+# with `detach-window` re-parents, never respawning them. `--plan` renders the
+# command sequence from a `kitty @ ls` payload on stdin, without a socket.
 mkdir -p reflow
 python3 @mkReflowFixtures@ "$PWD/reflow"
 
@@ -923,9 +845,9 @@ plan() { # <fixture-name>
   cat "$PWD/state/plan-$1.json"; echo
 }
 
-# E1 — an already-canonical layout plans NOTHING, in every
-# remainder shape, with a dragged divider (`bias`), and with
-# kitty's error overlay sharing a pane's group.
+# E1: an already-canonical layout plans nothing, in every remainder shape,
+# with a dragged divider (`bias`), and with kitty's error overlay sharing a
+# pane's group.
 for case in canonical-1 canonical-2 canonical-3 canonical-4 \
             canonical-4-plus-1 canonical-4-plus-2 \
             canonical-4-plus-3 canonical-4-biased \
@@ -940,10 +862,8 @@ for case in canonical-1 canonical-2 canonical-3 canonical-4 \
     exit 1; }
 done
 
-# E2 — and the no-op is a real no-op at the WIRE, not just in the
-# plan: driven against the fake kitty, an already-canonical session
-# must produce an empty command log — no detach, no focus-window,
-# no goto-layout.
+# E2: the no-op is a no-op on the wire too: against the fake kitty, an
+# already-canonical session produces an empty command log.
 reflow_run() { # <fixture-name>
   export LS_JSON="$PWD/reflow/$1.json"
   export KITTY_CMD_LOG="$PWD/state/reflow-$1.log"
@@ -959,28 +879,19 @@ reflow_run canonical-4
   echo "  focus change is a hard requirement, not an optimisation."
   exit 1; }
 
-# E3 — control for E2: a stacked session DOES reach the wire, so
-# E2 is not passing because the script is inert.
+# E3: control for E2. A stacked session does reach the wire, so E2 is not
+# passing because the script is inert.
 reflow_run stacked-6
 grep -q 'detach-window' "$PWD/state/reflow-stacked-6.log" || {
   echo "FAIL(E3): reflow issued no detach-window for six stacked"
   echo "  panes — E2 above would then be vacuous."
   exit 1; }
 
-# E4 — the exact sequence, step for step, against the call
-# sequence measured on real kitty 0.48.2 (tasks/findings.md).
-# `detach-window --target-tab id:T` is not an append: it vsplits
-# to the right of the TARGET TAB'S ACTIVE window
-# (layout/splits.py:629), so each detach must be preceded by a
-# focus-window naming its anchor, and `layout_action rotate 90`
-# (splits.py:780) reads the tab's active group — not the
-# command's --match — so the focus before each rotate is load
-# bearing too.
-# Each chunk opens by focusing its own anchor. That focus is not
-# cosmetic: `--target-tab new` creates its tab in the CURRENT OS
-# window, and focusing a window in the planned one is what makes
-# the planned one current (rc/focus_window.py ->
-# set_active_window(switch_os_window_if_needed=True)).
+# E4: the exact sequence. `detach-window --target-tab id:T` vsplits to the
+# right of the target tab's active window, and `layout_action rotate 90` acts
+# on the tab's active group, not --match, so each detach and rotate follows a
+# focus. Each chunk opens by focusing its anchor because `--target-tab new`
+# creates its tab in the current OS window.
 C1='[["focus",1],["detach-new",1],["layout-splits",1],
      ["focus",1],["detach-to",2,1],
      ["focus",1],["detach-to",3,1],["focus",3],["rotate"],
@@ -1010,11 +921,8 @@ for spec in "stacked-5 $T5" "stacked-6 $T6" "stacked-7 $T7"; do
     exit 1; }
 done
 
-# E5 — a kitty overlay window gets no grid slot of its own.
-# boss.py:2485-2494 creates `kitten __show_error__` with
-# overlay_for=<window id>, so it joins that pane's GROUP; counting
-# it as a pane is what stacked every restored pane into one column
-# on 2026-09-04.
+# E5: a kitty overlay window gets no grid slot. `kitten __show_error__` is
+# created with overlay_for=<window id>, so it joins that pane's group.
 plan stacked-3-overlay
 jq -e '[.steps[] | select(.[0] == "detach-new" or .[0] == "detach-to")]
        | length == 3' \
@@ -1038,8 +946,8 @@ jq -e '.noop == false and
   echo "  rebuilt without goto-layout splits."
   exit 1; }
 
-# E7 — four panes spread 2+2 over two tabs are four panes in the
-# WRONG PLACE: the canonical form for four is a single tab.
+# E7: four panes spread 2+2 over two tabs are misplaced; the canonical form
+# for four is a single tab.
 plan split-tabs-2-2
 jq -e '.noop == false and
        ([.steps[] | select(.[0] == "detach-new")] | length == 1) and
@@ -1049,12 +957,9 @@ jq -e '.noop == false and
   echo "  canonical tab."
   exit 1; }
 
-# E8 — `kitty @ ls` returns a LIST of OS windows. Reflow scopes to
-# exactly one (the focused one, whose panes are 201..203) and never
-# names a window belonging to the other. `detach-window
-# --target-tab new` creates its tab in the CURRENT OS window
-# (boss.py:3338), so planning against a non-focused one would
-# scatter its panes into the focused one.
+# E8: `kitty @ ls` returns a list of OS windows. Reflow plans only the
+# focused one (panes 201..203): `detach-window --target-tab new` creates its
+# tab in the current OS window, so planning another would scatter its panes.
 plan two-os-windows
 jq -e '.os_window == 2' \
   "$PWD/state/plan-two-os-windows.json" > /dev/null || {
@@ -1065,29 +970,18 @@ jq -e '[.steps[] | .[1:] | .[]]
   "$PWD/state/plan-two-os-windows.json" > /dev/null || {
   echo "FAIL(E8): the plan reaches into a second OS window."
   exit 1; }
-# E9 — focus restoration. Every detach makes its target tab active
-# and every anchor focus moves the cursor, so the last thing reflow
-# does must be putting the user back where they were.
+# E9: detaches and anchor focuses move the cursor, so the last step puts the
+# user's focus back.
 jq -e '.steps[-1] == ["focus", 201]' \
   "$PWD/state/plan-two-os-windows.json" > /dev/null || {
   echo "FAIL(E9): reflow does not restore the originally-focused"
   echo "  window."
   exit 1; }
 
-# E10 — reflow must stay bound to the OS window it PLANNED
-# against. `detach-window --target-tab new` builds its tab in
-# whatever OS window is current when it runs (boss.py:3325 ->
-# current_os_window()), and `action layout_action rotate|equalize`
-# hits the ambient active window (rc/action.py sends its --match
-# as `match_window`, which windows_for_match_payload never reads,
-# so it falls through to boss.active_window). If the user alt-tabs
-# to a second kitty OS window mid-reflow, or a second reflow
-# races, the panes scatter into a window nobody planned for and an
-# untouched tab's pair gets flipped.
-#
-# The fake kitty starts serving a payload in which a DIFFERENT OS
-# window is focused the moment reflow drives its first command.
-# Refusing loudly is the requirement; carrying on is not.
+# E10: reflow stays bound to the OS window it planned against: `--target-tab
+# new` builds in the current OS window and `layout_action` acts on the active
+# window, whatever --match says. The fake kitty reports another OS window
+# focused from reflow's first command on; reflow must refuse.
 (
   export LS_JSON="$PWD/reflow/stacked-6.json"
   export LS_JSON_2="$PWD/reflow/race-after.json"
@@ -1117,16 +1011,9 @@ jq -e '.steps[-1] == ["focus", 201]' \
     echo "  crash."
     exit 1; }
 
-  # E10b — and the user actually HEARS it. The only invocation
-  # they make is the ctrl+shift+r binding, which runs reflow
-  # through `launch --type=background`: kitty spawns such a
-  # process with its OWN stdout and stderr
-  # (boss.run_background_process), so stderr goes to kitty's log
-  # and into no window at all. Measured under Xvfb against kitty
-  # 0.48.2 -- a background launch printing to both streams left
-  # the text in kitty's stderr log, and `kitty @ get-text` over
-  # every window found none of it. A refusal nobody can hear
-  # leaves a visibly half-rebuilt layout and no way to know why.
+  # E10b: the refusal must be visible. ctrl+shift+r runs reflow through
+  # `launch --type=background`, whose stdout and stderr go to kitty's log, not
+  # to any window, so the notice has to be an overlay.
   grep -q 'launch --type=overlay' "$KITTY_CMD_LOG" || {
     echo "FAIL(E10b): the refusal went to stderr only, which on the"
     echo "  ctrl+shift+r path is kitty's log. The user is left with"
@@ -1144,10 +1031,8 @@ jq -e '.steps[-1] == ["focus", 201]' \
     exit 1; }
 ) || exit 1
 
-# E11 — two reflows must not interleave. Each plans against a
-# topology the other is halfway through rebuilding, and both drive
-# the same ambient focus. The lock is held for the whole run, so a
-# second invocation refuses instead of issuing a single command.
+# E11: two reflows must not interleave. The lock is held for the whole run,
+# so a second invocation refuses before moving anything.
 lockdir="$XDG_CACHE_HOME/kitty-session"
 mkdir -p "$lockdir"
 (
@@ -1171,8 +1056,7 @@ mkdir -p "$lockdir"
     echo "  something had already been issued."
     exit 1
   fi
-  # The one command it may issue is the notice itself: a refusal
-  # the user cannot hear is the E10b failure in another costume.
+  # The one command it may issue is the notice overlay (see E10b).
   grep -q 'launch --type=overlay' "$KITTY_CMD_LOG" || {
     echo "FAIL(E11): the lock refusal is invisible on the"
     echo "  ctrl+shift+r path, where stderr goes to kitty's log."
@@ -1182,25 +1066,9 @@ mkdir -p "$lockdir"
     exit 1; }
 ) || exit 1
 
-# E12 — and a stop NOBODY wrote a refusal for gets the same
-# treatment. execute() re-reads `kitty @ ls` between steps
-# (_resolve_tab, _require_os_window), so a kitty that answers with
-# anything json.loads() rejects raises JSONDecodeError from the
-# MIDDLE of a rebuild. Only SystemExit was surfaced, so that landed
-# as a bare traceback on stderr -- which on the ctrl+shift+r path is
-# kitty's log -- leaving a half-rebuilt layout and a stolen focus
-# with no message at all. Same inaudibility class as E10b, reached
-# by a different exception.
-#
-# Measured on the built derivation before the fix, with the fake
-# kitty answering `ls` with `kitty: connection refused` from the
-# first non-ls command onward:
-#
-#   $ kitty-panes-reflow
-#   json.decoder.JSONDecodeError: Expecting value: line 1 column 1
-#   rc=1
-#   --- commands issued ---
-#   focus-window --match=id:1      <- focus moved, nothing surfaced
+# E12: an unanticipated exception gets the same treatment. execute()
+# re-reads `kitty @ ls` between steps, so non-JSON from kitty raises
+# JSONDecodeError mid-rebuild.
 printf '%s\n' 'kitty: connection refused' > "$PWD/state/broken-ls"
 (
   export LS_JSON="$PWD/reflow/stacked-6.json"
@@ -1238,8 +1106,6 @@ printf '%s\n' 'kitty: connection refused' > "$PWD/state/broken-ls"
     echo "  module's own chrome, so a snapshot taken while it is up"
     echo "  restores it as a pane."
     exit 1; }
-  # The log keeps the detail: an overlay is one line, and whoever
-  # debugs this afterwards needs the frames.
   grep -q 'Traceback' "$PWD/state/reflow-broken.err" || {
     echo "FAIL(E12): surfacing the error swallowed the traceback, so"
     echo "  there is nothing left to debug from."
@@ -1247,22 +1113,10 @@ printf '%s\n' 'kitty: connection refused' > "$PWD/state/broken-ls"
 ) || exit 1
 
 # --- Phase F: a restored claude pane lands in claude-egress.slice --
-#
-# The slice is a SECURITY CONTROL: modules/nixos/
-# claude-egress-observe.nix binds an nftables rule to that cgroup's
-# inode, so a Claude Code running outside it is unobserved while
-# looking exactly like an observed one. Restore starts claude two
-# ways -- an execvp for pane 0 and `kitty @ launch --` for panes
-# 1..N -- and both spawn children of kitty, which lives in the
-# desktop session's own scope. Every restored session was therefore
-# silently unconfined, and the user's egress report under-counted
-# rather than warning.
-#
-# The policy itself (resolve the binary at call time, probe the
-# scope, degrade LOUDLY) lives once, in `_claude_slice` from
-# home/claude-egress-slice.nix. These assertions are about the
-# restore path REACHING it, and about the recorded claude argv
-# surviving the trip intact.
+# The slice is a security control: modules/nixos/claude-egress-observe.nix
+# binds an nftables rule to that cgroup, so a Claude Code outside it is
+# unobserved yet looks observed. Restore starts claude by execvp (pane 0) and
+# by `kitty @ launch --` (panes 1..N); both must go through `_claude_slice`.
 
 # F1 — pane 0's recorded launch argv is the slice launcher, with
 # the exact canonical Claude resume argv inside it and no prompt.
@@ -1297,26 +1151,18 @@ jq -e '.cmd | index("--resume") != null' "$pane0_json" > /dev/null || {
   echo "FAIL(F1): the resume argv did not survive being wrapped."
   exit 1; }
 
-# F2 — and the fallback is LOUD. Nothing defines _claude_slice in
-# this sandbox, so --exec-pane0 above took the degraded branch: it
-# must have SAID it was unobserved and still started the session
-# (phase B already asserted the argv it started with).
+# F2: the fallback is loud. Nothing defines _claude_slice in this sandbox, so
+# --exec-pane0 took the degraded branch: it must say so and still start the
+# session.
 grep -q 'claude-egress: UNOBSERVED' state/pane0-stderr || {
   echo "FAIL(F2): the launcher fell back to running claude outside"
   echo "  the slice without saying so. A session that is unobserved"
   echo "  but looks observed is the whole failure this guards."
   exit 1; }
 
-# F3 — panes 1..N take the same path. The restore loop hands each
-# one to kitty-pane-add, so the wrapper has to be in the argv that
-# reaches `kitty @ launch --`.
-#
-# kitty-restore-session finds its kitty by globbing
-# /tmp/kitty.sock-* — it runs before kitty exists, so it has no
-# KITTY_LISTEN_ON to prefer. The stdenv build sandbox has its own
-# private, EMPTY /tmp (verified: `ls -la /tmp` inside a sandboxed
-# derivation lists nothing), so planting a stand-in there cannot
-# reach the user's live session sockets.
+# F3: panes 1..N take the same path, so the wrapper must be in the argv that
+# reaches `kitty @ launch --`. The exported KITTY_LISTEN_ON leads restore to
+# the fake kitty; the build sandbox's /tmp is private and empty.
 : > /tmp/kitty.sock-1
 export LS_JSON="$PWD/grid/two-real.json"
 export KITTY_CMD_LOG="$PWD/state/restore-launch.log"
@@ -1327,9 +1173,8 @@ grep -q '^launch .*_claude_slice' "$KITTY_CMD_LOG" || {
   echo "FAIL(F3): a restored claude pane was launched as a bare"
   echo "  claude, so panes 1..N run outside claude-egress.slice."
   exit 1; }
-# Control: the shell pane in the same restore is NOT wrapped. The
-# slice is for Claude Code; putting a shell in it would make the
-# egress report meaningless.
+# Control: the shell pane in the same restore is not wrapped; a shell in the
+# slice would distort the egress report.
 [ "$(grep -c '^launch .*_claude_slice' "$KITTY_CMD_LOG")" -eq 1 ] || {
   echo "FAIL(F3): the wrapper was applied to something that is not"
   echo "  claude — over-wrapping poisons the observed cgroup."
@@ -1339,8 +1184,6 @@ grep -qF -- "--env KITTY_RESTORE_NOTE=" "$KITTY_CMD_LOG" || {
   echo "  recovery-note path through kitty-pane-add."
   exit 1; }
 
-# Environment names are data accepted by kitty-pane-add. Reject an
-# invalid name before issuing any remote-control launch.
 before_launches=$(wc -l < "$KITTY_CMD_LOG")
 bad_env_rc=0
 kitty-pane-add --env 'bad-name=value' -- /bin/sh \
@@ -1352,17 +1195,10 @@ kitty-pane-add --env 'bad-name=value' -- /bin/sh \
   echo "FAIL(F3): invalid --env still reached kitty remote control"
   exit 1; }
 
-# F4 — every consumer must see THROUGH the launcher. kitty records
-# `window.cmdline` as what it spawned, which after a restore is the
-# launcher; that field is exactly what identifies a ZOMBIE pane
-# (claude gone, an orphaned stdio MCP server still holding the
-# pty). If the enricher stops recognising it, the first restore
-# strips the pane of its claude identity and the second relaunches
-# the orphan.
-#
-# The wrapper argv is taken from pane0-launch.json rather than
-# transcribed, so this cannot pass against a launcher shape the
-# writer no longer emits.
+# F4: consumers must see through the launcher. kitty records
+# `window.cmdline` as what it spawned, the launcher after a restore, and that
+# field identifies a zombie pane (claude gone, an orphaned stdio MCP server
+# still holding the pty).
 ZSID="99999999-8888-7777-6666-555555555555"
 printf '%s\t%s\t%s\t%s\n' 501 "$ZSID" /tmp 0 > state/zombie.tsv
 jq -c --arg sid "$ZSID" '
@@ -1384,10 +1220,8 @@ jq -e --arg sid "$ZSID" \
   echo "  orphaned MCP server instead."
   exit 1; }
 
-# F5 — last.session is a session file a human can feed back to
-# `kitty --session`, so it has to be an honest rendering of what
-# restore does. A bare `launch claude` there hands whoever uses it
-# an unobserved session. Still exactly one directive per pane.
+# F5: last.session can be fed back to `kitty --session`, so it renders
+# claude panes through the slice launcher too, one directive per pane.
 kitty-session-convert < state/zombie-ls.json > state/zombie.session
 echo "--- converted zombie ---"; cat state/zombie.session
 grep -q '^launch .*_claude_slice' state/zombie.session || {
@@ -1402,28 +1236,11 @@ python3 @mkLineCheck@ state/zombie.session 1 || {
   exit 1; }
 
 # --- Phase G: a save that cannot commit must not stay green -----
-#
-# kitty-session-save exited 0 for every kitty-session-commit rc, and
-# only rc 0 regenerated last.session. A persistently crashing commit
-# therefore stopped snapshots updating FOREVER while the systemd
-# unit stayed green — and the staleness only surfaced at the next
-# crash, restoring state from whenever the breakage started.
-#
-# rc 3 (the collapse guard refusing) and enrich rc 2 (the
-# partial-snapshot guard) are DESIGNED outcomes and have to stay
-# silent; the timer fires every 60s and a guard doing its job is not
-# news. Anything else is a bug, and it surfaces the systemd way: a
-# message on stderr and a non-zero exit, which puts the unit in
-# `systemctl --user --failed`. Deliberately NOT a desktop
-# notification — at one tick a minute that would be unusable, and
-# the failed unit is already where a user looks.
-#
-# kitty-session-save is a writeShellApplication, so its PATH is
-# pinned to its runtimeInputs and no directory can shadow them.
-# Exported bash FUNCTIONS can — bash resolves a function ahead of
-# PATH — so the script under test is the one the primary host installs, byte
-# for byte, with only the exit codes of the three programs it calls
-# chosen by the test.
+# Only commit rc 0 regenerates last.session. Commit rc 3 (collapse guard) and
+# enrich rc 2 (partial-snapshot guard) are designed outcomes and stay silent;
+# any other rc must reach stderr and exit non-zero, which fails the unit.
+# Bash resolves an exported function before PATH, so the real script runs
+# with the programs it calls replaced by functions.
 save_bin=$(command -v kitty-session-save)
 mkdir -p gsave
 save_case() { # <label> <enrich-rc> <commit-rc>
@@ -1454,9 +1271,8 @@ show_case() { # <label>
   cat "gsave/$1.err"
 }
 
-# G1 — control: the collapse guard refusing is a normal outcome.
-# Exit 0, nothing on stderr, and last.session left in step with the
-# snapshot it was rendered from.
+# G1: control. A collapse-guard refusal exits 0, writes nothing to stderr
+# and leaves last.session alone.
 g1=$(save_case guard-refused 0 3); show_case guard-refused
 [ "$g1" -eq 0 ] || {
   echo "FAIL(G1): a collapse-guard refusal (rc 3) failed the save"
@@ -1471,8 +1287,8 @@ g1=$(save_case guard-refused 0 3); show_case guard-refused
   echo "  guard refused to write."
   exit 1; }
 
-# G2 — the finding: any OTHER commit rc means snapshots have
-# silently stopped updating, and must not leave the unit green.
+# G2: any other commit rc means snapshots stopped updating, and must fail
+# the unit.
 g2=$(save_case commit-crashed 0 1); show_case commit-crashed
 [ "$g2" -ne 0 ] || {
   echo "FAIL(G2): kitty-session-commit crashed and the save unit"
@@ -1515,12 +1331,9 @@ g5=$(save_case happy 0 0); show_case happy
   exit 1; }
 
 # --- Phase H: the stub kitty EXECUTES is not left in /tmp -------
-#
-# kitty runs the launch directives in the stub, so the stub is a
-# program. Its default path was /tmp/kitty-stub-session — a fixed
-# name in a world-writable directory — and _write_atomic used
-# open('w'), which follows a symlink planted at the path it is
-# about to write. Cheap to close, and the file is executed.
+# kitty runs the stub's launch directives, so the stub is a program: it must
+# not sit at a fixed name in world-writable /tmp, and its writer must not
+# follow a symlink planted at the path.
 mkdir -p hstub
 (
   export XDG_CACHE_HOME="$PWD/hstub"
@@ -1537,16 +1350,14 @@ mkdir -p hstub
   echo "  own cache dir. A predictable name in world-writable /tmp"
   echo "  is a file kitty then executes."
   exit 1; }
-# The sandbox's /tmp is private and starts empty (verified), so
-# this says the default really moved, not that something cleaned up.
+# The sandbox's /tmp is private and starts empty, so this shows the default
+# moved, not that something cleaned up.
 [ ! -e /tmp/kitty-stub-session ] || {
   echo "FAIL(H1): a stub was still written to /tmp."; exit 1; }
 
-# H2 — writer and reader must agree. The wrapper is what hands the
-# path to kitty; a default that drifts means kitty is fed a stale
-# stub describing a different session, or none at all.
-# PATH puts the harness's fake kitty first, so name the wrapper by
-# the package under test rather than by lookup.
+# H2: writer and reader must agree on the default path, or kitty is fed a
+# stale stub or none. PATH puts the fake kitty first, so the wrapper is
+# found next to the package under test.
 wrapper_bin="$(dirname "$(command -v kitty-restore-session)")/kitty"
 grep -q 'kitty-session/stub-session' "$wrapper_bin" || {
   grep -n 'stub=' "$wrapper_bin" || true
@@ -1554,11 +1365,9 @@ grep -q 'kitty-session/stub-session' "$wrapper_bin" || {
   echo "  old location, so the writer and the reader disagree."
   exit 1; }
 
-# H2b — cold-start serialization begins before socket inspection and
-# the destructive stale-identity wipe. Hold the production lock, invoke
-# the real wrapper with a harmless --version command, and observe the
-# TSV while the contender is blocked. The old wrapper deleted the TSV
-# before it ever opened restore.lock, so this assertion fails there.
+# H2b: cold-start serialization begins before socket inspection and the
+# stale-identity wipe. Hold the production lock, run the real wrapper with a
+# harmless --version, and check the TSV while the contender is blocked.
 wrapper_cache="$PWD/fx/wrapper-order-cache"
 wrapper_dir="$wrapper_cache/kitty-session"
 mkdir -p "$wrapper_dir"
@@ -1591,11 +1400,8 @@ grep -qi kitty state/wrapper-version.out || {
   echo "FAIL(H2b): ordinary no-session wrapper invocation did not run"
   exit 1; }
 
-# H3 — and the write itself does not follow a symlink. _write_atomic
-# writes <path>.tmp and renames, so <path>.tmp is the plantable
-# name; following it truncates whatever it points at and then
-# renames the LINK into place, leaving kitty executing a file an
-# attacker still owns.
+# H3: a symlink planted at the predictable name <path>.tmp is not followed;
+# _write_atomic writes through a mkstemp name.
 mkdir -p hlink/kitty-session
 echo "canary contents" > hlink/canary
 ln -sfn "$PWD/hlink/canary" "$PWD/hlink/stub-session.tmp"
@@ -1606,10 +1412,8 @@ ln -sfn "$PWD/hlink/canary" "$PWD/hlink/stub-session.tmp"
      "$XDG_CACHE_HOME/kitty-session/snapshot.json"
   kitty-restore-session --emit-stub
 ) 2> state/hlink.err || true
-# The refusal surfaces as an ELOOP from os.open — that traceback
-# is the assertion passing, not a fault. The wrapper already
-# treats a failed --emit-stub as "launch plain kitty", which is
-# the right outcome for a stub path someone else is holding.
+# Only the canary is asserted: the wrapper treats a failed --emit-stub as
+# "launch plain kitty".
 echo "--- symlink attempt stderr ---"; cat state/hlink.err
 [ "$(cat hlink/canary)" = "canary contents" ] || {
   echo "canary now: $(cat hlink/canary)"
@@ -1618,13 +1422,8 @@ echo "--- symlink attempt stderr ---"; cat state/hlink.err
   exit 1; }
 
 # --- Phase I: the session state is the user's alone -------------
-#
-# snapshot.json, the history ring and pane0-launch.json record
-# cwds, window titles, argv and claude session ids. There are no
-# secrets in them — per-pane env in a snapshot is KITTY_WINDOW_ID
-# and PWD — but they are nobody else's business either, and the
-# default 0644-in-0755 left them readable by anyone on the host,
-# contained only by home-manager's homeMode 700.
+# snapshot.json, the history ring and pane0-launch.json record cwds, titles,
+# argv and claude session ids: not secret, but private.
 mode_is() { # <path> <mode>
   local got
   got=$(stat -c %a "$1")
@@ -1654,30 +1453,15 @@ mode_is hstub/kitty-session/stub-session 600
 mode_is imode/kitty-session 700
 
 # --- Phase J: the pane-0 launcher is never a pane's command ------
-#
-# `--exec-pane0` is a LAUNCHER, not a command. kitty records a
-# window's cmdline as what it SPAWNED, so after a restore pane 0's
-# cmdline is that launcher, and the next snapshot reads it back.
-# While the launch line carried no argv after the flag, that record
-# was `[kitty-restore-session, --exec-pane0]` — the stub's own
-# launch line, stored as pane 0's command. Measured on the built
-# derivation before the fix, from a snapshot whose pane 0 was a
-# zombie claude (and identically from one whose pane 0 was an
-# ordinary shell, since both fall past the foreground-claude arm
-# onto window.cmdline):
-#
-#   $ timeout 3 kitty-restore-session --exec-pane0
-#   rc=124 after 3s          <- killed; no output, 100% CPU
-#
-# and the same record restored into pane N would have re-read
-# pane0-launch.json and duplicated pane 0's `claude --resume <sid>`
-# onto a second pane — the corruption claimed_sids exists to stop.
+# kitty records a window's cmdline as what it spawned, so after a restore
+# pane 0's cmdline is the `--exec-pane0` launcher and the next snapshot reads
+# it back. A launch line with nothing after the flag would record
+# `[kitty-restore-session, --exec-pane0]` as pane 0's command: an exec loop,
+# or in pane N a duplicate of pane 0's `claude --resume <sid>`.
 rs_exe=$(command -v kitty-restore-session)
 mkdir -p jloop/kitty-session
 
-# An orphaned stdio MCP server: what is left holding the pty in the
-# zombie case, and the only thing a poisoned record leaves to fall
-# back to.
+# An orphaned stdio MCP server: what holds the pty in the zombie case.
 cat > fakebin/orphan-mcp <<'STUB'
 #!/bin/sh
 : > "$ORPHAN_RAN"
@@ -1686,8 +1470,7 @@ STUB
 chmod +x fakebin/orphan-mcp
 export ORPHAN_RAN="$PWD/state/orphan-ran"
 
-# J1 — a snapshot ALREADY carrying the poisoned record (every
-# snapshot taken after a pre-fix restore does) must not produce a
+# J1: a snapshot already carrying the poisoned record must not produce a
 # stub that points back at the launcher.
 jq -n --arg rs "$rs_exe" --arg orphan "$PWD/fakebin/orphan-mcp" '
   [{tabs:[{layout:"splits",windows:[{
@@ -1711,10 +1494,9 @@ jq -e '.cmd | (length < 2 or .[1] != "--exec-pane0")' \
   echo "  back here: an exec loop at 100% CPU, session lost, and"
   echo "  nothing the user can do about it."
   exit 1; }
-# The pane's live foreground process is all a poisoned record leaves
-# to go on, and it is the right answer for the ordinary case (pane 0
-# is a shell). Assert it, so "not the launcher" cannot be satisfied
-# by dropping the pane instead.
+# The pane's live foreground process is all a poisoned record leaves, and the
+# right answer when pane 0 is a shell. Asserted so that dropping the pane
+# cannot pass as "not the launcher".
 jq -e --arg orphan "$PWD/fakebin/orphan-mcp" '.cmd == [$orphan]' \
   jloop/kitty-session/pane0-launch.json > /dev/null || {
   echo "FAIL(J1): the launcher was stripped but nothing took its"
@@ -1722,7 +1504,7 @@ jq -e --arg orphan "$PWD/fakebin/orphan-mcp" '.cmd == [$orphan]' \
   echo "  is actually running in it."
   exit 1; }
 
-# J2 — and executing that stub the way kitty does TERMINATES.
+# J2: executing that stub the way kitty does terminates.
 rm -f "$ORPHAN_RAN"
 jrc=0
 timeout 10 python3 @mkStubExec@ state/stub-jloop </dev/null \
@@ -1739,12 +1521,9 @@ echo "--- poisoned-record exec: rc=$jrc ---"; cat state/jloop.err
   echo "  stub named."
   exit 1; }
 
-# J3 — the round trip that MATTERS: what kitty records for a pane 0
-# the current stub launched. The argv on the launch line is what
-# `window.cmdline` becomes, so it has to unwrap back to claude —
-# otherwise a zombie pane 0 (claude gone, MCP orphan holding the
-# pty) loses its identity and its sid, which is precisely the case
-# window.cmdline is read for.
+# J3: what kitty records for a pane 0 the current stub launched. The launch
+# line's argv becomes `window.cmdline`, so it must unwrap back to claude, or
+# a zombie pane 0 loses its identity and sid.
 python3 @mkStubArgv@ "$KITTY_STUB_PATH" > state/stub-argv.json
 echo "--- what kitty will record for pane 0 ---"
 cat state/stub-argv.json; echo
@@ -1779,11 +1558,9 @@ jq -e --arg sid "$SID" '
   echo "  as the claude-egress one is."
   exit 1; }
 
-# J4 — a bare --exec-pane0 must not adopt whatever pane 0 was last
-# recorded as. That call is the shape a pane restored from a
-# poisoned snapshot runs, and pane0-launch.json holds pane 0's
-# `claude --resume <sid>`: adopting it puts two panes on one
-# session, which corrupts both.
+# J4: a bare --exec-pane0, which a pane restored from a poisoned snapshot
+# runs, must not adopt pane0-launch.json's `claude --resume <sid>`: two panes
+# on one session corrupt both.
 export ARGV_OUT="$PWD/state/jbare-argv"
 rm -f "$ARGV_OUT"
 jrc=0
@@ -1818,10 +1595,8 @@ echo "--- indirect loop: rc=$jrc ---"; cat state/jindirect.err
   echo "  structurally impossible, not merely unlikely."
   exit 1; }
 
-# J6 — last.session is a session file a human can feed straight back
-# to `kitty --session`, so the launcher must not be rendered into it
-# either: doing that hands kitty the same loop from a file the user
-# was told to trust.
+# J6: last.session can be fed back to `kitty --session`, so the launcher
+# must not be rendered into it either.
 kitty-session-convert < jloop/kitty-session/snapshot.json \
   > state/jconv.session
 echo "--- converted poisoned record ---"; cat state/jconv.session
@@ -1832,18 +1607,11 @@ if grep -q -- '--exec-pane0' state/jconv.session; then
 fi
 
 # --- Phase K: the rc cannot swallow the pane -------------------
-#
-# The launcher's whole job is to reach _claude_slice, which lives in
-# the user's zsh rc. `zsh -i -c CMD` reads that rc — and an rc that
-# `exec`s or `exit`s FOR INTERACTIVE SHELLS (a tmux auto-attach line
-# is the classic) then never reaches CMD at all. For panes 1..N that
-# loses a pane; for pane 0 it loses everything, because pane 0 is
-# the stub's ONLY window and kitty exits with it. That is the
-# no-terminal class this module already had to fix once.
-#
-# Driven through the launcher the WRITER emitted — shell, flag and
-# command string all read out of pane0-launch.json — so this cannot
-# pass against a launcher shape restore no longer uses.
+# The launcher reaches _claude_slice through the user's zsh rc. An rc that
+# `exec`s or `exit`s for interactive shells (a tmux auto-attach line) never
+# reaches the command: that loses a pane, or for pane 0, the stub's only
+# window, all of kitty. Shell, flag and command string are read from
+# pane0-launch.json, so this tests the launcher the writer emits.
 slice_sh=$(jq -r '.cmd[0]' "$pane0_json")
 slice_flag=$(jq -r '.cmd[1]' "$pane0_json")
 jq -r '.cmd[2]' "$pane0_json" > state/slice-script
@@ -1870,10 +1638,9 @@ case "$krc_out" in
     exit 1;;
 esac
 
-# K2 — control: a rc that defines nothing still degrades LOUDLY and
-# still starts the session (the established trade-off). Same rc
-# directory minus the definition, so K1 cannot be passing because
-# the launcher stopped consulting the rc at all.
+# K2: control. An rc that defines nothing still degrades loudly and still
+# starts the session. Same rc directory minus the definition, so K1 cannot
+# pass because the launcher stopped consulting the rc.
 mkdir -p krc2
 cat > krc2/.zshrc <<'RC'
 typeset -g KRC2_SOURCED=1
@@ -1901,22 +1668,9 @@ esac
   exit 1; }
 
 # --- Phase K3: the launcher against the rc the primary host really ships ---
-#
-# K1/K2 drive two-line synthetic rcs, which prove the launcher's
-# own branches and nothing about the file it actually sources. The
-# deployed ~/.zshrc loads oh-my-zsh, powerlevel10k, autosuggestions
-# and syntax-highlighting BEFORE `_claude_slice` — exactly the kind
-# of interactive-oriented init that can behave differently in a
-# NON-interactive shell, which is the shell the launcher now uses.
-# If any of it stopped defining `_claude_slice` there, every
-# restored Claude Code pane would take the fallback and run
-# UNOBSERVED, and no lane would notice.
-#
-# `deployedZshrc`/`deployedZshenv` are the store paths
-# home-manager writes for the primary host, so this cannot pass against a
-# stand-in. `.zshenv` has to come too: it is read by every zsh,
-# interactive or not, and is where ZSH, ZSH_CACHE_DIR and the
-# `$HOME/.local/bin`-first PATH that resolves `claude` come from.
+# The deployed ~/.zshrc runs interactive init before defining `_claude_slice`,
+# and the launcher sources it non-interactively. .zshenv comes too: it sets
+# ZSH, ZSH_CACHE_DIR and the PATH that resolves `claude`.
 mkdir -p krc3/.local/bin
 install -m 644 @deployedZshrc@ krc3/.zshrc
 install -m 644 @deployedZshenv@ krc3/.zshenv
@@ -1956,10 +1710,8 @@ grep -q -- '--resume' "$ARGV_OUT" || {
   echo "  deployed rc."
   exit 1; }
 
-# K4 — control, so K3 cannot be passing because the probe is blind.
-# The SAME deployed rc, with one line appended that models the
-# regression class K3 is here for: an rc whose definitions do not
-# survive a non-interactive source. The launcher must SAY so.
+# K4: control for K3. The same deployed rc plus one line whose definitions
+# do not survive a non-interactive source; the launcher must say so.
 mkdir -p krc4/.local/bin
 cp krc3/.zshenv krc4/.zshenv
 cp krc3/.zshrc krc4/.zshrc
@@ -1986,27 +1738,11 @@ esac
   exit 1; }
 
 # --- Phase L: a command a session line cannot carry is not lost ---
-#
-# line_argv() keeps the leading run of pane 0's argv that is free of
-# str.splitlines() breaks. If the FIRST element holds one — a
-# directory name may contain any byte but '/' and NUL — it keeps
-# NOTHING, and emit_stub used to write `<self> --exec-pane0` with
-# nothing after it: the exact pre-2026-09-04 shape whose recorded
-# cmdline points back at the launcher. Guard J4 turns that into a
-# shell, so it is not a loop — it is worse behaved than a loop in
-# one way, because pane 0 then comes up as a bare shell while
-# pane0-launch.json still holds the real argv, and the only trace is
-# a line in kitty's log.
-#
-# Measured on the built derivation before the fix:
-#
-#   --- stub ---
-#   launch --cwd /work --title pane0 <...>/kitty-restore-session \
-#     --exec-pane0
-#   --- pane0-launch.json ---
-#   {"cmd": ["/opt/we\nird/bin/tool", "--flag"], ...}
-#   $ kitty-restore-session --exec-pane0
-#   --exec-pane0 with no command after it. Opening a shell ...
+# line_argv() keeps the leading run of pane 0's argv free of str.splitlines()
+# breaks. When the first element holds one (a directory name may contain any
+# byte but '/' and NUL) nothing is left, and a bare `--exec-pane0` stub would
+# bring pane 0 up as a shell while pane0-launch.json still holds the real
+# argv.
 mkdir -p lbreak/kitty-session
 jq -n '
   [{tabs:[{layout:"splits",windows:[
@@ -2038,9 +1774,8 @@ fi
 python3 @mkLineCheck@ state/stub-lbreak 1 || {
   echo "FAIL(L1): the stub is not a single line."; exit 1; }
 
-# L2 — and the command is not LOST. It cannot ride a session-file
-# line, so restore has to hand it to kitty-pane-add, where the argv
-# travels as a list and no line orientation applies.
+# L2: the command is not lost. It cannot ride a session-file line, so
+# restore hands it to kitty-pane-add, where argv travels as a list.
 (
   export XDG_CACHE_HOME="$PWD/lbreak"
   export LS_JSON="$PWD/grid/two-real.json"
@@ -2061,9 +1796,8 @@ python3 @mkLineCheck@ state/stub-lbreak 1 || {
     exit 1; }
 ) || exit 1
 
-# L3 — control: with a representable pane 0 NOTHING changes. The
-# stub carries the launcher, and restore still skips pane 0 rather
-# than opening a second copy of it next to the one kitty made.
+# L3: control. With a representable pane 0 nothing changes: the stub carries
+# the launcher, and restore still skips pane 0 rather than opening a copy.
 mkdir -p lok/kitty-session
 jq -n '
   [{tabs:[{layout:"splits",windows:[
@@ -2097,12 +1831,9 @@ jq -n '
 ) || exit 1
 
 # --- Phase M: no-hook Codex restore binds before exec -----------
-#
-# Codex 0.146 starts `resume <UUID>` with the correct Kitty
-# environment but emits no SessionStart/hook/transcript event before
-# the first user input. Therefore the restore launcher itself must bind
-# the exact UUID to Kitty's injected numeric window id before Codex is
-# exec'd. This fixture deliberately invokes no SessionStart recorder.
+# Codex emits no SessionStart, hook or transcript event before the first user
+# input, so the restore launcher binds the UUID to Kitty's numeric window id
+# before exec'ing Codex. No SessionStart recorder runs here.
 bootstrap_cache="$PWD/fx/bootstrap-cache"
 bootstrap_state="$PWD/fx/bootstrap-state"
 bootstrap_work="$PWD/fx/bootstrap-work"
@@ -2151,12 +1882,11 @@ export XDG_STATE_HOME="$bootstrap_state"
 export KITTY_STUB_PATH="$PWD/state/bootstrap-stub"
 export KITTY_RESTORE_TIMEOUT_SECONDS=12
 
-# A snapshot taken after restoring a later Codex pane sees the exact
-# Codex resume in foreground_processes, but Kitty still reports the
-# bootstrap wrapper it spawned in window.cmdline. Loading must keep
-# identity from the foreground/session binding while independently
-# recovering the carried safe shell. Saving that loaded pane must never
-# turn the bootstrap launcher itself into the next generation's fallback.
+# A later Codex pane's snapshot shows the exact resume in
+# foreground_processes but the bootstrap wrapper in window.cmdline. Loading
+# keeps identity from the foreground/session binding and recovers the
+# carried safe shell; saving must never make the bootstrap launcher the next
+# generation's fallback.
 kitty-restore-session --dump-panes > state/bootstrap-restored-panes.json
 jq -e --arg codex "$codex_bin" --arg sid "$sid_later" \
   --arg safe "$safe_bin" '
@@ -2351,8 +2081,8 @@ cmp -s state/expected-pane0-exec "$BOOTSTRAP_EXEC_LOG" || {
   exit 1
 }
 
-# Later pane: pause after the durable row + bootstrap-bound receipt and
-# before execvp. That boundary is the regression's essential ordering.
+# Later pane: pause after the durable row and bootstrap-bound receipt,
+# before execvp; that ordering is what is tested.
 export BOOTSTRAP_EXEC_LOG="$PWD/state/bootstrap-later-exec"
 export KITTY_RESTORE_TEST=1
 export KITTY_RESTORE_TEST_TRACE="$PWD/state/bootstrap-order"
@@ -2368,9 +2098,8 @@ KITTY_RESTORE_BOOTSTRAP="$token" KITTY_RESTORE_ORDINAL=2 \
   KITTY_WINDOW_ID=202 \
   "$bootstrap_bin" --bootstrap "${pane2_args[0]}" \
     "${pane2_args[1]}" & bootstrap_pid=$!
-# Match transaction harness's 5s cold-start allowance. Bootstrap's own
-# shared deadline remains stricter, so this wait cannot mask a production
-# timeout; it only avoids declaring failure before child reports it.
+# Same 5 s cold-start allowance as the transaction harness. Bootstrap's own
+# deadline is stricter, so this wait cannot mask a production timeout.
 for unused in $(seq 1 250); do
   [ -e "$KITTY_RESTORE_TEST_PAUSE_AFTER_BOUND" ] && break
   sleep 0.02
@@ -3161,10 +2890,9 @@ bounded_failure killed-wrapper bootstrap-receipt
 bounded_failure vanished expected-window
 bounded_failure foreground-timeout foreground-settlement
 
-# The registry writer is part of the bootstrap transaction and therefore
-# shares the parent's deadline. Holding its real advisory lock past that
-# deadline must not leave an orphaned writer that later publishes bound
-# and execs Codex after the parent has already released restore.lock.
+# The registry writer shares the parent's deadline: holding its lock past
+# the deadline must not leave an orphaned writer that binds and execs Codex
+# after restore.lock is released.
 deadline_failures=0
 if ! (
   # --emit-stub inside prepare_transaction_case mints the deadline, so
@@ -3248,11 +2976,9 @@ TX_CALLER=saver bash "$save_bin"
 stop_transaction_child
 
 # --- Phase P: correction seams for transaction durability ---------
-#
-# Keep these independent so one missing guarantee does not hide the
-# remaining RED evidence. Every injected failure has a live negative
-# control: either prepare_transaction_case first completes publication,
-# or the same primitive is rerun without its injection.
+# Cases are independent so one missing guarantee does not hide the rest.
+# Every injected failure has a live negative control: prepare_transaction_case
+# completes publication first, or the same primitive reruns uninjected.
 correction_failures=0
 
 if ! (

@@ -61,9 +61,9 @@
           name=${entry#"$local_bin"/}
           case "$resolved" in
             /nix/store/*) ;;
-            # Claude Code's self-updating native installer is the binary
-            # in use by design (home/claude-egress-slice.nix). Exempt only
-            # that exact shape, so a hand-copied `claude` still reports.
+            # Claude Code's self-updating native installer belongs here
+            # (home/claude-egress-slice.nix). Only that exact shape is exempt,
+            # so a hand-copied `claude` still reports.
             "$HOME"/.local/share/claude/versions/*)
               [ "$name" = claude ] \
                 || printf '%s\n' "$name" >> "$scratch/local-bin" ;;
@@ -82,15 +82,10 @@
         fi
       fi
 
-      # Home-manager writes every user unit, drop-in and *.wants entry as
-      # a symlink pointing straight into /nix/store. Anything else here
-      # was put there imperatively: a hand-authored unit file (lost on a
-      # fresh install, 2026-08-08 claude-idle-handoff), a
-      # `systemctl --user enable` link (targets the ~/.config path, not
-      # the store), or a `systemctl --user edit` override file. The
-      # immediate link target is checked, not the resolved one, because
-      # an imperative enable of a declared unit resolves into the store
-      # through the unit's own HM link.
+      # Home-manager links every user unit, drop-in and *.wants entry straight into
+      # /nix/store; anything else was put there imperatively. The immediate link
+      # target is checked, not the resolved one: an imperative enable of a declared
+      # unit resolves into the store through the unit's own link.
       user_units="${NIXOS_DRIFT_SYSTEMD_USER_DIR:-$HOME/.config/systemd/user}"
       if [ -d "$user_units" ]; then
         : > "$scratch/user-units"
@@ -157,22 +152,9 @@
       fi
 
       # The Codium Claude config directory (home/claude-codium-config.nix) is
-      # a deliberately WRITABLE declared surface, so it drifts in a way the
-      # probes above cannot see: a skill written straight into it works
-      # immediately and survives every deploy, which makes it
-      # indistinguishable from declared config right up until a fresh install
-      # drops it. Nothing else looks in there, so without this a skill sits in
-      # the live layer indefinitely and nobody is reminded it was never
-      # reviewed.
-      #
-      # Managed entries are symlinks, and exactly two targets are managed: the
-      # store (a skill declared in home/claude-codium/skills) and
-      # ~/.claude/skills (one inherited from the shared config). Anything else
-      # — a real directory, or a symlink into one of the user's own repos — is
-      # the promotion queue. The immediate target is checked, not the resolved
-      # one, for the same reason as the systemd/user probe above: an inherited
-      # skill that is itself a store symlink resolves into the store without
-      # being declared HERE.
+      # writable, so a skill written straight into it survives deploys until a fresh
+      # install drops it. Managed entries link into the store or ~/.claude/skills;
+      # the immediate target is checked, as for systemd/user.
       codium_dir="${NIXOS_DRIFT_CODIUM_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-codium}"
       codium_seed="${NIXOS_DRIFT_CODIUM_SEED:-@codiumLocalSeed@}"
       codium_shared="${NIXOS_DRIFT_CODIUM_SHARED:-$HOME/.claude/skills}"
@@ -189,11 +171,8 @@
             "$codium_shared"/*) continue ;;
           esac
           printf '%s\n' "$name" >> "$scratch/codium-skills"
-          # A live skill with the same name as a shared one WINS, silently:
-          # activation leaves a real directory alone rather than relinking
-          # over it. That is the skills-side equivalent of a declared
-          # settings key being overridden, and this is the only place it is
-          # ever stated.
+          # A live skill named like a shared one wins silently: activation
+          # leaves a real directory alone instead of relinking over it.
           if [ -e "$codium_shared/$name" ]; then
             printf '%s\n' "$name" >> "$scratch/codium-shadow"
           fi
@@ -210,10 +189,8 @@
         fi
       fi
 
-      # local.md is the prose half of the same layer: seeded once, the user's
-      # from then on. Compared against the seed rather than checked for
-      # existence, because the seed IS the empty state — byte-identical means
-      # nothing has been written there yet.
+      # local.md is seeded once and the user's from then on; byte-identical to
+      # the seed means nothing was written there yet.
       if [ -f "$codium_dir/local.md" ] && [ -f "$codium_seed" ] \
         && ! cmp -s "$codium_dir/local.md" "$codium_seed"; then
         add_finding \
@@ -221,17 +198,9 @@
           "$codium_dir/local.md"
       fi
 
-      # VSCodium's settings.json is the one declared file on this host that
-      # is deliberately WRITABLE (home/vscodium.nix: mutableUserSettings),
-      # so its drift is a two-sided question the other probes do not have:
-      # keys live but undeclared are the promotion queue, and keys the
-      # activation merge overrode are a silent loss recorded pre-merge.
-      # Both come back as ready-made findings; the tool owns the format so
-      # the comparison lives in exactly one place.
-      #
-      # Gated on the declared export existing: before this change first
-      # deploys, and inside any fixture that does not plant it, there is
-      # nothing to compare against and silence is the honest answer.
+      # VSCodium's settings.json is writable too (home/vscodium.nix): undeclared live
+      # keys and keys the activation merge overrode are both findings, which the tool
+      # formats.
       if [ -f "$vscodium_declared" ] || [ -d "$vscodium_state" ]; then
         vscodium_count=$("$vscodium_tool" report \
           --live "$vscodium_settings" \

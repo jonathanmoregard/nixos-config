@@ -10,9 +10,8 @@ if [[ "${1:-}" = "--asar" ]]; then
 else
   flake_ref="${1:-.}"
 
-  # Build (usually just substitute) signal-desktop from the flake's own
-  # locked nixpkgs, so this measures what the config would actually
-  # deploy — not whatever nixpkgs the caller happens to have.
+  # Signal from the flake's own locked nixpkgs, so this measures what the config
+  # would deploy.
   store_path="$(nix build --no-link --print-out-paths \
     "$flake_ref#nixosConfigurations.dellan.pkgs.signal-desktop")"
 
@@ -27,15 +26,10 @@ if [[ ! -f "$asar" ]]; then
   exit 1
 fi
 
-# config/production.json lives inside the asar blob. Several
-# `buildExpiration` occurrences exist in the bundle (the source default
-# is 0); the real deadline is the largest, so take the max rather than
-# the first match and avoid reporting a bogus 1970 expiry.
-#
-# `|| true`: a no-match grep exits 1, and under `set -o pipefail` that
-# would abort the script right here — exiting 1 with nothing on stderr,
-# so CI would see a bare failure and no reason. Swallow it and let the
-# emptiness check below report properly.
+# config/production.json lives inside the asar. Several `buildExpiration`
+# values exist (the source default is 0); the real deadline is the largest.
+# `|| true`: under pipefail a no-match grep would exit with no message; the
+# emptiness check below reports it.
 expiry_ms="$(grep --text --only-matching --extended-regexp \
   '"buildExpiration":[0-9]+' "$asar" \
   | grep --only-matching --extended-regexp '[0-9]+' \
@@ -49,11 +43,8 @@ fi
 expiry_s=$(( expiry_ms / 1000 ))
 now_s="$(date +%s)"
 
-# FLOOR division, not bash's truncate-toward-zero. A build that
-# expired three hours ago has `secs_left = -10800`, and `/ 86400`
-# would report `0 days left` — which reads as "expires today" for a
-# client that is already refusing to connect. Round away from zero
-# on the negative side so "expired" is always strictly negative.
+# Floor division: bash truncates toward zero, so a build that expired three
+# hours ago would read `0 days left`. Expired is always negative.
 secs_left=$(( expiry_s - now_s ))
 days_left=$(( secs_left / 86400 ))
 if (( secs_left < 0 && secs_left % 86400 != 0 )); then

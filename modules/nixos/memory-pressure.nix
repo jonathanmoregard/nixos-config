@@ -15,12 +15,9 @@
 #   cap   = min(heavyMemoryPercent of MemTotal, share)
 #
 # Each reservation is a oneshot system unit, memory-reserve-<name>.service,
-# which the owning workload starts before it allocates and stops after it
-# exits. Starting one writes the cap as a runtime drop-in under /run/systemd,
-# which survives daemon-reload and restarts and is gone after reboot.
-# Stopping the last one removes that drop-in and reloads, so the configured
-# value returns exactly. While a reservation is active, /run/memory-reserve/<name>
-# exists, for units that must not start into the reserved memory.
+# started by its workload before it allocates and stopped after it exits. It
+# writes the cap as a runtime drop-in under /run/systemd (gone after reboot);
+# stopping the last one removes it, restoring the configured value.
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.memoryPressure;
@@ -114,8 +111,7 @@ in
 
     desktopReserve = lib.mkOption {
       type = lib.types.ints.unsigned;
-      # Desktop, Chrome and a few Claude sessions measured ~12-15 GiB on
-      # tuxedo 2026-09-30. Builds get what remains beyond this.
+      # Desktop, Chrome and a few Claude sessions use about 12-15 GiB.
       default = 12 * gib;
       description = "Bytes kept for everything else while a reservation is active.";
     };
@@ -142,9 +138,9 @@ in
       settings.OOM.SwapUsedLimit = "80%";
     };
 
-    # use-cgroups=true puts each derivation below this daemon cgroup. OOMD
-    # monitors ancestor but selects offending build descendant; daemon survives
-    # to serve next build.
+    # use-cgroups=true puts each derivation below the daemon's cgroup. OOMD
+    # monitors the ancestor but kills the offending build descendant, so the
+    # daemon survives to serve the next build.
     systemd.services = {
       nix-daemon.serviceConfig = disposablePolicy;
     } // lib.mapAttrs' (name: bytes: lib.nameValuePair "memory-reserve-${name}" {
@@ -156,11 +152,9 @@ in
         # ExecStopPost, not ExecStop: it also runs when the start failed, so a
         # half-applied cap is always withdrawn.
         ExecStopPost = "${applyBudget}/bin/memory-budget-apply";
-        # /run/memory-reserve/<name> exists exactly while the reservation is
-        # active (created at start, removed at stop, gone after reboot): a
-        # path any unit, system or user, can test with ConditionPathExists=.
-        # offline-ai hangs its evicted services on it, so a deploy or a timer
-        # cannot start them back into the memory the model is holding.
+        # Exists exactly while the reservation is active, so any unit can test it with
+        # ConditionPathExists=. offline-ai's evicted services do, so nothing restarts
+        # into the memory the model holds.
         RuntimeDirectory = "memory-reserve/${name}";
         RuntimeDirectoryPreserve = false;
       };

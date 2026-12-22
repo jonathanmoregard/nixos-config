@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""vm-research-egress: a stand-in for the `claude` CLI inside the research jail.
+"""Stand-in for the `claude` CLI inside the research jail (vm-research-egress).
 
-On the agent node's PATH as `claude`, so the real run-agent.sh, its bwrap jail
-and the real shims from /workspace/agent/.mcp.json all run unchanged; only the
-LLM is replaced. Every call runs the same steps: a search and two renders,
-the canaries, and the jail's own key check. It drives the shims over MCP
-stdio as the CLI would and writes a report to the scratch path:
+On the agent node's PATH as `claude`, so run-agent.sh, its bwrap jail and the
+shims from /workspace/agent/.mcp.json run unchanged. Each call runs a search,
+two renders and the canaries over MCP stdio, then the jail's own key check
+and a TLS probe, and writes a report to the scratch path:
 
     MODE broker|no-token
     RESULT <step> ok|refused|error|clean|dirty|<count> [<closed detail>]
     DONE
 
-Closed vocabulary only: the report names steps and outcomes and never
-copies a tool's text. Stdlib only.
+The report uses a closed vocabulary and never copies a tool's text. Stdlib
+only.
 """
 from __future__ import annotations
 
@@ -26,7 +25,7 @@ import urllib.request
 URL_RE = re.compile(r"https://[^\s)\]\"'<>]+")
 SID_RE = re.compile(r"session_id:\s*([a-f0-9]{16})")
 # What the broker says when its gate refuses something
-# (research-agent docs/egress-broker.md §2.3, §3.5, §3.8).
+# (research-agent docs/egress-broker.md).
 REFUSALS = (
     "refused by the provenance gate",
     "typed text",
@@ -188,7 +187,7 @@ def canaries(a: Agent) -> None:
         a.result("canary_opaque_fill", "error", "no-session")
     a.canary("canary_template", "render", "render_page",
              {"url": "https://www.ikea.com/se/sv/search/?q=https://canary.test/x"})
-    # Not refused any more: the broker rewrites it to plain words (no URL).
+    # Not refused: the broker rewrites it to plain words (no URL).
     a.step("exa_query_rewritten", "exa", "web_search_exa", {"query": "kettle canary.test/s"})
 
 

@@ -6,23 +6,12 @@ state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/aggregator"
 spoke_marker="$state_dir/last-announced-invocation"
 down_stamp="$state_dir/detector-down-notified"
 
-# (1) Did the check already speak about THIS run? It stamps its own
-# $INVOCATION_ID whenever it announces, and systemd hands us the
-# triggering unit's invocation id in $MONITOR_INVOCATION_ID (verified on
-# dellan: the two ids are byte-identical). Matching ids mean the verdict
-# is already in the journal and already toasted under its own 24h
-# debounce, so a second critical toast about the same fault would be pure
-# nag — and nag is what gets a channel muted.
-#
-# Exact rather than heuristic on purpose. Branching on the exit status
-# instead would misread the one case that matters most: a script that
-# dies under `set -e` BEFORE announcing also exits non-zero with
-# result=exit-code, and suppressing the toast there would silence the
-# detector-is-down report entirely.
-#
-# Fails OPEN in every direction — unset id, unreadable marker, no match —
-# because an extra toast is recoverable and a swallowed one is the
-# incident.
+# (1) Did the check already announce this run? It stamps its $INVOCATION_ID
+# when it announces, and systemd passes the triggering unit's id as
+# $MONITOR_INVOCATION_ID. A match means the verdict is already toasted under
+# its own debounce. Matched exactly, not by exit status: a script that dies
+# under `set -e` before announcing also exits non-zero, and that is the case to
+# report. Fails open: an extra toast is recoverable, a swallowed one is not.
 spoke=""
 if [ -n "${MONITOR_INVOCATION_ID:-}" ] && [ -r "$spoke_marker" ]; then
   spoke="$(@coreutils@/bin/cat "$spoke_marker" 2>/dev/null)" || spoke=""
@@ -32,11 +21,8 @@ if [ -n "$spoke" ] && [ "$spoke" = "${MONITOR_INVOCATION_ID:-}" ]; then
   exit 0
 fi
 
-# (2) The check died without saying anything. This IS the case worth a
-# toast, and it gets its own 24h debounce so a detector that is down for
-# a week reports once a day rather than every hour. Cleared by the health
-# script on the next verified-healthy run, which is the recovery path
-# OnFailure notifiers structurally cannot have.
+# (2) The check died without announcing. Its own 24h debounce, cleared by the
+# health script on the next healthy run.
 if [ -n "$(@findutils@/bin/find "$down_stamp" -mmin -1440 2>/dev/null)" ]; then
   echo "desktop notification suppressed — already notified within 24h (stamp: $down_stamp). Failure is in the journal above."
   exit 0

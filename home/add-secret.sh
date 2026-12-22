@@ -1,16 +1,10 @@
-    # -------------------------------------------------------------------
-    # constants + defaults
-    # -------------------------------------------------------------------
     NAME=""
     HOST="dellan"
     OWNER="jonathan"
     GROUP="users"
     MODE="0400"
-    # SOURCE stays empty until either an explicit --from-* / --prompt
-    # flag sets it, OR the post-parse auto-detect below resolves it
-    # based on whether stdin is a TTY. This distinction matters: if the
-    # user pipes data in without any flag, we should read stdin — not
-    # sit blocked on a prompt that never gets typed.
+    # Empty until a --from-*/--prompt flag or the stdin auto-detect sets it,
+    # so piped input without a flag is read instead of prompting.
     SOURCE=""
     SOURCE_EXPLICIT=0
     MARKER="${ADD_SECRET_MARKER:-# add-secret:insert-here}"
@@ -46,9 +40,6 @@ current feature branch, pushes, opens a PR, and prints the PR URL.
 HELP
     }
 
-    # -------------------------------------------------------------------
-    # parse args
-    # -------------------------------------------------------------------
     while [ $# -gt 0 ]; do
       case "$1" in
         --host)           HOST="$2";  shift 2 ;;
@@ -71,21 +62,8 @@ HELP
 
     [ -n "$NAME" ] || { usage; die "missing <name>"; }
 
-    # -------------------------------------------------------------------
-    # resolve value source
-    #
-    # Explicit --from-* / --prompt always wins. Otherwise: if stdin is
-    # a TTY, prompt the user; if stdin is piped/redirected, read from
-    # it. This makes the pipe idioms below Just Work with no flag:
-    #
-    #   pass show <key> | add-secret <key>
-    #   wl-paste        | add-secret <key>
-    #   add-secret <key> <<< "$val"
-    #
-    # while `add-secret <key>` at an interactive shell still prompts.
-    # We log to stderr when auto-detect picks stdin so it isn't silent
-    # magic (harder to debug when a paste doesn't land).
-    # -------------------------------------------------------------------
+    # An explicit --from-*/--prompt wins; otherwise prompt on a TTY and read
+    # piped stdin (`pass show <key> | add-secret <key>`).
     if [ "$SOURCE_EXPLICIT" = "0" ]; then
       if [ -t 0 ]; then
         SOURCE="prompt"
@@ -95,16 +73,10 @@ HELP
       fi
     fi
 
-    # -------------------------------------------------------------------
-    # validate name
-    # -------------------------------------------------------------------
     if ! printf '%s' "$NAME" | grep -Eq '^[a-z][a-z0-9-]*$'; then
       die "invalid name '$NAME' — must match ^[a-z][a-z0-9-]*$ (lowercase kebab-case)"
     fi
 
-    # -------------------------------------------------------------------
-    # preflight: cwd must be a nixos-config worktree root
-    # -------------------------------------------------------------------
     for req in flake.nix hosts secrets .git; do
       if [ ! -e "$req" ]; then
         die "cwd is not a nixos-config worktree root ($req missing). \
@@ -124,9 +96,6 @@ cd into ~/Repos/nixos-config-worktrees/<slug> and rerun."
       [ -f "$DECL_FILE" ] || die "$HOST_FILE has no marker and $DECL_FILE is missing"
     fi
 
-    # -------------------------------------------------------------------
-    # refuse if already declared / file already exists
-    # -------------------------------------------------------------------
     if grep -Eq "age\.secrets\.$NAME([.= ]|\$)" "$DECL_FILE"; then
       die "age.secrets.$NAME is already declared in $DECL_FILE.
 To edit its value, use the manual edit path:
@@ -138,19 +107,14 @@ To edit its value, use the manual edit path:
       die "$AGE_FILE already exists on disk. Refusing to overwrite."
     fi
 
-    # -------------------------------------------------------------------
-    # read value
-    # -------------------------------------------------------------------
     read_value() {
       case "$SOURCE" in
         prompt)
           local v1="" v2=""
-          # Actually TRY to open /dev/tty — `[ -r /dev/tty ]` returns
-          # true in sandboxes where the device node exists but isn't
-          # connected to anything (open() then fails with ENXIO).
-          # Scope stderr suppression to this group. A bare
-          # `exec 3</dev/tty 2>/dev/null` keeps stderr redirected for the
-          # rest of this subshell and silently swallows both prompts.
+          # Open /dev/tty for real: `[ -r /dev/tty ]` is true in sandboxes
+          # where open() fails with ENXIO. The braces scope the 2>/dev/null; a
+          # bare `exec 3</dev/tty 2>/dev/null` would keep stderr hidden and
+          # swallow the prompts.
           if { exec 3</dev/tty; } 2>/dev/null; then
             printf 'value for %s: ' "$NAME" >&2
             IFS= read -rs v1 <&3
@@ -169,10 +133,8 @@ To edit its value, use the manual edit path:
           printf '%s' "$v1"
           ;;
         clipboard)
-          # Wayland first when a Wayland session is advertised and
-          # wl-paste actually works; otherwise X11 via xclip. Each tool
-          # writes into a temp file so a failed attempt never leaks
-          # partial output into the value.
+          # Wayland when advertised and working, else xclip. Each tool writes
+          # a temp file, so a failed attempt leaks nothing into the value.
           local clip
           clip=$(mktemp)
           if [ -n "${WAYLAND_DISPLAY:-}" ] && wl-paste --no-newline >"$clip" 2>/dev/null; then
@@ -198,17 +160,12 @@ To edit its value, use the manual edit path:
     RAW_VALUE=$(read_value)
     [ -n "$RAW_VALUE" ] || die "value is empty; aborting"
 
-    # -------------------------------------------------------------------
-    # sanitize: strip trailing newline; strip KEY= prefix on shape
-    # -------------------------------------------------------------------
-    # Trim a single trailing newline if present.
+    # Trim one trailing newline.
     RAW_VALUE="${RAW_VALUE%$'\n'}"
 
-    # If the value is a single line matching KEY=VALUE (env-var shape),
-    # strip the KEY= prefix. Consumers read the raw value with $(< file)
-    # and export the env var themselves; storing KEY= would double-wrap.
-    # Use bash pattern matching, not `grep $'\n'` — grep treats a newline
-    # pattern as an empty match (matches every input).
+    # A single-line KEY=VALUE loses its KEY= prefix: consumers read the file
+    # raw and export the variable themselves. Pattern match, not `grep $'\n'`,
+    # which matches every input.
     case "$RAW_VALUE" in
       *$'\n'*)
         : # multi-line — leave as-is
@@ -223,10 +180,7 @@ To edit its value, use the manual edit path:
     esac
     [ -n "$RAW_VALUE" ] || die "value is empty after sanitisation; aborting"
 
-    # -------------------------------------------------------------------
-    # extract master pubkeys from modules/nixos/agenix-rekey-common.nix
-    # — every masterIdentity, so each workstation can rekey/edit the source
-    # -------------------------------------------------------------------
+    # All masterIdentity pubkeys, so every workstation can edit and rekey it.
     PUBKEY_FILE="modules/nixos/agenix-rekey-common.nix"
     [ -f "$PUBKEY_FILE" ] || die "expected $PUBKEY_FILE — is this really the nixos-config repo?"
     RECIPIENT_ARGS=()
@@ -236,18 +190,12 @@ To edit its value, use the manual edit path:
       | sed -E 's/^[[:space:]]*pubkey[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/')
     [ "${#RECIPIENT_ARGS[@]}" -gt 0 ] || die "no 'pubkey = \"...\"' line found in $PUBKEY_FILE"
 
-    # -------------------------------------------------------------------
-    # encrypt to secrets/<name>.age
-    # -------------------------------------------------------------------
     if ! printf '%s' "$RAW_VALUE" | age "${RECIPIENT_ARGS[@]}" -o "$AGE_FILE"; then
       rm -f "$AGE_FILE"
       die "age encryption failed"
     fi
     log "wrote encrypted source: $AGE_FILE"
 
-    # -------------------------------------------------------------------
-    # insert declaration above the marker line
-    # -------------------------------------------------------------------
     if ! grep -qF "$MARKER" "$DECL_FILE"; then
       rm -f "$AGE_FILE"
       die "marker '$MARKER' not found in $DECL_FILE — cannot safely insert.
@@ -286,11 +234,8 @@ Add the marker on its own line where new age.secrets should go, or fall back to 
       git rm --cached --quiet "$AGE_FILE" 2>/dev/null || true
     }
 
-    # -------------------------------------------------------------------
-    # sanity: `nix eval` the new attr — proves the module still parses
-    # AND that the new secret is visible under the nixos config.
-    # (Skipped in TEST_MODE; the sandbox has no way to eval a full flake.)
-    # -------------------------------------------------------------------
+    # nix eval of the new attribute proves the module parses and the secret is
+    # visible. Skipped in TEST_MODE.
     if [ "$TEST_MODE" != "1" ]; then
       # Stage the new .age file so flake eval sees it; untracked files
       # are excluded from the flake source tree.
@@ -309,9 +254,7 @@ Add the marker on its own line where new age.secrets should go, or fall back to 
     # backup no longer needed — commit path is now the only exit
     rm -f "$DECL_BACKUP"
 
-    # -------------------------------------------------------------------
-    # rekey — regenerate per-host copies under secrets/rekeyed/<host>/
-    # -------------------------------------------------------------------
+    # Regenerates the per-host copies under secrets/rekeyed/<host>/.
     if [ "$TEST_MODE" != "1" ]; then
       log "running agenix-rekey rekey…"
       if ! nix run ".#agenix-rekey.x86_64-linux.rekey"; then
@@ -319,9 +262,6 @@ Add the marker on its own line where new age.secrets should go, or fall back to 
       fi
     fi
 
-    # -------------------------------------------------------------------
-    # git commit + push + PR
-    # -------------------------------------------------------------------
     if [ "$TEST_MODE" != "1" ] && [ "$SKIP_GIT" != "1" ]; then
       branch=$(git rev-parse --abbrev-ref HEAD)
       if [ "$branch" = "main" ] || [ "$branch" = "HEAD" ]; then
@@ -360,17 +300,13 @@ PRBODY
         die "gh pr create failed: $pr_url"
       fi
 
-      # Prominent PR-URL banner — the actionable "what next" for the
-      # user. TTY branch adds bold ANSI + an OSC 8 hyperlink so kitty /
-      # wezterm / iTerm2 / foot render it as a clickable link; non-TTY
-      # (piped into a log or captured by an agent) gets plain text.
+      # TTY: bold plus an OSC 8 hyperlink; non-TTY (logs, agents): plain text.
       log "rekeyed, committed, pushed."
       printf '\n' >&2
       if [ -t 1 ]; then
         printf '  Merge to deploy \xe2\x86\x92\n' >&2
-        # \e]8;;<url>\e\\<visible>\e]8;;\e\\ — OSC 8 hyperlink.
-        # Wrap the visible text in bold too so it stands out on plain
-        # terminals that ignore the OSC 8 sequence.
+        # \e]8;;<url>\e\\<text>\e]8;;\e\\ is an OSC 8 hyperlink; bold for
+        # terminals that ignore it.
         printf '  \x1b]8;;%s\x1b\\\x1b[1m%s\x1b[0m\x1b]8;;\x1b\\\n' "$pr_url" "$pr_url" >&2
       else
         printf '  Merge to deploy ->\n' >&2

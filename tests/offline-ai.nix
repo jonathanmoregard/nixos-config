@@ -1,70 +1,9 @@
-# offline-ai: runtime-invocation harness for the deployed `offline-ai`
-# wrapper and library server (modules/nixos/offline-ai.nix), run against a
-# stub model server. No VM and no model: the stub plays the model's side of
-# one conversation, asking for a fixed list of tools.
-#
-# What must hold, whatever the model is:
-#   - a tool the model asks for is run and its result goes back to the model
-#     (checked with a real option from the deployed option reference, so a
-#     wrong store subpath in the wrapper fails here);
-#   - a read outside the allowed roots is refused, and the refusal is fed
-#     back as a tool result instead of ending the run;
-#   - a tool name that does not exist is answered, not fatal;
-#   - the same call made twice is not run twice (a small model can loop);
-#   - a manual section that looks like a command-line option is refused;
-#   - an answer that tells the operator to run one of the assistant's own
-#     tools as a shell command is sent back once for a real answer;
-#   - the library chain works end to end: the deployed serve script serves
-#     a real ZIM archive, skipping a damaged one beside it, and a search
-#     through the wrapper returns the article and its visible text only;
-#   - an article path that climbs out of the library is refused;
-#   - an HTML document in a collection is searchable by its visible text;
-#   - the serve script fails with a message when no archive is readable;
-#   - the archive fetcher puts a file in place only when it matches the
-#     published checksum, continues a partial download instead of starting
-#     over, keeps what arrived when the connection drops mid-file, and leaves
-#     nothing behind for a corrupted one;
-#   - a path such as `-delete` handed to big_files is a path, not a find
-#     expression (nothing in the working directory is deleted);
-#   - offline-AI mode: a conversation started in default mode stops only the
-#     listed units that are running (timers first), loads the model, and on
-#     the way out stops the model and starts exactly those units again, in
-#     reverse order; `up` stays in the mode until `down`; a unit that will not
-#     restart is remembered and reported; if the model cannot load, what was
-#     stopped for it is started again; when that is not enough, the user's
-#     other large units (never desktop applications) are frozen, largest
-#     first, only until the model fits, and thawed on the way out or when the
-#     model still cannot load;
-#   - the model's final text reaches stdout;
-#   - tool output is budgeted: one result is capped with a tail that counts
-#     what was left out, and once the retained results outgrow the budget
-#     the oldest become stubs naming the call while the newest stay whole;
-#   - a reply the server cut off at the context limit is announced on both
-#     streams and never leaves stdout empty with exit 0 (it exits 2);
-#   - swap is counted as the RAM it frees: a swap file one for one, zram at
-#     its compression ratio, bounded by free swap and anonymous memory, and
-#     the "will move to swap" message reports what really moves;
-#   - two models: a run loads the default (small) model's unit unless --model
-#     names the other; selecting the other while one is loaded stops the
-#     loaded one (its marker with it) before the other starts; a conversation
-#     while the mode is on only switches models and leaves the model it
-#     loaded, one from default mode leaves nothing loaded; `down` stops every
-#     model unit and clears every marker; an unknown --model exits 1 naming
-#     the models; a missing model names its own fetch hint; status and
-#     models name the loaded model; without OFFLINE_AI_DEFAULT_MODEL the
-#     default is `small`, not whichever name sorts first; a switch to a
-#     model that is not on disk stops nothing and leaves the loaded model
-#     and the mode as they were. And, read from the deployed units: each
-#     model unit names the other in Conflicts= and in After= (Conflicts=
-#     alone orders nothing: with the ordering, systemd runs the stop job
-#     before the start job, so a by-hand start of the other unit cannot run
-#     both servers at once), and the gated units refuse to start while
-#     either model's marker stands;
-#   - the help text is a complete reference: every command the CLI
-#     dispatches on, every option its parser defines, every model (with its
-#     line and fetch hint), the default, and the exit statuses — the
-#     expected list read from the script, so a command or option added
-#     without a line of help fails here.
+# offline-ai: runtime harness for the deployed `offline-ai` wrapper and
+# library server (modules/nixos/offline-ai.nix), run against stub model
+# servers. No VM and no model: each stub plays the model's side of one
+# conversation. A real option from the deployed option reference is used, so
+# a wrong store subpath in the wrapper fails here. The cases are in
+# offline-ai-harness.sh.
 #
 # Run: nix build .#checks.x86_64-linux.offline-ai -L
 { pkgs, offlineAi, libraryServe, libraryFetch
@@ -193,13 +132,10 @@ let
   '';
 
   # Stands in for systemctl in the mode scenarios: units are files in a state
-  # folder (present = active), every call is logged, and units listed in
-  # $FAKE_REFUSE refuse to start. Starting a model unit makes the model stub
-  # report healthy; stopping it makes it unhealthy again. Two model units,
-  # each with its own reservation and marker file: the small model's
-  # (mode/marker) and the coder's (mode/marker-coder). No Conflicts= here:
-  # the CLI itself must stop the loaded model before it starts the other,
-  # or the fake keeps the first unit active.
+  # folder (present = active), every call is logged, and units in $FAKE_REFUSE
+  # refuse to start. Starting a model unit makes the model stub healthy,
+  # stopping it unhealthy; each model has its own reservation and marker. No
+  # Conflicts= here: the CLI itself must stop the loaded model first.
   fakeSystemctl = pkgs.writeShellScript "systemctl" (builtins.readFile ./offline-ai-systemctl.sh);
 
   # The manager's view of a transient unit, as busctl prints it, and a
@@ -334,14 +270,9 @@ let
     server.serve_forever()
   '';
 
-  # Swap accounting as a pure function of /proc/swaps, AnonPages and the zram
-  # mm_stat files: a disk swap area frees RAM one for one; a zram area is RAM
-  # itself and frees only what compression saves; what is free in swap and
-  # what there is to swap both bound it; zram fills first (priority).
   # The citation gate's rules, on the functions themselves: what counts as a
-  # safety question, what counts as a Sources line, what a name must match.
-  # Each row is a way the gate was shown to be fooled or to misfire
-  # (close-out review, 2026-10-02).
+  # safety question, a Sources line, and a matching name. Each row is a way the
+  # gate was fooled or misfired.
   citeUnit = pkgs.writeText "offline-ai-cite-unit.py" ''
     import importlib.util, sys
 
@@ -381,10 +312,8 @@ let
   '';
 
   # The help text as a reference. The expected words come from the script
-  # itself: the commands it dispatches on (COMMANDS), the option strings its
-  # parser defines (build_parser), the model names in its table; plus the
-  # default marked, the two-word library form, the exit statuses, and each
-  # model's line and fetch hint. A word counts only as a whole word.
+  # itself (COMMANDS, build_parser, the model table), and a word counts only
+  # as a whole word.
   helpUnit = pkgs.writeText "offline-ai-help-unit.py" ''
     import importlib.util, re, sys
 
@@ -413,6 +342,10 @@ let
     print("help reference ok")
   '';
 
+  # Swap accounting as a pure function of /proc/swaps, AnonPages and the zram
+  # mm_stat files: a disk swap area frees RAM one for one; a zram area is RAM
+  # itself and frees only what compression saves; free swap and swappable
+  # memory both bound it; zram fills first (priority).
   swapUnit = pkgs.writeText "offline-ai-swap-unit.py" ''
     import importlib.util, sys
 
@@ -458,7 +391,6 @@ let
     check("mixed", swappable(mixed, 12), 8)
     # how much must move to free 6 GiB with that mix: 8 GiB into zram frees 4, then 2 GiB into the file.
     check("to free 6 GiB, mixed", oai.swap_needed(6 * G, 12 * G, oai.swap_areas(mixed, mm_stat)), 10)
-    # no swap at all
     check("no swap", swappable(HEAD, 20), 0)
     print("swap accounting ok")
   '';

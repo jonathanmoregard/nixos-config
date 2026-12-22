@@ -1,29 +1,13 @@
-# `pkgs.prompt-injection-scan` — a local, offline prompt-injection
-# classifier for the ~/.claude batch jobs: the RSI plugin's scan_content.py
-# (which delegates to this binary when it is on PATH).
+# `pkgs.prompt-injection-scan`: a local, offline prompt-injection classifier
+# for the ~/.claude batch jobs; the RSI plugin's scan_content.py delegates to
+# it when it is on PATH.
 #
-# Model: ProtectAI deberta-v3-base-prompt-injection-v2 (Apache-2.0, ungated)
-# — the same classifier llm-guard's PromptInjection scanner runs — using the
-# ONNX export the model repo itself publishes. Pinned to a Hugging Face
-# revision as fixed-output fetches, so it is in the store before any job
-# runs and nothing is downloaded at runtime. Runtime is onnxruntime +
-# tokenizers; no torch.
-#
-# Why not llm-guard itself: not in nixpkgs, drags in torch + presidio +
-# spaCy, and downloads its model on first use — which a cron job without a
-# model cache cannot rely on.
-#
-# Why not PIGuard (leolee99/PIGuard, MIT), which its paper reports as far
-# less trigger-word-biased: measured on the 613 unique real permission-ledger
-# tool-argument texts (2026-10-02) it flagged 233 at 0.5; this model 33.
-#
-# Why not the injection-scanner repo (research-agent):
-# its layers are hosted (Lakera Guard on a 10k/month quota shared with the
-# fleet, plus a paid-API honeypot). Sending captured tool arguments — which
-# may hold credentials — to third parties nightly is the wrong trade for a
-# scan whose result annotates a digest.
-#
-# Verified by checks.<system>.prompt-injection-scan.
+# Model: ProtectAI deberta-v3-base-prompt-injection-v2, the classifier
+# llm-guard's PromptInjection scanner runs, from the ONNX export in its own
+# repo, pinned to a Hugging Face revision so nothing downloads at runtime.
+# onnxruntime + tokenizers, no torch; llm-guard itself drags in torch and
+# fetches its model on first use. Tool arguments may hold credentials, so
+# hosted scanners are out. Verified by checks.<system>.prompt-injection-scan.
 final: prev:
 let
   rev = "90c9989b1a342275dd0d1a95aad283c04e075671";

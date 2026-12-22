@@ -1,57 +1,15 @@
-# vm-auto-deploy: the CD path cannot wedge forever, a failed fetch is
-# handled cleanly, success/failure bookkeeping lands in `last-good`, and
-# the fetch/apply privilege split (issue #389) actually holds.
+# vm-auto-deploy: the CD path cannot wedge forever, a failed fetch is handled
+# cleanly, a deploy that succeeds advances `last-good` while one that fails
+# latches its SHA in `poison-latch`, and the fetch/apply privilege split holds.
 #
-# Guards the 2026-06-14 incident: nixos-deploy's `git fetch` stalled on
-# a half-open ssh connection (no ConnectTimeout / keepalive / overall
-# timeout), the oneshot had no TimeoutStartSec, so the unit sat in
-# "activating (start)" for 17h holding the flock. Every later timer
-# tick hit `flock -n` and silently no-op'd — so a merged PR (the camera
-# fix, #125) never reached the host and looked like the fix "didn't
-# work".
+# A fetch stalled on a half-open ssh connection would hold the flock, and every
+# later timer tick would silently no-op. The VM cannot model a real network
+# stall or GitHub's TLS identity, so that a hung fetch is aborted rests on the
+# `timeout <positive>` wraps, asserted statically, and on coreutils semantics.
 #
-# Coverage, honest about its limits:
-#   - STATIC (presence): the unit carries TimeoutStartSec; the rendered
-#     fetch script carries ssh ConnectTimeout + ServerAlive*, and wraps
-#     the fetch in `timeout <positive>` (the regex rejects `timeout 0`,
-#     which would disable the bound); root's ref read is bounded the same
-#     way.
-#   - BEHAVIOURAL (runs the REAL rendered script): point the deploy at a
-#     missing origin and run the actual nixos-deploy script; assert it
-#     exits non-zero, returns promptly (no hang), and does NOT latch the
-#     (never-computed) SHA as poisoned.
-#   - BEHAVIOURAL (success/failure bookkeeping): re-run the rendered
-#     script against a REAL local origin with ONLY the `nixos-rebuild
-#     switch` invocation stubbed (`true` / `false` / `exit 75`); assert
-#     the success tail records the deployed SHA in `last-good` (and
-#     migrates away the pre-rename `last-deployed-sha` file), and that a
-#     failed deploy latches without advancing `last-good`.
-#   - BEHAVIOURAL (privilege split, #389). Each of these fails if the
-#     property it names is lost, not merely if a unit goes missing:
-#       a. the fetch half is NOT root: an origin readable only by root
-#          cannot be fetched by it (a fetch that regained root would read
-#          it and the deploy would go through), and everything it writes
-#          is owned by nixos-fetch;
-#       b. root does not apply what the fetch half hands it: a hostile
-#          fetch stage (ExecStartPost running as the fetch user, inside
-#          its real unit) advances its own branch tip to a commit that
-#          descends from the real target. Root must deploy the SHA it
-#          resolved itself, and the hostile commit must not even reach
-#          root's object store;
-#       c. the fetch user cannot write the tree root builds from, and
-#          root refuses to build a tree that any other uid owns.
-#
-# What the VM canNOT model: a genuine network *stall* to github (the
-# literal incident) and GitHub's TLS identity. That a hung fetch is
-# aborted rests on the `timeout <positive>` wraps (asserted statically)
-# + coreutils `timeout` semantics, and is verified on the live host at
-# deploy time.
-#
-# mkMinimalTest + the module under test enabled with a no-secret config
-# (sshKeyFile null, webhook off, notifyUser null) so the unit renders
-# without agenix. workingDir and remote are redirected to scratch repos
-# so the real script runs without touching a real /etc/nixos clone or
-# the network.
+# The module runs with a no-secret config (sshKeyFile null, webhook off,
+# notifyUser null) so the unit renders without agenix; workingDir and remote
+# point at scratch repos, so the real script runs without network.
 #
 # Run: nix build .#checks.x86_64-linux.vm-auto-deploy -L
 { pkgs, inputs }:
@@ -96,9 +54,9 @@ in
 
       environment.etc."deploy-hostile-fetch".source = hostileFetch;
 
-      # Keep the real deploy service in its start phase while a candidate
-      # configuration changes its unit. This reproduces the production
-      # self-update path without running a nested rebuild from the test unit.
+      # Keeps the real deploy service in its start phase while a candidate
+      # configuration changes its unit: the production self-update path,
+      # without a nested rebuild from the test unit.
       systemd.services.nixos-deploy.serviceConfig.ExecStartPre =
         "${pkgs.coreutils}/bin/sleep 300";
 
@@ -213,14 +171,13 @@ in
     workstation.succeed(f"grep -q 'ConnectTimeout=15' {fetch_script}")
     workstation.succeed(f"grep -q 'ServerAliveInterval=15' {fetch_script}")
     workstation.succeed(f"grep -q 'ServerAliveCountMax=4' {fetch_script}")
-    # POSITIVE bounds — the regex rejects `timeout 0`, which disables it.
+    # Positive bounds: the regex rejects `timeout 0`, which disables the bound.
     workstation.succeed(f"grep -qE 'timeout [1-9][0-9]* git .*fetch' {fetch_script}")
     workstation.succeed(f"grep -qE 'timeout [1-9][0-9]* git ls-remote' {script}")
 
-    # 3. Behavioural: run the REAL script against a missing origin. The
-    #    ref read fails fast; the script must exit non-zero, return
-    #    promptly, and NOT latch anything (a transient network failure is
-    #    not a bad commit).
+    # 3. The real script against a missing origin: the ref read fails fast, and
+    #    the script must exit non-zero, return promptly, and latch nothing (a
+    #    transient network failure is not a bad commit).
     workstation.succeed(f"git init -q {WD}")
     rc, out = workstation.execute(f"{script} 2>&1")
     print(f"[diag] deploy script rc={rc} out={out!r}")
@@ -236,9 +193,8 @@ in
         f"lock not released / didn't re-reach the ref-read branch (rc2={rc2}): {out2!r}"
     )
 
-    # 4. Success-path bookkeeping: a successful deploy records the
-    #    deployed SHA in last-good. Runs the REAL rendered script with
-    #    ONLY the `nixos-rebuild switch` invocation stubbed to `true`.
+    # 4. A successful deploy records its SHA in last-good. Only the
+    #    `nixos-rebuild switch` call of the real script is stubbed.
     workstation.succeed(
         f"git init -q --bare -b main {ORIGIN} "
         "&& git init -q -b main /root/origin-wt"
@@ -250,9 +206,8 @@ in
         "&& grep -q 'true --flake' /tmp/deploy-stub-ok "
         "&& chmod +x /tmp/deploy-stub-ok"
     )
-    # Memory admission is a clean deferral, not a failed target. Hold the
-    # production lock, run the real script with only rebuild stubbed, and
-    # require no success record and no poison latch entry.
+    # Memory admission is a clean deferral, not a failed target: no success
+    # record and no poison latch entry.
     holder = workstation.succeed(
         "sh -c 'exec 9>/home/jonathan/.nix-memory-pressure/lock; "
         "flock 9; "
@@ -267,8 +222,8 @@ in
     workstation.succeed(f"kill {holder}")
     workstation.wait_until_succeeds(f"test ! -e /proc/{holder}")
 
-    # Seed the pre-rename state file: the script must migrate it to
-    # last-good (mv), not leave a second, permanently-stale record.
+    # The old state file name: the script must move it to last-good, not leave
+    # a second, stale record.
     workstation.succeed("printf 'deadbeef\\n' > /var/lib/nixos-deploy/last-deployed-sha")
     rc, out = workstation.execute("/tmp/deploy-stub-ok 2>&1")
     print(f"[diag] success-path rc={rc} out={out!r}")
@@ -300,7 +255,7 @@ in
     assert last_good() == target, (last_good(), target)
     assert latch() == target2, (latch(), target2)
 
-    # 6. Failure path must NOT advance last-good.
+    # 6. A failure must not advance last-good.
     target3 = commit("next")
     workstation.succeed(
         f"sed 's|nixos-rebuild switch --flake|false --flake|' {script} "
@@ -331,7 +286,6 @@ in
     )
     assert last_good() == target, (last_good(), target)
     assert target4 not in latch(), latch()
-    # Everything the fetch half has ever written is the fetch user's.
     workstation.succeed(f"test -d {FETCH_STATE}/source.git/objects")
     not_fetch_owned = workstation.succeed(
         f"find {FETCH_STATE} ! -user nixos-fetch -print"
@@ -340,8 +294,8 @@ in
 
     # 7b. A hostile fetch stage cannot choose what root deploys. It runs
     #     inside the real fetch unit, as the fetch user, after the honest
-    #     fetch, and moves its branch tip to a commit that DESCENDS from
-    #     the real target (so an ancestry check alone would accept it).
+    #     fetch, and moves its branch tip to a commit that descends from
+    #     the real target, so an ancestry check alone would accept it.
     target5 = commit("real-target", "v5")
     workstation.succeed(
         "mkdir -p /run/systemd/system/nixos-deploy-fetch.service.d "
@@ -364,8 +318,8 @@ in
     # The poison entries were ancestors of the new target: auto-cleared.
     assert latch() == "", latch()
 
-    # 7c. The fetch user cannot write the tree root builds from — neither
-    #     from inside its unit (above) nor as a plain process.
+    # 7c. The fetch user cannot write the tree root builds from, neither from
+    #     inside its unit (7b) nor as a plain process.
     workstation.fail(f"test -e {FETCH_STATE}/wrote-working-dir")
     workstation.fail(f"test -e {WD}/pwned-by-fetch")
     workstation.fail(f"runuser -u nixos-fetch -- touch {WD}/x")

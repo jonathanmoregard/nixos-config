@@ -178,9 +178,7 @@ smoke > out18b 2> err18b || fail "second run failed"
 
 # 19. Another model's unit (the coder) is active: the operator's session.
 #     Skipped naming it, the CLI never run (it would switch to the small
-#     model), the status untouched. The wrapper hands the script every
-#     model unit the module declares. The default unit being up is still
-#     case 10's business.
+#     model), the status untouched. The default unit being up is case 10.
 reset; stale_ok
 smoke FAKE_ACTIVE_UNITS=offline-ai-llm-coder.service > out19 2> err19 || fail "model-in-use skip exited non-zero"
 [ "$(state .skip_reason)" = "model in use: offline-ai-llm-coder.service" ] || fail "model-in-use skip has the wrong reason: $(state .skip_reason)"

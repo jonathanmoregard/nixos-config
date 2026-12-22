@@ -1,63 +1,23 @@
-# services.securityBatch.<name> — scheduled, sandboxed security scans whose
-# verdict reaches Claude sessions.
+# services.securityBatch.<name>: scheduled, sandboxed security scans whose
+# verdict reaches Claude sessions. One file per runner under security-batch/,
+# optionally with <name>.accepted.txt beside it.
 #
-# ── Adding a runner (one file per runner, imported from the host/profile) ──
+# Script contract: cwd = $RUN_DIR (fresh runs/<utc>-<rand>/); $PREVIOUS_DIR is
+# the last run that exited 0, the baseline ("" on the first run, which seeds
+# it); $ACCEPTED_FINDINGS lists IDs to subtract; $CACHE_DIRECTORY holds tool
+# databases. Exit 0 = clean, 1 = new findings, 3 = a tool failed (run every step
+# first); 75 is reserved for the module's offline skip. summary.txt (counts and
+# IDs) is the only text that leaves the run dir: [A-Za-z0-9 =:;,.@_>-], 200
+# chars.
 #
-#   # modules/nixos/security-batch/<name>.nix   (+ <name>.accepted.txt beside it)
-#   { config, pkgs, ... }: {
-#     imports = [ ../security-batch.nix ];
-#     services.securityBatch.<name> = {
-#       schedule = "Sun 03:00";            # OnCalendar
-#       timeout = "2h";                    # required: a wedged fetch must not hold the unit forever
-#       acceptedFindings = ./<name>.accepted.txt;
-#       acceptHint = "…";                  # optional: how to accept, if not accepted.txt
-#       credentials.gh-token = config.age.secrets.foo.path;   # optional → $CREDENTIALS_DIRECTORY/gh-token
-#       script = pkgs.writeShellApplication {
-#         name = "security-batch-<name>";
-#         runtimeInputs = [ pkgs.jq pkgs.some-scanner ];
-#         text = ''
-#           some-scanner --json > "$RUN_DIR/scan.json"            # results of THIS run
-#           # diff against "$PREVIOUS_DIR" (empty on the first run = seed),
-#           # minus the IDs listed in "$ACCEPTED_FINDINGS"
-#           echo "new=0 errors=0" > "$RUN_DIR/summary.txt"         # counts + IDs only
-#           exit 0   # 0 = clean, 1 = new findings, 3 = a tool failed (run all steps first)
-#         '';
-#       };
-#     };
-#   }
+# A failure lands in lib/unit-failure.nix's record, shown at every SessionStart,
+# plus a desktop toast; only a run that exits 0 clears it. A failing run never
+# becomes `previous`, so a finding fails every run until fixed or accepted.
 #
-# Contract for the script: cwd = $RUN_DIR (fresh runs/<utc>-<rand>/); $PREVIOUS_DIR =
-# the last run that exited 0 (the baseline; "" on the first run); $CACHE_DIRECTORY
-# for tool databases. Exit 75 is reserved (offline skip). summary.txt is the only
-# text that leaves the run dir: [A-Za-z0-9 =:;,.@_>-] survive, 200 chars max.
-#
-# ── What the module guarantees ──
-#
-# Units: security-batch-<name>.service + .timer (Persistent, 1h jitter, AC power
-# only), and lib/unit-failure.nix's record at
-# /var/lib/unit-failures/security-batch-<name>.json — the record
-# ~/.claude/hooks/unit-failure-health.py shows at every SessionStart (2026-08-31
-# constraint: failures must reach Claude) — plus a critical desktop toast. Its
-# summary is the run's own verdict (security-batch-summary.sh). Only a run that
-# exits 0 deletes the record; an offline skip leaves it in place.
-#
-# Verdict = exit status. A failing run never becomes `previous`, so a finding
-# keeps failing every week until it is fixed or listed in accepted.txt — it does
-# not age into the baseline.
-#
-# State: /var/lib/security-batch/<name>/{runs/,latest,previous,last-skip},
-# owned by a per-runner static system user secbatch-<name> with group `users`,
-# 0750, so jonathan (and Claude) read results. Not DynamicUser: systemd keeps
-# DynamicUser state under /var/lib/private (0700 root), unreadable to anyone
-# else. Runs older than 90 days are pruned (never latest/previous); files over
-# 64 MiB in a run are truncated.
-#
-# System units, not user timers: a user timer runs as jonathan with his whole
-# home and credentials in reach of a scanner parsing untrusted feeds; a system
-# unit gets its own uid, LoadCredential and the sandbox below.
-#
-# Sandbox: no capabilities, read-only system, no /home, no devices. The scanners
-# that need more say so in their own serviceConfig with a comment.
+# State lives in /var/lib/security-batch/<name>, 0750 secbatch-<name>:users so
+# jonathan can read results; DynamicUser would put it under /var/lib/private
+# (0700 root). System units, not user timers, so a scanner parsing untrusted
+# feeds gets its own uid instead of jonathan's home and credentials.
 { config, lib, pkgs, ... }:
 let
   inherit (lib) mkOption types;

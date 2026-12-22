@@ -1,13 +1,11 @@
 { config, pkgs, lib, ... }:
 let
-  # The wellbeing tracker jobs need python-dateutil (habit-tracker.py)
-  # plus stdlib, as an absolute store path.
+  # The wellbeing tracker jobs need python-dateutil (habit-tracker.py).
   wellbeingPython = pkgs.python3.withPackages (ps: with ps; [ python-dateutil ]);
 
-  # PATH for the scheduled jobs below (what the user crontab used to set).
-  # nix-profile paths first so user-installed binaries win over the
-  # system; /run/wrappers/bin last so a job can't accidentally resolve to
-  # a setuid wrapper ahead of its nix-profile equivalent.
+  # PATH for the scheduled jobs. nix-profile first so user binaries win;
+  # /run/wrappers/bin after the Nix profiles so a job never resolves to a
+  # setuid wrapper ahead of its nix-profile equivalent.
   jobPath = lib.concatStringsSep ":" [
     "${config.home.homeDirectory}/.nix-profile/bin"
     "/etc/profiles/per-user/${config.home.username}/bin"
@@ -17,27 +15,10 @@ let
     "/bin"
   ];
 
-  # RSI daily reviewer. Three stacked failures killed the naive
-  # `claude --print --allowedTools "... Write(...)"` cron approach:
-  #   1. path-scoped Write(...) grants passed via --allowedTools never
-  #      register headless (probed 2026-08-01: unscoped "Write" writes,
-  #      "Write(/tmp/x/*)" and "Write(/tmp/x/**)" both deny);
-  #   2. even a registered Write is refused for any path under ~/.claude/
-  #      by Claude Code's built-in sensitive-path gate, which --print
-  #      short-circuits from ask into deny (probed: --allowedTools,
-  #      --settings allow-rule and unscoped grants all lose to it);
-  #   3. `crontab -e` installs were wiped on every rebuild by the
-  #      declared crontab (since replaced by the user timers below).
-  # So the reviewer model runs READ-ONLY (Read/Glob/Grep — which also
-  # means a prompt-injected transcript can't make it write anywhere) and
-  # emits proposals as delimited stdout blocks; a trusted sink parses
-  # and persists them. Proposer emits, pipeline persists.
-  #
-  # The sink enforces: basename-only *.md filenames (no traversal), no
-  # overwrite of existing proposals, content-id dedup against the sink's
-  # ledger, atomic publish, 64 KiB body cap, 10 proposals per run. Model
-  # output is downstream of untrusted transcript content, so every one of
-  # these is a security boundary, not tidiness.
+  # Sink for the RSI daily reviewer: the model runs read-only and emits its
+  # proposals as delimited stdout blocks, which this parses and persists. Model
+  # output is downstream of untrusted transcripts, so every check below is a
+  # security boundary.
   rsiProposalSink = pkgs.writers.writePython3Bin "rsi-proposal-sink" { } ''
     import datetime
     import hashlib
@@ -48,41 +29,31 @@ let
     import tempfile
     from pathlib import Path
 
-    # Exit codes: 0 clean; 2 anomaly (reject/truncation/missing-END) so
-    # the wrapper preserves the raw model output for forensics — a
-    # bad-model night must stay distinguishable from a quiet good one.
+    # Exit 2 on any anomaly (reject, truncation, missing END) so the wrapper
+    # keeps the raw model output for forensics.
     anomalies = 0
-    # Cron sets no LANG; don't let a locale-dependent stdin encoding
-    # crash the sink on non-ASCII prose.
+    # LANG may be unset, and a locale-dependent stdin encoding would
+    # crash the sink on non-ASCII.
     sys.stdin.reconfigure(encoding="utf-8", errors="replace")
     dest = Path(sys.argv[1])
-    # The dedup ledger belongs to the SINK ROOT, not to one category:
-    # production hands us <root>/rsi and every category subdir shares
-    # <root>/.index.jsonl. Derived from dest rather than taken as a
-    # second argument so exactly one place decides where it lives.
+    # Every category under the sink root shares one dedup ledger, so its path
+    # is derived from dest rather than passed in.
     index_path = dest.parent / ".index.jsonl"
-    # mode applies to the LEAF only, and only when this call is the one
-    # that creates it — the wrapper's `mkdir -p` usually gets there first
-    # and umask wins. The parent chain is ~/.local/state, not the 0700
-    # ~/.claude this used to live under, so the directory mode is no
-    # longer the boundary: the 0600 the files below are created with is,
-    # and it is what keeps model output shaped by untrusted transcript
-    # material out of other users' reach.
+    # mode applies only to the leaf and only if this call creates it; the
+    # wrapper's `mkdir -p` usually gets there first. The files' 0600 is what
+    # keeps model output from other users.
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
-    # 2 MiB stdin cap: 10 proposals x 64 KiB bodies + delimiter/prose
-    # slack. A runaway model can't OOM the sink or the scan.
+    # 10 proposals x 64 KiB plus slack, so a runaway model cannot OOM the sink.
     text = sys.stdin.read(2 * 1024 * 1024)
     if sys.stdin.read(1):
         print("sink: WARNING stdin exceeded 2MiB cap; trailing output dropped")
         anomalies += 1
-    # Line state machine, NOT a multiline regex: a non-greedy regex body
-    # would glue proposals together when the model omits one END marker,
-    # then lose them all to the size cap. Here a missing END rejects
-    # only the block it belongs to.
+    # A line state machine, not a multiline regex: a non-greedy regex would
+    # glue proposals together when one END marker is missing. Here a missing
+    # END rejects only its own block.
     header = re.compile(r"^===PROPOSAL: (.*?)===$")
-    # Lowercase kebab only — matches both known proposal shapes
-    # (YYYY-MM-DD-<slug>.md, monthly-themes-YYYY-MM.md) and rejects
-    # squat-bait like CLAUDE.md / README.md as a side effect.
+    # Lowercase kebab fits both proposal name shapes and rejects names like
+    # CLAUDE.md or README.md.
     name_ok = re.compile(r"^[a-z0-9][a-z0-9-]{0,100}\.md$")
     blocks = []
     name = None
@@ -107,34 +78,9 @@ let
         print("sink: rejected %r (missing END marker)" % name)
         anomalies += 1
 
-    # --- content-derived identity -----------------------------------
-    # A proposal's identity is derived from its CONTENT, not from its
-    # filename.
-    # The reviewer re-derives the same observation on a later night under
-    # a fresh YYYY-MM-DD- prefix, so a filename-keyed guard lets every
-    # rejected proposal come back forever and the queue never converges
-    # (Renovate's documented failure mode). Normalization, in order:
-    #   1. the YAML frontmatter is dropped WHOLE — it carries the date,
-    #      the status, source-session ids and the intake gate's
-    #      annotation block, every one of which moves between nights for
-    #      the same underlying observation;
-    #   2. the title is the filename minus its YYYY-MM-DD- prefix and
-    #      .md suffix, i.e. the slug the model chose for the
-    #      observation;
-    #   3. the body is lowercased, every character outside [a-z0-9 ] is
-    #      dropped so markdown emphasis, punctuation and list markers
-    #      cannot move the id, and whitespace runs collapse to one
-    #      space.
-    # Property that matters, and the only one claimed: regenerating the
-    # SAME proposal yields the same id, so the ledger lookup below
-    # catches it. What this deliberately does NOT claim is robustness to
-    # re-worded prose — it is a hash, so a model that restates the same
-    # observation in different sentences produces a different id and the
-    # proposal comes back. Two things cover that residue: the filename
-    # guard below (the model reuses slugs), and prompt.md telling the
-    # reviewer to read the existing proposals of every status before
-    # proposing. Closing it properly needs similarity matching, which is
-    # a scoring change and does not belong in a relocation.
+    # content_id hashes the slug (filename minus its date prefix) and the
+    # body minus frontmatter, so a re-raise under a new date prefix matches.
+    # Frontmatter changes nightly; reworded prose or a new slug gets a new id.
     fm_re = re.compile(r"\A---\n.*?\n---\n", re.DOTALL)
     date_prefix = re.compile(r"^\d{4}-\d{2}-\d{2}-")
     problem_re = re.compile(
@@ -166,10 +112,8 @@ let
 
 
     def evidence(text):
-        # A verbatim excerpt, never a transcript path: Claude Code keys
-        # project storage on a slug derived from the literal working
-        # directory string, so a moved or renamed repo orphans the path
-        # while the excerpt stays readable forever.
+        # A verbatim excerpt, not a transcript path: project storage is keyed
+        # on the literal working directory, so a moved repo orphans the path.
         body = split_fm(text)[1]
         m = problem_re.search(body)
         return " ".join((m.group(1) if m else body).split())[:240]
@@ -193,12 +137,9 @@ let
                     seen[row["id"]] = row.get("status") or "unknown"
     except FileNotFoundError:
         pass
-    # O_APPEND makes "seek to end, then write" a single atomic step in
-    # the kernel, and each record below goes out as exactly one complete
-    # line in one os.write(), so a concurrent writer cannot interleave
-    # half a record into another's. That is why there is no lockfile: a
-    # stale lock would silently disable dedup, which is the one failure
-    # this ledger exists to prevent.
+    # No lockfile: with O_APPEND and one os.write() per complete line,
+    # concurrent writers cannot interleave, and a stale lock would silently
+    # disable dedup.
     index_fd = None
     try:
         index_fd = os.open(
@@ -227,45 +168,18 @@ let
             continue
         cid = content_id(fname, body_s)
         if cid in seen:
-            # The enforcement half of the ledger, and it deliberately
-            # ignores status: an id at ANY status — rejected and
-            # implemented included — means this observation has already
-            # been raised once and must not be raised again.
-            # The status in the message is the value recorded when the
-            # proposal was first written, which is whatever the model
-            # put in frontmatter (in practice always "pending"). Keeping
-            # it current when a human rejects or implements belongs to
-            # the drain, not to this writer — so read it as provenance,
-            # not as the human's ruling. The skip never depends on it.
+            # Any status, rejected and implemented included, means it was
+            # already raised. The status shown is what the model wrote at first
+            # publish, not a human's ruling.
             print("sink: skipped duplicate %s (%s)" % (cid, seen[cid]))
             continue
-        # Atomicity and create-or-skip in ONE step. The body goes to a
-        # dotfile tmp beside its destination and is fsynced FIRST, then
-        # published under its real name with link(2), which fails EEXIST
-        # rather than clobbering. os.replace() cannot be used here:
-        # rename(2) overwrites silently, so buying atomicity that way
-        # would sell the skip-existing guard. Consequence: a crash before
-        # the link leaves only a dotfile the *.md readers ignore, a crash
-        # after it leaves a complete proposal, and there is no window in
-        # which a truncated .md is visible to triage. The directory entry
-        # is deliberately not fsynced — a power cut may lose a proposal,
-        # which is fine because it regenerates, but it can never expose a
-        # half-written one, which is not.
-        #
-        # mkstemp, not a pid-suffixed name: a run killed mid-write leaves
-        # its tmp behind (that is the point — no finally block runs), and
-        # a pid-derived name would collide with that leftover after pid
-        # reuse and crash the next night's sink outright. mkstemp also
-        # creates 0600. Leftovers are dotfiles, so every *.md reader
-        # ignores them; they are left in place rather than swept, because
-        # a sweeper deleting files in a data directory is a worse risk
-        # than the tidiness it buys.
-        #
-        # Every I/O failure below is contained to the one proposal it
-        # belongs to. An hour of headless Opus already went into this
-        # batch, so a single ENOSPC or EIO must cost one proposal, not
-        # the other nine — the pre-containment code let one OSError
-        # unwind the whole loop and drop the night on the floor.
+        # Atomic create-or-skip: an fsynced mkstemp dotfile beside the
+        # destination is link(2)ed into place, which fails EEXIST instead of
+        # clobbering (os.replace would overwrite). A crash leaves a dotfile the
+        # *.md readers ignore or a complete proposal, never a truncated one.
+        # mkstemp because it creates 0600 and a pid-named leftover from a
+        # killed run would collide after pid reuse. Each I/O failure costs
+        # only its own proposal.
         try:
             fd, tmp_s = tempfile.mkstemp(
                 prefix=".%s.tmp-" % fname, dir=str(dest)
@@ -284,10 +198,9 @@ let
             os.link(tmp, dest / fname)
             published = True
         except FileExistsError:
-            # Second line of defence, kept: a filename can collide with
-            # a proposal this ledger never saw (pre-ledger files, a
-            # hand-written one, a drained-and-restored one). Must stay
-            # ahead of the OSError arm below — it is a subclass.
+            # A filename can collide with a proposal the ledger never saw
+            # (hand-written, restored). Must stay ahead of the OSError arm, its
+            # superclass.
             print("sink: skipped existing %s" % fname)
         except OSError as exc:
             print("sink: could not publish %s: %s" % (fname, exc))
@@ -322,11 +235,9 @@ let
             try:
                 os.write(index_fd, (line + "\n").encode("utf-8"))
             except OSError as exc:
-                # Ledger append comes AFTER the publish on purpose: the
-                # other order would suppress a proposal that then failed
-                # to appear. The cost of this order is that a lost line
-                # means one regeneration next night; the cost of the
-                # other is a proposal silently dead forever.
+                # Appended after the publish: the other order could suppress a
+                # proposal that then failed to appear. A lost line costs one
+                # regeneration.
                 print(
                     "sink: could not record %s in the ledger: %s"
                     % (fname, exc)
@@ -340,31 +251,18 @@ let
         sys.exit(2)
   '';
 
-  # Deterministic inputs for the nightly review, computed here rather than
-  # asked of the model. The review runs with Read/Glob/Grep only, and
-  # Glob caps at 100 matches returned oldest-first: over a sessions dir of
-  # thousands it never reached the newest twelve, so every night spent
-  # turns improvising a different (and day-boundary-drifting) workaround
-  # for prompt.md Step 2. This prints a markdown block with
-  #   1. the Step 2 window: top-level <sessions>/<id>/final.json, mtime
-  #      within 24h, newest first, at most 12; oversize (>32 KiB) ones
-  #      listed as skipped instead;
-  #   2. the proposal inventory (path + status, every category, archived
-  #      and rejected included) so dedup is a comparison, not a sweep.
-  # Exit 3 = nothing in the window. The block is still printed, with the
-  # window marked empty, so a run fed only by PR review feedback keeps its
-  # inventory. Manifest eligibility (sessionend complete) stays with the
-  # model per prompt.md Step 2.
+  # Computed here because the reviewer's Glob returns at most 100 matches,
+  # oldest first, and never reaches the newest sessions. Exit 3 = nothing in the
+  # session window; the block is still printed so a run fed only by PR feedback
+  # keeps its inventory.
   rsiReviewInputs = pkgs.writeShellApplication {
     name = "rsi-review-inputs";
     runtimeInputs = [ pkgs.coreutils pkgs.findutils pkgs.gawk ];
     text = builtins.readFile ./rsi-review-inputs.sh;
   };
 
-  # The user's own PR review comments, a second review input. The
-  # script's docstring states what it collects and why PR conversation
-  # comments are left out. Its GitHub identity is the App installation
-  # token, through the gh wrapper passed below as --gh.
+  # The user's own PR review comments, a second review input. Authenticated as
+  # the App installation through the gh wrapper passed as --gh.
   rsiPrFeedback = pkgs.writers.writePython3Bin "rsi-pr-feedback" { }
     (builtins.readFile ./rsi-pr-feedback.py);
   ghApp = (import ./gh-host-token.nix { inherit pkgs; }).gh;
@@ -377,24 +275,12 @@ let
     };
   };
 
-  # Unattended scheduled jobs: systemd user timers, formerly the declared
-  # user crontab. Times are Europe/Stockholm wall clock (the crontab's
-  # CRON_TZ). Unlike cron, a missed tick runs late instead of not at all: one
-  # missed while suspended runs on resume (systemd.timer(5)), and Persistent
-  # does the same for one missed while powered off. Every job is
-  # unattended, so any `claude` it spawns is a machine session that
-  # session-reflect skips: CLAUDE_PIPELINE_INTERNAL=1 is set on all of them.
+  # Unattended scheduled jobs as systemd user timers, Europe/Stockholm wall
+  # clock. A tick missed while suspended runs on resume, and Persistent does
+  # the same for one missed while powered off. CLAUDE_PIPELINE_INTERNAL=1 marks
+  # any `claude` they spawn as a machine session, which session-reflect skips.
+  # No job commits, pushes or merges unreviewed code; that goes through PRs.
   #
-  # Removed on purpose, not to come back as timers:
-  #   - token-optimizer upstream-merge autosync (2026-10-03): merged
-  #     third-party hook code into a live plugin with no human review.
-  #   - aggregator and ~/.claude auto-commit + push (2026-11-23, 2026-08-31):
-  #     ~/.claude is the running configuration, served read-only from a
-  #     deploy clone (modules/nixos/claude-runtime-deploy.nix); an unattended
-  #     author committing whatever a session left half-finished is exactly
-  #     what that replaced. Work reaches master through worktrees and PRs.
-  #   - permission-ledger nightly evaluator (2026-12): deleted from
-  #     claude-config.
   # Exit 0 when the Stockholm wall-clock hour is in [$1, $2).
   withinHours = pkgs.writeShellScript "within-hours" ''
     h=$(TZ=Europe/Stockholm ${pkgs.coreutils}/bin/date +%H)
@@ -433,17 +319,11 @@ let
       exec = "${pkgs.python3}/bin/python3 ${config.home.homeDirectory}/.claude/scripts/upstream-drift.py";
       log = "upstream-drift.log";
     };
-    # Recursive Self-Improvement daily reviewer. Off-peak 03:20 so the
-    # headless `claude --print` subagent doesn't contend with the wellbeing
-    # trackers. The wrapper reads components.daily_review from
-    # ~/.claude/recursive-self-improvement/config/config.json and exits
-    # before spending anything unless it is exactly true, so pausing it is a
-    # JSON edit, not a rebuild. The model runs read-only and emits stdout
-    # proposal blocks a trusted sink persists; see rsiDailyReview above.
-    # A tick missed while suspended is skipped, as under cron, rather than
-    # spending an hour of Opus at morning resume: the run is allowed only
-    # between 03:00 and 05:00. A manual `systemctl --user start` outside that
-    # window is skipped too; run the binary directly instead.
+    # Recursive Self-Improvement daily reviewer. The wrapper exits before spending
+    # anything unless components.daily_review in
+    # ~/.claude/recursive-self-improvement/config/config.json is true. The hours
+    # window skips a tick missed while suspended, and a manual start outside it
+    # too, so run the binary directly.
     rsi-daily-review = {
       description = "Recursive Self-Improvement daily reviewer";
       onCalendar = "*-*-* 03:20:00";
@@ -451,12 +331,10 @@ let
       exec = "${rsiDailyReview}/bin/rsi-daily-review";
       log = "review-agent.log";
     };
-    # Keep the research-agent working copy current for the feature VM, which
-    # bind-mounts this checkout. Production does NOT read it: the research
-    # microvm mounts the pinned research-agent-src store path. To ship a
-    # merged guest fix to production, bump research-agent-src and rebuild.
-    # --ff-only so a dirty or diverged tree fails loudly into the log
-    # instead of fabricating a merge commit in the feature VM's source.
+    # Keeps the research-agent working copy current for the feature VM, which
+    # bind-mounts it. Production mounts the pinned research-agent-src store
+    # path, so a guest fix ships by bumping that and rebuilding. --ff-only: a
+    # dirty or diverged tree fails into the log instead of merging.
     research-agent-pull = {
       description = "Fast-forward the research-agent working copy";
       onCalendar = "*-*-* *:00/30:00";
@@ -498,31 +376,26 @@ in
     ./research-agent-mcp.nix
     ./ha-mcp.nix
     ./aggregator-mcp-backend.nix
-    # Must stay AFTER ./jonathan.nix: it redefines claude()/claudee()
-    # through `programs.zsh.initContent = lib.mkAfter`, and the later
-    # definition is the one the shell keeps.
+    # Must stay after ./jonathan.nix: it redefines claude()/claudee() with
+    # lib.mkAfter, and the later definition wins.
     ./claude-egress-slice.nix
   ];
 
-  # Point Gemini-aware tools at the agenix-decrypted key path. Consumers
-  # (prose-decorate --audio, future Gemini tools) read this env var and
-  # do `Path($GEMINI_API_KEY_FILE).read_text().strip()` — wrapping with
-  # writeShellApplication is unnecessary because home.sessionVariables
-  # reach interactive shells (which is where prose-decorate runs).
+  # Gemini tools read the key from this path. A session variable is enough
+  # because prose-decorate runs from interactive shells.
   home.sessionVariables.GEMINI_API_KEY_FILE = "/run/agenix/gemini-api-key";
 
-  # Offline prompt-injection classifier behind ~/.claude's scan_content.py
-  # (the RSI auto-research pass). Without it that pass reports
-  # "unavailable" and emits samples unscanned.
-  # See overlays/prompt-injection-scan.nix.
+  # prompt-injection-scan: the offline classifier behind ~/.claude's
+  # scan_content.py; without it the RSI auto-research pass emits samples
+  # unscanned.
   # secret-redact: the ~/.claude output hooks call it on every tool result and
-  # withhold the result when it is missing. See overlays/secret-redact.nix.
+  # withhold the result when it is missing.
   home.packages = [ pkgs.prompt-injection-scan pkgs.secret-redact ];
 
-  # Several scheduled jobs append to ~/.claude/logs/; systemd fails a unit
-  # whose StandardOutput file cannot be opened, so the directory must exist.
-  # mkdir via activation rather than a home.file .keep: HM aborts activation
-  # outright if a regular file already sits at the .keep path.
+  # Scheduled jobs append to ~/.claude/logs/, and systemd fails a unit whose
+  # StandardOutput file cannot be opened. Created by activation, not a
+  # home.file .keep: HM aborts activation if a regular file already sits at
+  # that path.
   home.activation.ensureClaudeLogsDir = lib.hm.dag.entryAfter ["writeBoundary"] ''
     mkdir -p "$HOME/.claude/logs"
   '';
@@ -537,7 +410,7 @@ in
       # Outside the window the run is a condition skip, not a failure.
       ExecCondition = "${withinHours} ${toString job.hours.from} ${toString job.hours.until}";
     } // lib.optionalAttrs (job ? log) {
-      # stderr inherits stdout, as the crontab's `>> log 2>&1` did.
+      # stderr inherits stdout.
       StandardOutput = "append:${config.home.homeDirectory}/.claude/logs/${job.log}";
     };
   }) scheduledJobs;
@@ -551,16 +424,12 @@ in
     Install.WantedBy = [ "timers.target" ];
   }) scheduledJobs;
 
-  # router-agent expects ~/.config/router/paths.yaml. Project is cloned
-  # by cloneRepos activation but its config dir lives outside the repo.
-  # Content migrated 1:1 from the prior Mint install (mint-backup-2026-05-05).
-  # Contains no secrets — just Dropbox roots and local-state directory
-  # paths.
+  # router-agent reads ~/.config/router/paths.yaml, which lives outside its
+  # cloned repo. Paths only, no secrets.
   home.file.".config/router/paths.yaml".text = ''
     version: 1
 
-    # Dropbox roots — sync target for ingestion and exocortex artifacts.
-    # Change ~/Dropbox to wherever your Dropbox folder lives.
+    # Dropbox roots: sync target for ingestion and exocortex artifacts.
     dropbox_root: ~/Dropbox
     inlet_transcripts: ''${dropbox_root}/1. Exocortex/_Inlet/Android/Transcripts
     exocortex_root: ''${dropbox_root}/1. Exocortex

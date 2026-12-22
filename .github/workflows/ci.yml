@@ -1,46 +1,13 @@
-# .github/workflows/ci.yml
+# Builds, tests, lint and eval of PR-branch code, with read-only permissions.
+# Every job skips on fork PRs; close-fork-prs.yml closes them.
 #
-# CI workflow. Runs on `pull_request` (PR-branch code).
-# Allowed: builds, tests, lint, eval.
-# Forbidden: labelling, AI review, anything that gates merge — those
-# live in gate.yml on `pull_request_target`.
+# Docs-only PRs: preflight emits risk=TRIVIAL and the heavy *steps* skip, so each
+# job still succeeds. Skipping the job instead would leave its required check
+# SKIPPED, which blocks merge.
 #
-# Trust boundary: this workflow's permissions are read-only for content;
-# merge-gating logic lives in gate.yml (pull_request_target).
-#
-# Fork policy: this repo does NOT accept external contributions. Every
-# job below is gated on either a push event OR a PR whose head lives in
-# this same repository. Fork PRs cause every job to skip — no PR code
-# from outside this repo runs in CI. close-fork-prs.yml handles the
-# auto-close so fork PRs don't sit open silently.
-#
-# Runner: GitHub-hosted (ubuntu-latest). Public repo = unlimited free
-# minutes. KVM nested-virt available since Feb 2023; verified via the
-# DETERMINATE_NIX_KVM env exported by determinate-nix-action.
-#
-# Fast-path: a `preflight` job runs the same denylist regex as gate.yml
-# and emits `risk=TRIVIAL` for docs-only PRs. Heavy STEPS inside the
-# downstream jobs (flake-check, build-tuxedo, vm-minimal)
-# are gated `if: needs.preflight.outputs.risk != 'TRIVIAL'`, so the
-# job COMPLETES SUCCESS with no work — that keeps branch-protection
-# required checks satisfied. Skipping the job itself would mark the
-# required check as SKIPPED and block merge. Push:main events leave
-# risk empty, so heavy steps always run on main.
-#
-# Disk: /nix is mounted on a loopback file backed by /mnt (~70GB
-# free) instead of running jlumbroso/free-disk-space (which scrubs
-# /usr/share/dotnet etc and takes ~2.5min per job). Loop mount: ~5s.
-# Implementation lives in scripts/mount-nix-loop.sh (must run BEFORE
-# determinate-nix-action).
-#
-# /tmp is bind-mounted onto /mnt via scripts/mount-tmp-loop.sh so the
-# nix build sandbox AND QEMU NixOS-test runtime artifacts (qcow2 disks,
-# screenshots, serial logs — several GB per lane) don't starve runner
-# root. Pair with `env: TMPDIR=/mnt/tmp` on the heavy steps. Ordering:
-# mount-tmp-loop → mount-nix-loop → free-root-disk → determinate-nix-
-# action. Root-disk ENOSPC during vm-minimal lanes (the autodoro
-# crash on run 26373588544 — worker died writing _diag log) is the
-# specific failure mode this guards.
+# /tmp and /nix are moved onto /mnt (scripts/mount-tmp-loop.sh,
+# scripts/mount-nix-loop.sh, before determinate-nix-action), and heavy steps set
+# TMPDIR=/mnt/tmp, so build sandboxes and VM test disks do not fill the root disk.
 name: ci
 
 on:
@@ -53,21 +20,11 @@ permissions:
   contents: read
   pull-requests: read
 
-# NIX_CONFIG is parsed by Nix BEFORE any config file, so it survives
-# cachix-action's later NIX_USER_CONF_FILES override that otherwise
-# shadows /etc/nix/nix.conf for steps run after cachix loads.
-# Belt-and-braces alongside extra-conf in the determinate-nix-action
-# `with:` blocks: extra-conf covers steps before cachix; NIX_CONFIG
-# covers steps after. Both layers point at the same workflow token.
-#
-# Substituter parallelism tuning: defaults (max-substitution-jobs=16,
-# http-connections=25) cap CloudFront throughput when the
-# runner's /nix/store misses hundreds of small paths the new closure
-# needs. Bumping to 64/64 saturates the connection on high-latency
-# CI links without hitting cachix throttling. narinfo-cache-positive-
-# ttl=600 keeps cachix narinfo hot across the job but invalidates
-# quickly enough to pick up new pushes (default is 30 days — fine for
-# laptops, harmful for an active CI cache).
+# NIX_CONFIG is applied after every config file, so it survives cachix-action's
+# NIX_USER_CONF_FILES, which shadows /etc/nix/nix.conf for later steps; the
+# extra-conf of each determinate-nix-action covers the steps before cachix.
+# Substitution limits are raised for closures of many small paths; the narinfo
+# TTL (default 30 days) is short so new cache pushes are seen.
 env:
   NIX_CONFIG: |
     access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
@@ -111,12 +68,6 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Preflight TRIVIAL check (no nix, ~1s)
         id: preflight
-        # Doc-only fast-path: if every changed file matches the safe
-        # denylist below, emit risk=TRIVIAL and let heavy steps in
-        # downstream jobs skip via
-        # `if: needs.preflight.outputs.risk != 'TRIVIAL'`.
-        # Push:main events skip the diff (no base SHA) and leave risk
-        # empty so heavy steps always run on main.
         run: |
           set -euo pipefail
           if [ "${{ github.event_name }}" != "pull_request" ]; then
@@ -124,10 +75,8 @@ jobs:
             exit 0
           fi
           merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || echo "$BASE_SHA")
-          # Fail-closed: if `git diff` itself errors (bad SHAs / shallow
-          # clone), exit non-zero so the heavy steps run rather than
-          # silently treating the empty result as TRIVIAL and skipping
-          # required checks for an unverified PR.
+          # A failed diff leaves risk empty, so heavy steps run instead of an
+          # empty diff reading as TRIVIAL.
           if ! git diff --name-only "$merge_base" "$HEAD_SHA" > /tmp/diff-files.txt; then
             echo "preflight: git diff failed, leaving risk empty (heavy steps run)"
             cat /tmp/diff-files.txt 2>/dev/null || true
@@ -157,47 +106,30 @@ jobs:
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         uses: DeterminateSystems/determinate-nix-action@7c4cc317e802185875512bfcb68259257279d767 # v3
         with:
-          # Belt-and-braces against intermittent HTTP 401 from
-          # api.github.com when Nix fetches flake input tarballs.
-          # Action auto-injects access-tokens from github-token, but
-          # cachix-action later sets NIX_USER_CONF_FILES, reshaping the
-          # conf chain Nix reads; the explicit extra-conf writes the
-          # token to the path Nix actually consults at build time.
+          # Without the token in extra-conf, flake tarball fetches from
+          # api.github.com get intermittent 401s: cachix-action's
+          # NIX_USER_CONF_FILES changes which conf files Nix reads.
           github-token: ${{ secrets.GITHUB_TOKEN }}
           extra-conf: |
             access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
             max-substitution-jobs = 64
             http-connections = 64
             narinfo-cache-positive-ttl = 600
-      # agenix-rekey's NixOS module references the per-host rekeyed dir
-      # via `builtins.path { path = ../../secrets/rekeyed/<host>; }`,
-      # producing a deterministic store path. Under `--no-build`,
-      # Determinate Nix doesn't materialise that input source on a
-      # fresh runner — the downstream nixos-system derivation eval then
-      # hits `error: path '<hash>-<host>' is not valid` when computing
-      # drvPath. Eagerly registering each rekeyed-dir produces the same
-      # store hash builtins.path will compute, so the assertion
-      # short-circuits to "path exists" and the check passes without
-      # building anything else.
+      # `--no-build` does not materialise the per-host secrets/rekeyed/<host>
+      # dirs that agenix-rekey reads via builtins.path, so eval fails with
+      # "path is not valid". Adding them first yields the same store paths.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: |
           shopt -s nullglob
           for dir in secrets/rekeyed/*/; do
-            # Strip trailing slash — `nix store add-path` derives the
-            # store-name from basename, and "dir/" yields an empty name.
+            # add-path names the store path after the basename, empty for "dir/".
             nix store add-path "${dir%/}"
           done
-      # check-eval-warnings.sh wraps `nix flake check --no-build
-      # --all-systems` and FAILS on any unallowlisted lib.warn/warnIf
-      # output. Rationale + allowlist mechanics in the script header;
-      # born from the PR #117 incident (upstream warned about the exact
-      # bug on every eval, invisibly, while it took the VM down).
+      # Fails on lib.warn/warnIf output not in the allowlist (see the script).
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: ./scripts/check-eval-warnings.sh
-      # worktree-sweep fail-closed contract: fixture bare repo +
-      # worktrees + stubbed gh, asserting the sweeper deletes only
-      # merged+old+clean+no-live-cwd and that a gh outage means zero
-      # deletions (tests/worktree-sweep.nix). Tiny runCommand — seconds.
+      # These checks boot no VM. `flake check --no-build` only evaluates them,
+      # so each is built here.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.worktree-sweep -L
       # Signal build-expiry probe contract: crafted app.asar fixtures
@@ -215,65 +147,16 @@ jobs:
       # aggregator ingest rely on. runCommand — under a minute.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.secret-redact -L
-      # kitty session save/restore script contracts
-      # (tests/kitty-scripts.nix): the single-line session-stub
-      # invariant, pane 0's notice surviving as an argv element, grid
-      # dispatch counting real panes only, the snapshot history ring,
-      # and the pane-0 launcher never becoming pane 0's own command
-      # (which would exec-loop the restore). Drives the real
-      # derivations with fixture snapshots — boots nothing, runs in
-      # seconds, so it lives here rather than as a vm-minimal lane.
-      # The vm-kitty lane proves the topology comes back under a real
-      # X session; this one proves the file formats and arithmetic that
-      # lane cannot see. Every phase reproduces a link in the
-      # 2026-09-04 incident chain, so a regression here is a regression
-      # to a failure that actually cost a day's sessions.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.kitty-scripts -L
-      # rust-analyzer devShell wrapper contracts
-      # (tests/rust-analyzer-devshell.nix): the editor's --version probe
-      # never evaluating a flake, the walk-up from a crate subdirectory,
-      # both degrade routes still starting a language server, and — the
-      # one the approach stands on — a devShell shellHook's stdout going
-      # to stderr while the server's own stdout arrives byte-intact. A
-      # regression there is a corrupted LSP stream, which surfaces as an
-      # editor protocol error rather than as anything pointing here.
-      # Stubs nix, boots nothing, runs in seconds.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.rust-analyzer-devshell -L
-      # VSCodium settings drift recorder/reporter contracts
-      # (tests/vscodium-drift-tool.nix): which keys the declared-over-live
-      # merge preserves and which it reverts, that no failure path moves,
-      # rewrites or deletes the user's settings.json, that an unparseable
-      # file is reported as theirs to fix while an internal error is
-      # reported as ours, and that a live-only key under a sensitive prefix
-      # escalates apart from the cosmetic promotion queue. Drives the same
-      # derivation both call sites import, so `python3 -I` and the json5 in
-      # its closure are under test too — a missing json5 is what made the
-      # first draft quarantine a perfectly valid settings.json. The vm-base
-      # lane drives this tool through a real activation; this covers the
-      # cases that lane cannot reach cheaply. Boots nothing, seconds.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.vscodium-drift-tool -L
-      # research-agent security sweep verdict logic
-      # (tests/security-batch-research-agent.nix): seed, new CVE,
-      # accepted, score regression, tool errors, against fake vulnix /
-      # systemd-analyze. Tiny runCommand — seconds.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.security-batch-research-agent -L
-      # dependency-health runner verdict logic
-      # (tests/security-batch-dependency-health.nix): alerts, stale and
-      # red Dependabot PRs, scheduled-workflow failures, pagination and
-      # malformed responses, against fake gh / gh-token. Seconds.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.security-batch-dependency-health -L
-      # GitHub App key broker contracts: the broker's request grammar,
-      # owner restriction and MCP flag allowlist against a JWT-verifying
-      # fake GitHub (tests/github-app-broker.nix); mint-gh-token's token
-      # cache, including write/rename failures keeping the old token
-      # (tests/github-app-mint.nix); the MCP relay
-      # (tests/github-app-mcp.nix). Boot nothing — seconds each. vm-base
-      # drives the real sockets end to end.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.github-app-broker -L
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
@@ -294,42 +177,13 @@ jobs:
       # machine, this proves the decisions that lane cannot see.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.cache-publisher-unit -L
-      # Beeper launcher contract (tests/beeper-launch.nix), on a stand-in
-      # image: the FHS library dir first on NIX_LD_LIBRARY_PATH with
-      # libglib, libstdc++ and libgcc_s in it, an icon refresh that never
-      # blocks the start, and both deployed entries running the tested
-      # launcher. Beeper's AppImage lacks the magic bytes appimage-run
-      # needs, so a broken launcher means Beeper never starts, and eval
-      # alone cannot see it. Boots nothing, seconds.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.beeper-launch -L
 
   docs:
-    # Validate that every `nix run .#<attr>` reference in this repo's
-    # docs/comments/skills resolves against the current flake. Catches
-    # the drift class where a flake attribute is renamed/removed but the
-    # prose that documents it isn't updated — the exact failure mode
-    # behind the agenix-rekey migration leaving `.#agenix -- edit`
-    # references in flake.nix, dellan host config, and (now in-repo) the
-    # nixos-agenix-secret skill.
-    #
-    # Scope: nixos-config only. The companion ~/.claude repo's content
-    # is private and unreadable to the default GITHUB_TOKEN; the mirror
-    # workflow that validates .claude content against
-    # `jonathanmoregard/nixos-config@main` lives in the .claude repo's
-    # own CI (Phase 2 of proposal #128). Adding a cross-repo lint here
-    # would need a PAT with read access to .claude — tracked as a
-    # follow-up. It USED to be non-load-bearing because every nixos-*
-    # skill that references this flake lived in-repo under
-    # home/claude-skills/; those moved to claude-config's runtime/skills/
-    # when the runtime projection took over delivery, so `nix run .#`
-    # references inside them are no longer covered by any job here. A
-    # renamed flake attribute now breaks those skills with this job still
-    # green. The cross-repo lint is what would close it.
-    #
-    # No build cost: pure `nix eval --apply 'x: null'` per unique
-    # attribute, no realization. Total job runtime ~30-60s warm.
-    # Background: proposals/2026-06-25-cross-repo-skill-staleness.md.
+    # Checks that every `nix run .#<attr>` reference in this repo resolves
+    # against the flake, by eval only. Skills in claude-config that reference
+    # this flake are not covered: reading that private repo would need a PAT.
     name: docs (eval)
     runs-on: ubuntu-latest
     needs: [verify-fork-guards, preflight]
@@ -346,9 +200,7 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           extra-conf: |
             access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
-      # Same agenix-rekey prewarm flake-check uses — `nix eval` against a
-      # nixosConfigurations attribute would otherwise hit `path X-dellan
-      # is not valid` on a fresh runner.
+      # Same rekeyed-dir prewarm as flake-check; `nix eval` needs it too.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: |
           shopt -s nullglob
@@ -359,14 +211,9 @@ jobs:
         run: ./scripts/check-docs-commands.sh
 
   security-static:
-    # Fast, offline, free security scanners (zizmor, actionlint,
-    # gitleaks over full history, shellcheck, poutine) from
-    # scripts/security-static.sh, pinned through flake.lock via
-    # packages.security-static. ~1 s of scanning plus tool fetch from
-    # cache.nixos.org. `--self-test` first proves every scanner still
-    # fails on a planted probe (unpinned action, fake credential, shell
-    # error), so a silently broken scanner can't pass as "clean".
-    # Runs on TRIVIAL PRs too: docs-only diffs can still leak a secret.
+    # Scanners from scripts/security-static.sh, pinned via flake.lock.
+    # `--self-test` first proves each scanner still fails on a planted probe.
+    # Runs on TRIVIAL PRs too: a docs-only diff can still leak a secret.
     name: security-static
     runs-on: ubuntu-latest
     needs: [verify-fork-guards, preflight]
@@ -400,13 +247,9 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-          # Pin to head SHA + explicit token. `gh run rerun` reuses the
-          # original event payload, but GitHub's `refs/pull/<N>/merge`
-          # virtual ref can lag-behind on rerun → actions/checkout
-          # falls through to its credential-prompt path and dies with
-          # "could not read Username for github.com: terminal prompts
-          # disabled". head.sha is always resolvable and bypasses the
-          # merge-ref propagation race.
+          # Head SHA and an explicit token: on `gh run rerun` the
+          # refs/pull/<N>/merge ref can lag, and checkout then dies at a
+          # credential prompt.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           token: ${{ secrets.GITHUB_TOKEN }}
       - name: Disk before (baseline)
@@ -424,12 +267,7 @@ jobs:
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         uses: DeterminateSystems/determinate-nix-action@7c4cc317e802185875512bfcb68259257279d767 # v3
         with:
-          # Belt-and-braces against intermittent HTTP 401 from
-          # api.github.com when Nix fetches flake input tarballs.
-          # Action auto-injects access-tokens from github-token, but
-          # cachix-action later sets NIX_USER_CONF_FILES, reshaping the
-          # conf chain Nix reads; the explicit extra-conf writes the
-          # token to the path Nix actually consults at build time.
+          # extra-conf token: the same 401 workaround as in flake-check.
           github-token: ${{ secrets.GITHUB_TOKEN }}
           extra-conf: |
             access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
@@ -444,9 +282,8 @@ jobs:
           # token there could be exfiltrated or used to push NARs main
           # never built; PRs read the public cache without a token.
           authToken: ${{ github.event_name == 'push' && secrets.CACHIX_AUTH_TOKEN || '' }}
-          # Push in the post step with a plain blocking `cachix push` of new
-          # store paths. The default daemon gives its queue only ~60 s to
-          # drain at job end, and a 3 GB zoom upload failed a green build.
+          # A blocking `cachix push` in the post step: the daemon gets only
+          # ~60 s to drain at job end, too little for large uploads.
           useDaemon: false
           # Skip build-only inputs: dependency bundles and downloaded
           # archives are refetchable and only needed when the built output
@@ -459,17 +296,12 @@ jobs:
           set -euo pipefail
           nix build .#nixosConfigurations.tuxedo.config.system.build.toplevel \
             --no-link --print-build-logs --keep-going
-      # Cachix evicts least-recently-used paths once the account is at its
-      # storage limit. Main CI substitutes only each lane's finished output,
-      # so the system closure under it goes unfetched and is evicted within
-      # days; the next PR touching a lane then rebuilds it from source
-      # (2026-11-22: ~1800 derivations, 48 min, the runner lost
-      # communication). A pin protects a path's runtime closure from that
-      # GC. Push first: the action's own push runs only in its post step.
-      # One revision: pin storage is capped per plan and two system closures
-      # exceed it (402 "Pin storage limit exceeded"). A failed pin fails the
-      # job: as a warning it went unread while the pin stayed on a stale
-      # system and the current one was evicted.
+      # Main CI substitutes only each lane's finished output, so cachix's LRU
+      # eviction takes the system closure under it and the next PR rebuilds it
+      # from source; a pin protects its runtime closure. Push first: the
+      # action's own push runs only in its post step. One revision: pin
+      # storage holds one system closure. A failed pin fails the job so it is
+      # not missed.
       - name: Pin the main system closure in cachix
         if: github.event_name == 'push'
         run: |
@@ -486,25 +318,12 @@ jobs:
         run: df -h / /mnt /tmp 2>/dev/null || df -h /
 
   vm-minimal:
-    # Matrix fan-out: one lane per feature check derivation. Each lane
-    # is independent (own VM boot), so a failure in `kitty` doesn't
-    # block `keyring` reporting status. `fail-fast: false` keeps every
-    # lane reporting even after one breaks.
-    #
-    # Lanes run in parallel with build-tuxedo, not after it, and
-    # substitute from cachix (push:main uploads every new path). They used
-    # to wait for a shared GHA /nix/store snapshot, but that snapshot was
-    # ~16 GB against GHA's 10 GB repo cap: lanes never found it, and its
-    # save step added minutes to (or hung) the critical path.
-    #
-    # No cache pre-probe job gates the lanes. When a lane's check is
-    # already in cachix, `nix build` substitutes just that small output
-    # after a ~1 min eval, so an unchanged lane stays cheap. A gating
-    # probe cost every lane ~2.5 min of wall-clock to save that minute.
-    #
-    # Branch-protection required-check names are
-    # `vm-minimal (<lane>)` — update protection rules in the GH UI
-    # when adding/removing a lane.
+    # Each lane is its own VM boot; fail-fast is off so
+    # every lane reports. Lanes run in parallel with build-tuxedo and
+    # substitute from cachix, so an unchanged lane costs about one eval. A
+    # cache probe job gating the lanes would cost more wall-clock than it
+    # saves. Required-check names are `vm-minimal (<lane>)`, so adding or
+    # removing a lane means updating branch protection in the GitHub UI.
     name: vm-minimal (${{ matrix.lane }})
     runs-on: ubuntu-latest
     needs: [verify-fork-guards, preflight]
@@ -536,20 +355,13 @@ jobs:
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         uses: DeterminateSystems/determinate-nix-action@7c4cc317e802185875512bfcb68259257279d767 # v3
         with:
-          # Belt-and-braces against intermittent HTTP 401 from
-          # api.github.com when Nix fetches flake input tarballs.
-          # Action auto-injects access-tokens from github-token, but
-          # cachix-action later sets NIX_USER_CONF_FILES, reshaping the
-          # conf chain Nix reads; the explicit extra-conf writes the
-          # token to the path Nix actually consults at build time.
+          # extra-conf token: the same 401 workaround as in flake-check.
           github-token: ${{ secrets.GITHUB_TOKEN }}
           extra-conf: |
             access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
             max-substitution-jobs = 64
             http-connections = 64
             narinfo-cache-positive-ttl = 600
-      # cachix is the cross-run cache: push:main runs upload every new
-      # path, including VM-specific closures.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         uses: cachix/cachix-action@1eb2ef646ac0255473d23a5907ad7b04ce94065c # v17
         with:
@@ -558,9 +370,8 @@ jobs:
           # token there could be exfiltrated or used to push NARs main
           # never built; PRs read the public cache without a token.
           authToken: ${{ github.event_name == 'push' && secrets.CACHIX_AUTH_TOKEN || '' }}
-          # Push in the post step with a plain blocking `cachix push` of new
-          # store paths. The default daemon gives its queue only ~60 s to
-          # drain at job end, and a 3 GB zoom upload failed a green build.
+          # A blocking `cachix push` in the post step: the daemon gets only
+          # ~60 s to drain at job end, too little for large uploads.
           useDaemon: false
           # Skip build-only inputs: dependency bundles and downloaded
           # archives are refetchable and only needed when the built output
@@ -575,12 +386,7 @@ jobs:
         if: needs.preflight.outputs.risk != 'TRIVIAL'
         env:
           TMPDIR: /mnt/tmp
-        # Retry loop catches transient infra flakes (ENOSPC blips,
-        # cachix 5xx, KVM hiccups) without needing a manual rerun.
-        # Backoff: 15 s after attempt 1, 30 s after attempt 2 — short
-        # enough to fit inside CI patience, long enough that a brief
-        # cache outage recovers before retry. Failures still bubble
-        # up on the third attempt, so genuine bugs aren't masked.
+        # Retries absorb transient infra failures (ENOSPC, cachix 5xx, KVM).
         run: |
           set -uo pipefail
           attempts=3

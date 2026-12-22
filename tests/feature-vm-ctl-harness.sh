@@ -77,7 +77,7 @@ fv() { @tool@/bin/feature-vm --host test --flake $PWD/flake "$@"; }
 key=$XDG_CACHE_HOME/feature-vm/host-ssh/id_ed25519
 fail() { echo "FAIL: $*" >&2; cat $HOME/qemu-env >&2 || true; exit 1; }
 
-# A key copy staged by an earlier launcher version.
+# A stale key copy in the cache, which the launcher must remove.
 mkdir -p $XDG_CACHE_HOME/feature-vm/host-ssh
 cp $HOME/.ssh/id_ed25519 $XDG_CACHE_HOME/feature-vm/host-ssh/
 
@@ -100,11 +100,9 @@ grep -q 'mount_tag=research-agent,readonly=on' $HOME/qemu-env || fail "locked re
 if grep -q -e host-ssh -e '\.ssh' $HOME/qemu-env; then fail "a key directory is exported to the VM"; fi
 if grep -rq PRIVATE $XDG_CACHE_HOME; then fail "key material under the launcher's cache dir"; fi
 
-# What the VM runs from stays a GC root while it is up.
 grep -q -- "--out-link $XDG_CACHE_HOME/feature-vm/root-vm " $log || fail "booted VM is not a GC root"
 if grep -q -- '--no-link' $log; then fail "a launcher build leaves no GC root"; fi
 
-# The VM's host key is pinned, not trusted on first use.
 grep -qx '\[localhost\]:2222 ssh-ed25519 AAAAfakehostkey' $XDG_CACHE_HOME/feature-vm/known_hosts ||
   fail "VM host key not pinned: $(cat $XDG_CACHE_HOME/feature-vm/known_hosts 2>&1)"
 
@@ -133,11 +131,9 @@ rc=0; FAKE_LOAD_RC=1 fv apply || rc=$?
 [ $rc -ne 0 ] || fail "apply succeeded although the registration failed"
 if grep -q switch-to-configuration $log; then fail "apply activated an unregistered closure"; fi
 
-# Every ssh to the VM checks the pinned key.
 if grep -qi 'StrictHostKeyChecking=\(n\)o' $log.ssh-args; then fail "an ssh call skips host key checking"; fi
 grep -q "StrictHostKeyChecking=yes -o UserKnownHostsFile=$XDG_CACHE_HOME/feature-vm/known_hosts" $log.ssh-args ||
   fail "ssh does not use the pinned known_hosts"
-# ...and never forwards the host agent or ports into the VM.
 if grep -v -- '-o ForwardAgent=no -o ForwardX11=no -o ClearAllForwardings=yes' $log.ssh-args | grep -q .; then
   fail "an ssh call may forward the agent or ports"
 fi

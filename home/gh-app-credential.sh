@@ -29,8 +29,7 @@ case "$path" in
 esac
 if ! load_token "$(token_file_for_owner "$owner")"; then
   echo "gh-app-credential: $host_token_error" >&2
-  # quit=1 stops git from consulting any later helper or prompting:
-  # fail closed instead of falling through to another credential.
+  # quit=1 stops git from trying later helpers or prompting: fail closed.
   echo "quit=1"
   exit 1
 fi

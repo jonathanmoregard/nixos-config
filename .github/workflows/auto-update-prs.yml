@@ -1,62 +1,13 @@
-# .github/workflows/auto-update-prs.yml
+# After every merge to main, update at most one open auto-merge PR that is
+# behind main and not red, lowest number first, so CI re-runs against the new
+# base without every behind PR re-running at once.
 #
-# After every merge to main, update *at most one* open auto-merge PR
-# whose branch is behind main AND whose existing CI is not red, so its
-# CI re-runs against the now-current base. If several PRs qualify, the
-# lowest PR number wins (rough FIFO); the next merge to main picks up
-# the next one. Limiting to one per run keeps the post-merge CI fan-out
-# bounded — without it, N behind auto-merge PRs would all re-run
-# simultaneously and N-tuple the runner load.
+# Behind detection uses the compare API: mergeStateStatus reads UNKNOWN for
+# seconds to minutes after a push to main, which is exactly when this runs.
 #
-# Triggers on push: main only — never on pull_request — so there's
-# no fork exposure to gate against. The `if: github.repository == ...`
-# predicate is belt-and-suspenders against the workflow running from
-# any clone of this code.
-#
-# Three design decisions worth understanding:
-#
-# 1. Behind detection via compare API, not mergeStateStatus.
-#    `mergeStateStatus` is invalidated on every push to main and
-#    recomputed asynchronously (seconds to minutes). The push-triggered
-#    workflow fires within ~1-2s and reads `UNKNOWN` for every PR, so
-#    a `select(.mergeStateStatus == "BEHIND")` filter matches nothing
-#    → "no behind PR" even when 4+ are behind. The compare API
-#    (`repos/.../compare/main...<head>` → `.behind_by`) is computed on
-#    demand and isn't subject to that lag.
-#
-# 2. Skip PRs with red CI. A PR whose latest head has a terminal-
-#    failure conclusion (FAILURE / TIMED_OUT / STARTUP_FAILURE /
-#    ACTION_REQUIRED / STALE / ERROR) on any rollup entry won't merge
-#    after update-branch either — updating it just wastes runner-min.
-#    Pending / in-progress / empty rollups are NOT disqualifying:
-#    an empty rollup means no CI has run on the current SHA (brand-new
-#    PR or a recent update-branch), and bailing there would permanently
-#    skip fast-update scenarios. Rollup entries are deduped by name
-#    (latest wins) to handle `cancel-in-progress` duplicates from
-#    workflow re-runs (see cli/cli#12895).
-#
-# 3. Auth via a GitHub App installation token, not GITHUB_TOKEN.
-#    GitHub's documented anti-recursion guard suppresses workflow
-#    triggers for events created by GITHUB_TOKEN — so update-branch
-#    via GITHUB_TOKEN moves the head SHA but never re-fires the
-#    PR's CI workflows, leaving the PR stuck. An App installation
-#    token is a separate actor; the synchronize event it generates
-#    triggers CI normally.
-#
-#    Required secrets, in the `auto-update` environment (deployment
-#    branches: main only), never at repo level: a repo secret is
-#    readable by any workflow file pushed to any branch, an
-#    environment secret only by jobs running on main.
-#      AUTO_UPDATE_APP_ID          — the GitHub App's numeric ID
-#      AUTO_UPDATE_APP_PRIVATE_KEY — the App's .pem private key
-#    Required GitHub App permissions:
-#      Contents: Read & write
-#      Pull requests: Read & write
-#    The App must be installed on this repo.
-#
-# `gh pr update-branch` returns non-zero on merge conflict; logged as
-# non-fatal so the workflow still exits 0 (next merge to main will
-# pick a different PR if this one stays blocked).
+# Auth is a GitHub App token because update-branch done with GITHUB_TOKEN never
+# triggers the PR's CI. Its secrets live in the `auto-update` environment (main
+# only): a repo secret is readable by a workflow pushed to any branch.
 
 name: auto-update-prs
 
@@ -113,25 +64,16 @@ jobs:
           fi
 
           echo "evaluating auto-merge PRs:"
-          # Indent each line for log readability (bash param expansion;
-          # avoids `sed` per SC2001).
+          # Indent every line; parameter expansion instead of sed (SC2001).
           printf '  %s\n' "${prs//$'\n'/$'\n  '}"
 
-          # 2. For each, ask GitHub's compare API how many commits the
-          #    PR head is behind main, then check the rollup for any
-          #    hard-failure conclusion. Only PRs that are BOTH behind
-          #    AND not-red are update candidates.
           candidates=$(
             while read -r num head; do
               [ -z "$num" ] && continue
 
-              # Behind detection — compare API is computed on demand,
-              # immune to the mergeStateStatus lazy-recompute lag.
-              # `|| true` keeps the loop going on transient failure;
-              # stderr is intentionally NOT suppressed so a 403 from
-              # the App token (e.g. permission regression) surfaces in
-              # the workflow log instead of being silently classified
-              # as "compare API failed, skipped".
+              # `|| true` keeps the loop going; stderr stays visible so a 403
+              # from the App token shows in the log instead of passing as
+              # "compare API failed".
               by=$(gh api "repos/$GH_REPO/compare/main...$head" \
                 --jq '.behind_by' || true)
               case "$by" in
@@ -145,13 +87,10 @@ jobs:
                   ;;
               esac
 
-              # Red-check filter. Dedupe rollup entries by name so
-              # cancel-in-progress duplicates don't leak through
-              # (older=CANCELLED, newer=SUCCESS). Empty rollup → include.
-              # See cli/cli#12895 for the dedupe rationale.
-              # Fail closed: if gh cannot read the rollup (API error, token
-              # lacking checks/statuses read), skip the PR — an unknown
-              # CI state must not read as green. stderr stays visible.
+              # Dedupe by name, latest wins: a cancel-in-progress rerun leaves
+              # an older CANCELLED entry beside the newer one (cli/cli#12895).
+              # Pending and empty rollups are not red. An unreadable rollup
+              # skips the PR (fail closed).
               if ! is_red=$(gh pr view "$num" --json statusCheckRollup --jq '
                 [ .statusCheckRollup
                   | group_by(.name // .context)

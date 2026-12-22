@@ -1,20 +1,8 @@
-# vm-nix-gc: the scheduled Nix GC keeps recent unrooted build outputs.
-#
-# Boots modules/nixos/nix-gc.nix — the exact policy every host imports via
-# modules/common.nix — and drives the real nix-gc.service, the unit the
-# daily timer starts. Invariants:
-#
-#   unrooted path registered just now        → survives nix-gc.service
-#     (the dev-shell / cargoArtifacts eviction the policy exists to stop)
-#   unrooted path registered 30 days ago     → collected by nix-gc.service
-#     (retention is a window, not "never collect")
-#   after the run                            → no keep-recent roots remain,
-#     so a plain `nix-store --gc` (what the min-free emergency collector
-#     does) still reclaims the recent path: disk pressure beats cache
-#   stale keep-recent roots (run killed)     → removed by boot tmpfiles
-#
-# A path's age is its ValidPaths.registrationTime; the test back-dates one
-# path in the VM's own Nix DB because the clock cannot be moved per path.
+# vm-nix-gc: the scheduled Nix GC (modules/nixos/nix-gc.nix, imported by
+# every host) keeps recent unrooted build outputs, collects old ones, leaves
+# no keep-recent roots behind for an emergency `nix-store --gc`, and has its
+# stale roots dropped at boot. A path's age is its
+# ValidPaths.registrationTime, so the test back-dates one path in the VM's DB.
 #
 # Run: nix build .#checks.x86_64-linux.vm-nix-gc -L
 { pkgs, inputs }:
@@ -67,11 +55,9 @@
     workstation.fail("test -e /nix/var/nix/gcroots/keep-recent")
 
     # ── A failing scheduled GC must reach Claude, not stay in the journal ──
-    #
-    # The pin step fails closed, so broken `nix path-info` output (a Nix
-    # bump) stops every scheduled GC. The failure must leave a durable
-    # record that ~/.claude's SessionStart hook reads, and a healthy run
-    # must clear it and notify nobody.
+    # The pin step fails closed, so broken `nix path-info` output stops every
+    # scheduled GC. The failure leaves a durable record that ~/.claude's
+    # SessionStart hook reads; a healthy run clears it and notifies nobody.
     import json
 
     record = "/var/lib/unit-failures/nix-gc.json"

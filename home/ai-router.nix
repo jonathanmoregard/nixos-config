@@ -1,59 +1,16 @@
 { pkgs, ... }:
-# ai-router — the home-manager side of the provider router.
+# ai-router, home-manager side. The router itself (CLI, launcher, hooks,
+# ranking-evidence updater) lives in the ~/.claude repo; this module puts
+# ~/.claude/bin on PATH and runs the updater daily.
 #
-# The router itself (CLI, launcher, hooks, skill, the ranking-evidence
-# updater) lives in the ~/.claude repo, iterated on outside this flake:
-#   ~/.claude/bin/ai-router                        launcher
-#   ~/.claude/tools/ai-router/update_ranking.py    ranking-evidence updater
-# Nothing here clones or vendors that repo. This module contributes the
-# two things only the host config can provide: a PATH entry and a durable
-# schedule with a failure path that reaches Claude.
-#
-# PATH: `~/.claude/bin` is where repo-managed launchers live (`ai-router`
-# is the first). Interactive shells need it on PATH so `ai-router pick`
-# works as typed; Codex reaches the launchers by absolute path anyway, so
-# the entry is for humans and Claude sessions, not for the sync.
-#
-# Schedule: `ai-router-ranking` is `Type = "oneshot"`, fired daily at
-# 08:17 local by a timer with 10-minute jitter and `Persistent = true` so
-# a missed tick (laptop suspended, offline) catches up on the next wake.
-#
-# Guard path, same shape as sota-watch.nix: the updater is NOT present
-# on every host that evaluates this module — a fresh install, the test
-# VM, or dellan while the ~/.claude PR that ships the script is still
-# unmerged. A missing script must not turn the unit red: log a
-# "skipping" line, record the skip in the outcome file, exit 0.
-#
-# Failure must reach Claude, not only the desktop (session constraint,
-# 2026-08-31). Measured instance behind that rule: aggregator-embed
-# failed on every 30-minute tick for ~5 hours and produced exactly ONE
-# toast (24h debounce); no Claude session learned of it because a toast
-# reaches Jonathan and nobody else. Earlier, sota-watch sat red for 11
-# days (2026-07-17 → 2026-07-28, expired OAuth) with no signal at all.
-# So this unit has THREE channels, and the machine-readable one is the
-# point:
-#   1. `~/.local/state/ai-router/ranking.last-run.json` — written
-#      atomically BEFORE the run (finished_at/exit_code null) and again
-#      AFTER it. A Claude SessionStart hook (shipped by the ~/.claude PR,
-#      not this module) reads it, so the next session sees a failed or
-#      skipped run without a human relaying it. A file left with
-#      `finished_at: null` means the wrapper died mid-run (killed by
-#      TimeoutStartSec, OOM, reboot) — also a signal.
-#   2. The shared failure record (lib/unit-failure.nix), whose summary
-#      names the log and outcome file (tests/base.nix asserts it).
-#   3. `notify-send -u critical`, best-effort — no notification daemon
-#      (VM, bare TTY) must not turn the recorder red, but the fallback is
-#      logged so it is diagnosable.
-#
-# Store paths, not the user manager's PATH: `writeShellApplication`
-# prepends coreutils/libnotify, and python3 is spelled absolutely. The
-# user manager's PATH is whatever the session happened to export, which
-# is exactly the class of "works on my shell" drift these units exist to
-# avoid.
+# The updater is missing on some hosts (fresh install, test VM), so a missing
+# script logs a skip and exits 0. Failures reach Claude, not only the desktop,
+# through three channels: ~/.local/state/ai-router/ranking.last-run.json,
+# written before the run (finished_at null, which also marks a killed run) and
+# after it, for a SessionStart hook to read; the shared failure record
+# (lib/unit-failure.nix); and a best-effort critical notification.
 let
-  # Single-generation size-cap rotation, same fragment as sota-watch:
-  # the runner appends forever otherwise. Roll to .1 past 5 MiB; one
-  # backup is plenty for post-hoc triage.
+  # Rolls the log to .1 past 5 MiB; the runner only ever appends.
   rotateFragment = logPath: ''
     if [ -f "${logPath}" ] && [ "$(stat -c %s "${logPath}")" -gt 5242880 ]; then
       mv -f -- "${logPath}" "${logPath}.1"
@@ -85,13 +42,11 @@ in
       # The updater runs out of the ~/.claude git checkout; bytecode
       # caches there would dirty a tree that is meant to stay clean.
       Environment = "PYTHONDONTWRITEBYTECODE=1";
-      # Background maintenance — never compete with an interactive session.
       Nice = 10;
       IOSchedulingClass = "idle";
-      # The updater bounds each source fetch itself (--timeout-s); this
-      # is the backstop for a hang anywhere else (app-server RPC, DNS).
-      # A kill here leaves finished_at null in the outcome file — see the
-      # header — and is recorded like any other failure.
+      # The updater bounds each fetch itself (--timeout-s); this is the
+      # backstop for a hang elsewhere. A kill leaves finished_at null in the
+      # outcome file.
       TimeoutStartSec = "15min";
       ExecStopPost = [
         (unitFailure.user {

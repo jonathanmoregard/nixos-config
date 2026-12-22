@@ -7,42 +7,23 @@ BURST_FILE="$STATE_DIR/restart-burst-count"
 GAVEUP_FILE="$STATE_DIR/gave-up"
 NOTIFY_FILE=/run/microvm-healthcheck-notify/research-agent
 THRESHOLD=3
-# Consecutive watchdog restarts with no healthy probe in between
-# before giving up. 2 = "a restart didn't fix it, and neither did
-# the restart after that" — at that point the failure is
-# persistent and restart #3 won't differ.
+# Consecutive watchdog restarts without a healthy probe before giving up: if
+# two restarts did not fix it, a third will not.
 GIVEUP_AFTER=2
-# Re-touch the notify flag this often while given up. PathChanged
-# only sees writes that happen while a user session is watching —
-# a give-up latched on an unattended boot would otherwise notify
-# into the void once and never again. Hourly = at most one
-# notification per hour of ongoing outage, no per-minute spam.
+# Re-touch the notify flag this often while given up. PathChanged only fires
+# while a user session watches, so a give-up latched on an unattended boot
+# would otherwise notify nobody.
 RENOTIFY_S=3600
-# 5-min cooldown: a real fix takes one restart; if a restart
-# didn't help, restarting again 60s later won't either, and
-# tight-looping restarts on a deeply broken VM just burns disk
-# and clutters the journal. Operator gets visible breathing room
-# to look.
-#
-# State lives in /run (tmpfs) — wiped on host reboot. That's
-# intentional: host boot is itself a much longer cooldown than
-# 5min and the new microvm comes up fresh, so any pre-reboot
-# restart history is meaningless. Don't move to /var/lib without
-# also adding a max-age check, or a stale last-restart-epoch from
-# days ago will gate out a legitimate restart.
+# A restart that did not help will not help 60 s later either. State lives in
+# /run, wiped on host reboot; moving it to /var/lib needs a max-age check, or a
+# stale last-restart epoch would gate out a legitimate restart.
 COOLDOWN_S=300
 
 mkdir -p "$STATE_DIR"
 
-# Read a non-negative integer from a state file. Strips
-# everything except digits and clamps to 12 chars (comfortably
-# covers unix epochs through year 33658 and any plausible
-# fail-count). Empty / non-existent / corrupted input → 0.
-# Under `set -u`, an unsanitized `count=$((count+1))` on
-# non-numeric input aborts the script with "unbound variable"
-# or "syntax error" and bricks the watchdog forever — one bad
-# byte on disk = no more restarts. This guard makes that
-# impossible.
+# Non-negative integer from a state file; missing or corrupt reads as 0. Under
+# `set -u`, arithmetic on a non-numeric value aborts the script, so one bad
+# byte on disk would stop the watchdog for good.
 read_int() {
   local v
   v=$(cat "$1" 2>/dev/null | tr -cd '0-9' | head -c 12)
@@ -50,22 +31,10 @@ read_int() {
   printf '%s' "$v"
 }
 
-# Capture the guest serial console the instant a wedge is detected,
-# BEFORE the restart destroys the wedged qemu. The guest console is
-# streamed to the journal via qemu's stdio chardev, so this is the
-# only window in which the warm-reboot failure (second-boot PCI
-# enumeration → /dev/disk/by-label/nix-store never materializes →
-# emergency shell) is still on record — journald may later rotate it
-# out. Written to /var/lib (survives host reboot) and pruned to the
-# newest 20 so it can't grow unbounded. Best-effort: a failure to
-# snapshot must never block the recovery restart, so every step
-# swallows errors and returns 0. This is diagnostic instrumentation
-# for the unreproduced 2026-07 warm-reboot wedge.
-#
-# TWIN DIVERGENCE (intentional): the scraper healthcheck has NO
-# equivalent — the warm-reboot wedge has only been observed on
-# research-agent. Don't "sync the twins" by copying this over
-# without an observed scraper wedge to diagnose.
+# Copies the guest console from the host journal to /var/lib (newest 20 kept),
+# so a wedge stays on record after journald rotates it. Best-effort: a failed
+# snapshot must never block the recovery restart. The scraper healthcheck has
+# no equivalent: the warm-reboot wedge this diagnoses is only seen here.
 WEDGE_LOG_DIR=/var/lib/research-agent/wedge-logs
 snapshot_console() {
   local reason="$1" ts f
@@ -77,35 +46,30 @@ snapshot_console() {
     echo "# captured: $(date -Iseconds 2>/dev/null)"
     echo "# reason: $reason"
     echo "# ---- last 10 min of microvm@research-agent.service (guest console) ----"
-    # timeout: a wedged guest can pin a host core and make journald
-    # slow; the dump must never eat the oneshot's 30s budget. -n 5000
-    # bounds the file so a boot-looping guest can't write MBs ×20.
+    # timeout: a wedged guest can slow journald, and the dump must fit the
+    # oneshot's 30 s budget. -n 5000 bounds each file.
     timeout --kill-after=2 10 \
       journalctl -u microvm@research-agent.service \
         --since "-10min" -n 5000 --no-pager 2>/dev/null || true
   } > "$f" 2>/dev/null || return 0
   echo "healthcheck: wrote wedge snapshot $f"
-  # Keep only the newest 20 snapshots.
   ls -1t "$WEDGE_LOG_DIR"/wedge-*.log 2>/dev/null | tail -n +21 | while IFS= read -r old; do
     rm -f "$old" 2>/dev/null || true
   done
   return 0
 }
 
-# Restart the VM unless the burst budget is exhausted. $1 is the
-# journal line explaining why. Burst counts consecutive watchdog
-# restarts with no healthy probe in between; a successful probe
-# resets it. Past GIVEUP_AFTER, latch gave-up, fire the desktop
-# notification once (flag-file write; PathChanged user unit sends
-# the actual notify-send), and stop restarting until an operator
-# or a fixed deploy brings sshd back.
+# Restart the VM unless the burst budget is spent; $1 is the journal line.
+# Past GIVEUP_AFTER, latch gave-up, notify once through the flag file (a
+# PathChanged user unit runs notify-send), and stop restarting until an
+# operator or a fixed deploy brings sshd back.
 restart_or_give_up() {
   local why="$1" now burst
   now=$(date +%s)
   burst=$(read_int "$BURST_FILE")
   if [ "$burst" -ge "$GIVEUP_AFTER" ]; then
-    # tmpfiles creates this dir, but don't depend on ordering on a
-    # fresh boot — a lost mkdir here means a lost notification.
+    # tmpfiles creates it, but not necessarily before the first run on a fresh
+    # boot.
     mkdir -p "${NOTIFY_FILE%/*}" 2>/dev/null || true
     if [ ! -e "$GAVEUP_FILE" ]; then
       : > "$GAVEUP_FILE"
@@ -113,9 +77,8 @@ restart_or_give_up() {
       snapshot_console "give-up: $burst restarts without recovery"
       echo "healthcheck: GIVING UP after $burst restarts without recovery; not restarting again. Inspect: journalctl -u microvm@research-agent.service and $WEDGE_LOG_DIR; recover: systemctl restart microvm@research-agent.service"
     else
-      # NOTIFY_FILE holds the epoch of the last notification —
-      # re-touch when stale so a session that appears after the
-      # latch still hears about the outage.
+      # NOTIFY_FILE holds the last notification's epoch; re-touch it when stale
+      # so a session that starts later still hears about the outage.
       last_notify=$(read_int "$NOTIFY_FILE")
       if [ $((now - last_notify)) -ge "$RENOTIFY_S" ]; then
         date +%s > "$NOTIFY_FILE" || true
@@ -128,30 +91,18 @@ restart_or_give_up() {
   echo "$now" > "$LAST_RESTART_FILE"
   echo 0 > "$COUNT_FILE"
   echo $((burst + 1)) > "$BURST_FILE"
-  # Queue the recovery restart FIRST — --no-block returns as soon as
-  # the job is enqueued, so recovery is guaranteed even if the
-  # snapshot below hangs and systemd SIGTERMs this oneshot at its 30s
-  # budget. The guest console lives in the HOST journal, which the
-  # qemu restart does not erase, so snapshotting after the restart
-  # loses no evidence while removing any risk of blocking recovery.
+  # Restart first, with --no-block: it returns once the job is queued, so
+  # recovery happens even if the snapshot hangs past the 30 s budget, and the
+  # 1-min timer keeps its cadence. The guest console is in the host journal,
+  # which the restart does not erase.
   systemctl restart --no-block microvm@research-agent.service
   snapshot_console "$why"
   exit 0
 }
 
-# The microvm unit can be in one of several states; only some
-# warrant attention from the watchdog:
-#   active      → probe sshd; restart if persistently dead
-#   failed      → systemd has given up retrying (Restart=always
-#                 exhausted); we are the recovery path. Treat
-#                 like a probe-failure cycle: restart subject
-#                 to cooldown.
-#   inactive    → operator stopped it (or install-microvm
-#                 hasn't run yet) — not our problem, exit 0
-#                 silently to avoid fighting an admin action.
-#   activating  → boot in progress; systemd's own
-#                 TimeoutStartSec handles a stuck activation.
-#   deactivating→ stop in progress; ditto.
+# active: probe sshd. failed: systemd gave up retrying, so restart subject to
+# cooldown. inactive: an operator stopped it; leave it. activating and
+# deactivating: systemd's own timeouts handle a stuck job.
 state=$(systemctl is-active microvm@research-agent.service 2>/dev/null || true)
 case "$state" in
   active) ;;
@@ -172,20 +123,10 @@ esac
 
 count=$(read_int "$COUNT_FILE")
 
-# ssh-keyscan does the protocol banner exchange only — no auth,
-# no known_hosts mutation (-T sets the connect timeout). Piping
-# to grep ensures we got a real key line, not just an empty
-# response. The exact key value is uninteresting; presence is
-# the signal that sshd is alive.
-# -T 10 (was 5): the scraper twin's probe showed intermittent
-# false negatives on a healthy-but-busy VM at -T 5, each costing
-# a spurious restart of a warm guest. Banner exchange is cheap;
-# the bigger budget only delays detection of a truly dead VM by
-# seconds. Still well inside the unit's TimeoutStartSec=30s.
-# -t is derived from the guest's own hostKeys (see keyscanTypes at
-# the top of this file): without it, keyscan also probes rsa and
-# ecdsa, which this guest does not serve, and those attempts hang
-# until -T and fail the whole probe ~40% of the time.
+# Banner exchange only: no auth, no known_hosts change; any key line means sshd
+# is alive. -T 10: a busy but healthy VM can miss 5 s. -t names only the guest's
+# own host key types (keyscanTypes); probing rsa and ecdsa, which it does not
+# serve, hangs until -T and fails the probe.
 if ssh-keyscan -t @keyscanTypes@ -p 2223 -T 10 127.0.0.1 2>/dev/null | grep -q '^[^#]'; then
   if [ "$count" -gt 0 ]; then
     echo "healthcheck: recovered after $count consecutive failures"
@@ -199,22 +140,10 @@ if ssh-keyscan -t @keyscanTypes@ -p 2223 -T 10 127.0.0.1 2>/dev/null | grep -q '
   exit 0
 fi
 
-# Probe failed. If the HOST itself can't resolve, we're offline.
-# (Until 2026-10 the guest's egress-init held sshd back until
-# connectivity returned; see the header for why this gate is now
-# only precautionary.) A VM restart cannot help and would
-# burn the give-up budget on a false alarm (2026-07-07 incident:
-# offline boot → 26 failed probes → 2 futile restarts → give-up
-# latch + CRITICAL "VM DOWN" while the only real problem was no
-# WiFi). Don't count, don't restart; reset the streak so
-# post-reconnect failures need three fresh strikes.
-# Two-stage beacon: DNS alone lies behind captive portals (the
-# portal resolves every name to itself), which would re-arm the
-# restart/give-up path in exactly the offline situation this gate
-# exists for. Demand a real TCP handshake to :443 as well.
-# --kill-after: glibc NSS lookups can shrug off SIGTERM while
-# blocked in the resolver; force SIGKILL so a hung resolver can't
-# eat the oneshot's 30s budget.
+# Probe failed. If the host itself is offline, a VM restart cannot help and
+# would spend the give-up budget on a false alarm: don't count or restart, and
+# reset the streak. DNS alone lies behind captive portals, so a TCP handshake to
+# :443 is required too. --kill-after: glibc NSS lookups can ignore SIGTERM.
 host_online() {
   timeout --kill-after=2 5 getent ahostsv4 api.anthropic.com >/dev/null 2>&1 \
     || return 1
@@ -228,19 +157,11 @@ if ! host_online; then
   exit 0
 fi
 
-# Busy gate: a research call actively dialing the VM keeps its
-# heartbeat file fresh (the research-agent MCP touches
-# /run/research-agent/active every ~20s while its ssh subprocess
-# runs). A slow/unanswered ssh-keyscan DURING a live agent run is
-# expected — a single research run loads the 3 GiB guest enough to
-# delay the probe — NOT a dead VM. Restarting here would kill the
-# in-flight call (2026-07-30: 93 mid-run restarts / 55 rc=255
-# research failures in two days). Honor a FRESH heartbeat like the
-# offline gate: don't count, don't restart. Staleness-bounded: the
-# MCP clears the file on call-exit and only heartbeats around the
-# live ssh call (not its own reconnect wait), so a genuinely dead VM
-# or a crashed MCP goes stale within ACTIVITY_FRESH_S and normal
-# recovery resumes — a dead VM is never masked longer than that.
+# Busy gate: the research-agent MCP touches ACTIVITY_FILE every ~20 s while a
+# call's ssh runs, and a live run can load the guest enough to delay the probe.
+# A fresh heartbeat means busy, not dead: don't count, don't restart. The MCP
+# clears the file on exit and heartbeats only around the live call, so a dead VM
+# or a crashed MCP goes stale within ACTIVITY_FRESH_S.
 ACTIVITY_FILE=/run/research-agent/active
 ACTIVITY_FRESH_S=90
 if [ -e "$ACTIVITY_FILE" ]; then
@@ -271,15 +192,4 @@ if [ "$since_last" -lt "$COOLDOWN_S" ]; then
   exit 0
 fi
 
-# --no-block returns immediately after queuing the restart job
-# instead of waiting for activation. Two reasons:
-#   1. The oneshot stays short (a few seconds), which keeps the
-#      1-min timer cadence intact. A blocking restart that takes
-#      90s would suppress the next timer tick and let stuck
-#      activations pile up as queued probe jobs.
-#   2. The next timer tick observes whatever state the unit has
-#      reached — `activating` no-ops silently, `active` probes
-#      sshd, `failed` re-enters the failed-state branch above.
-#      No need to block here just to confirm what the next probe
-#      will see anyway.
 restart_or_give_up "healthcheck: restarting microvm@research-agent.service after $count consecutive failures"

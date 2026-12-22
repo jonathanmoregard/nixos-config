@@ -1,20 +1,10 @@
 { pkgs, ... }:
-# notification-log — a local history of desktop notifications.
-#
-# Cinnamon shows a notification and forgets it. This unit watches the
-# session bus for org.freedesktop.Notifications.Notify calls and appends
-# each one to $XDG_STATE_HOME/notification-log/notifications.jsonl;
-# `notifications` prints the history.
-#
-# It is a bus MONITOR (`busctl monitor`, i.e. BecomeMonitor), never an
-# owner of org.freedesktop.Notifications: Cinnamon keeps delivering every
-# notification exactly as before, and a crash here cannot cost one.
-#
-# The log is bounded: entries older than retentionDays are dropped and at
-# most maxEntries are kept. Bodies may be private, so the directory is 0700,
-# the file 0600, and the journal line names only the app and summary.
-#
-# Asserted by tests/desktop.nix (vm-desktop).
+# notification-log: a local history of desktop notifications. It monitors the
+# session bus (busctl monitor) for org.freedesktop.Notifications.Notify and
+# appends each call to $XDG_STATE_HOME/notification-log/notifications.jsonl.
+# A monitor, never the name's owner, so Cinnamon delivers as before and a crash
+# here loses nothing. Bodies may be private: the directory is 0700, the file
+# 0600, and the journal line names only app and summary.
 let
   maxEntries = 5000;
   retentionDays = 30;

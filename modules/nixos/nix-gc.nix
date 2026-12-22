@@ -1,54 +1,22 @@
-# Scheduled Nix garbage collection, and keeping recently built store
-# paths alive across it.
+# Scheduled Nix garbage collection, keeping recently built store paths alive
+# across it. min-free/max-free (modules/common.nix) also collects during build
+# spikes.
 #
-# Daily GC reclaims old profile generations and unreachable store paths
-# before they can fill the root filesystem again; Nix's min-free/max-free
-# guard (modules/common.nix) also reacts during build spikes.
+# `--delete-older-than` ages out profile generations only; every unrooted store
+# path goes on the next run however fresh, including dev shells from
+# `nix develop --command` and crane `cargoArtifacts`. Nix has no age gate for
+# unrooted paths (NixOS/nix#7572), so the nix-gc unit roots every path
+# registered in the last `days` days for the run only: preStart pins them in
+# gcroots/keep-recent, postStop removes them on success and failure. The
+# emergency collector and a manual `nix-collect-garbage` still see them as
+# garbage. A pinning failure fails the unit before collection starts.
 #
-# `nix-collect-garbage --delete-older-than 14d` only ages out *profile
-# generations*; every store path no root reaches is deleted on the next
-# run, however fresh. Dev shells entered with `nix develop --command …`
-# and crane `cargoArtifacts` built by `nix build` / `nix flake check` are
-# never rooted, so the daily timer evicted them every night and the next
-# agent session rebuilt or re-fetched them cold (RSI proposal
-# 2026-09-19-nix-auto-gc-evicts-build-cache-mid-session; journal on
-# tuxedo 2026-10-01/02: ~3.6k paths per run, incl. the rustc/rustfmt
-# wrappers klaffat's dev shell uses).
+# Fail-closed pinning means a broken `nix path-info` stops all scheduled GC, so
+# ExecStopPost writes the failure record (lib/unit-failure.nix).
 #
-# Upstream has no age gate for unrooted paths yet (NixOS/nix#7572, PR
-# #14725). Until it does, the nix-gc unit roots every path registered in
-# the last `days` days for the duration of the run only:
-#
-#   preStart  — symlink each recent path into gcroots/keep-recent
-#   script    — the stock nix-collect-garbage, unchanged
-#   postStop  — remove the roots again (runs on success AND failure)
-#
-# The roots exist only while nix-gc.service runs, so the in-build
-# min-free/max-free emergency collector and manual `nix-collect-garbage`
-# still see that garbage as reclaimable: disk pressure wins over cache.
-# A failure while pinning fails the unit before collection starts, so
-# the cache is never deleted unprotected.
-#
-# ── Failure reporting ──
-#
-# Fail-closed pinning has a cost: if `nix path-info` output ever breaks
-# (a Nix bump changing the JSON), nix-gc fails every night and no
-# scheduled GC runs at all. That must not be silent, and a desktop toast
-# alone is not enough — it reaches Jonathan, never the Claude session
-# that could fix it (2026-08-31 constraint). So:
-#
-#   ExecStopPost records the failure through lib/unit-failure.nix: a
-#     durable, world-readable /var/lib/unit-failures/nix-gc.json that
-#     ~/.claude's SessionStart hook (hooks/unit-failure-health.py) puts
-#     into every session's context, plus a critical toast from the user
-#     session. The next successful run deletes it, so it always means "the
-#     last run failed", never "a run once failed".
-#
-# Known limit: age is registration time, not last use. A closure that
-# stays unchanged and unrooted for longer than `days` is still collected
-# once per `days`+1 nights (weekly instead of nightly at the default).
-# Closures that must never go cold want a real root (`nix develop
-# --profile`, nix-direnv).
+# Age is registration time, not last use: an unchanged unrooted closure is still
+# collected once every `days`+1 nights. Closures that must never go cold want a
+# real root (`nix develop --profile`, nix-direnv).
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.nixGcKeepRecent;

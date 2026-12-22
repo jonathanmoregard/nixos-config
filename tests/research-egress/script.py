@@ -29,7 +29,7 @@ def say(msg):
 
 
 def key_hits(node, where):
-    """Files under `where` holding any of the 8 key values, by name."""
+    """Files under `where` holding any test key value, by name."""
     return node.succeed(f"{KEYGREP} {where} || true").strip()
 
 

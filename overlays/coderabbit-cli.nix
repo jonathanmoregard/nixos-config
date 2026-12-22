@@ -1,13 +1,10 @@
-# coderabbit-cli: CodeRabbit's official review CLI (`coderabbit`, `cr`).
+# coderabbit-cli: CodeRabbit's official review CLI (`coderabbit`, `cr`), run by
+# claude-config's close-out review as `coderabbit review --agent`. Auth is the
+# user's own `coderabbit auth login`, kept in the keyring through libsecret.
 #
-# claude-config's close-out review runs `coderabbit review --agent` as an
-# extra pass on security-tier changes; it replaced the retired
-# coderabbit-broker (#465). Auth is the user's own `coderabbit auth login`,
-# kept in the desktop keyring through libsecret, so no agenix secret.
-#
-# Upstream ships a prebuilt Bun-compiled binary and no source; this is the
-# zip its install script downloads. Pin version + SRI hash; bump on release
-# (https://cli.coderabbit.ai/releases/latest/VERSION).
+# Upstream ships a prebuilt Bun-compiled binary and no source; this is the zip
+# its install script downloads. The latest version number is at
+# https://cli.coderabbit.ai/releases/latest/VERSION.
 final: prev:
 let
   version = "0.9.9";

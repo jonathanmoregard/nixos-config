@@ -63,10 +63,8 @@ in
       nixPackage = coordinatedNix;
     };
 
-    # Stable across deployment generations. Jonathan can create this exact
-    # path before first activation; tmpfiles fixes ownership/mode before any
-    # root deploy timer runs. Root can open Jonathan's file without widening
-    # access to other local users.
+    # Stable across generations. tmpfiles fixes ownership before any root deploy
+    # timer runs; root can open jonathan's file without widening access to others.
     systemd.tmpfiles.rules = [
       "d ${coordinationDir} 0700 jonathan users -"
       "f ${lockPath} 0600 jonathan users -"
@@ -84,10 +82,9 @@ in
       use-cgroups = true;
     };
 
-    # Builds yield to interactive work: SCHED_BATCH keeps a build's threads
-    # from preempting a dictation's (local-stt.nix) or the desktop's, and the
-    # idle IO class gives them the disk only when nobody else wants it. A
-    # build with the machine to itself runs as before.
+    # Builds yield to interactive work: SCHED_BATCH keeps their threads from
+    # preempting dictation (local-stt.nix) or the desktop, and the idle IO class
+    # gives them the disk only when nobody else wants it.
     nix.daemonCPUSchedPolicy = "batch";
     nix.daemonIOSchedClass = "idle";
   };

@@ -12,11 +12,9 @@ log=/tmp/kitty-selection.log
 
 rm -f "$res" "$ready"
 
-# No --config: this must exercise the DEPLOYED chain, xclip pipeline and
-# all. Press 1 therefore leaves a real xclip clipboard owner behind, which
-# is exactly what the desktop does and is harmless here -- Phase A2 has
-# finished with the clipboard and the session phases that follow do not
-# touch it.
+# No --config: this exercises the deployed chain, xclip pipeline included.
+# Press 1 leaves a real xclip clipboard owner behind, harmless here since
+# the later phases do not touch the clipboard.
 $KITTY -o allow_remote_control=yes --listen-on "$sock" \
   @python3@/bin/python3 @selectObserverPy@ "$res" "$ready" \
   >"$log" 2>&1 &
@@ -42,7 +40,7 @@ $XDOTOOL mousemove --window "$wid" 20 20 mousedown 1 \
          mousemove --window "$wid" 60 30 \
          mousemove --window "$wid" 480 70 mouseup 1
 
-# Instrument check, deliberately distinct from a verdict about the keymap.
+# Instrument check, separate from the verdict about the keymap.
 if ! wait_for 50 "$KITTY @ --to $sock get-text --extent selection \
     | tr -d '[:space:]' | grep -q SELECTME"; then
   echo "FAIL: the drag selected nothing, so this run measured the drag" \

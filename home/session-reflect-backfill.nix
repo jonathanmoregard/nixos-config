@@ -1,32 +1,13 @@
 { pkgs, ... }:
-# session-reflect backfill — the Friday drain of quota-dropped reflections.
+# session-reflect backfill: the Friday drain of SessionEnd reflections a spend
+# cap dropped. The drain, ~/.claude's skills/session-reflect/backfill.sh, owns
+# every budget gate; this module offers it an hourly tick on Fridays and the
+# failure record (lib/unit-failure.nix, detail in
+# ~/.claude/reflections/backfill/last-run.json). The toast is suppressed
+# offline, where an unreadable quota closes the gate on every tick.
 #
-# The drain itself lives in the ~/.claude repo
-# (skills/session-reflect/backfill.sh); this module only provides the
-# schedule and the failure path, same split as home/ai-router.nix.
-#
-# Policy (Jonathan, 2026-10-02): on Fridays, before the weekly reset, if the
-# weekly and monthly budgets are still ample, work through the backlog of
-# SessionEnd reflections a spend cap dropped. The script owns every gate
-# (Friday, weekly reset ahead, weekly > 20% left, monthly spend below the
-# week-of-month threshold) and re-checks them per item; the timer only
-# offers it a chance every hour on Fridays. A tick on a closed gate costs one
-# quota read and exits 0.
-#
-# Guard path: the script is absent on a fresh host, in the test VM, and on
-# dellan until the ~/.claude PR merges — log "skipping", exit 0.
-#
-# Failure reaches Claude (2026-08-31 constraint): the script writes
-# ~/.claude/reflections/backfill/last-run.json and exits non-zero on a crash
-# or a fail-closed gate; a hung run is killed by TimeoutStartSec. Either way
-# the shared failure record (lib/unit-failure.nix) speaks, its summary naming
-# last-run.json for the detail. The toast is suppressed offline: an
-# unreadable quota fails the gate closed, and an offline Friday would
-# otherwise raise a critical toast on every hourly tick.
-#
-# PATH: the drain shells out to `claude` (~/.local/bin) and `ai-router`
-# (~/.claude/bin) and hands PATH on to the reflection workers it spawns via
-# `systemd-run --user`, so both user dirs go in front of the store tools.
+# PATH puts ~/.local/bin (claude) and ~/.claude/bin (ai-router) ahead of the
+# store tools; the drain passes it on to the workers it spawns.
 let
   runner = pkgs.writeShellApplication {
     name = "session-reflect-backfill-run";

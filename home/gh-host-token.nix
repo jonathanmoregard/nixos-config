@@ -1,63 +1,19 @@
-# GitHub access as the GitHub App. The "never as the founder" guarantee is
-# complete only once the founder's PAT is revoked and gh is logged out of the
-# keyring: until then the unwrapped /run/current-system/sw/bin/gh and an
-# explicit GH_TOKEN can still reach GitHub as the founder.
+# gh wrapper (gh.sh) and git credential helper (gh-app-credential.sh) that act
+# as the GitHub App, with the token gh-token.service (home/claude-services.nix)
+# mints for the owner of the repo at hand. The wrapper shadows the system gh
+# because home.packages precedes /run/current-system/sw/bin on PATH.
 #
-# gh-token.service (home/claude-services.nix) runs mint-gh-token
-# (home/github-app-mint.nix), which mints whole-installation GitHub App tokens
-# through the App key broker (modules/nixos/github-app-broker) every 20
-# minutes:
-#
-#   ~/.cache/gh-tokens/host/token           personal installation (0600)
-#   ~/.cache/gh-tokens/host/<owner>/token   one per ORG_INSTALLATIONS entry in
-#                                           ~/.config/github-app/config
-#                                           (dir 0700, file 0600, lowercase)
-#
-# One App installation covers one owner, so the token is picked per owner:
-#
-#   gh                  wrapper that shadows the system gh (home.packages comes
-#                       before /run/current-system/sw/bin on PATH). An explicit
-#                       GH_TOKEN/GITHUB_TOKEN passes through untouched.
-#                       Otherwise the owner comes from, first match wins:
-#                       -R/--repo [HOST/]OWNER/NAME (or `gh repo <sub>
-#                       OWNER/NAME`), else the endpoint of `gh api
-#                       [/]repos|orgs/OWNER/...` or `gh repo list OWNER`,
-#                       else GH_REPO, else the cwd repo's remote.origin.url.
-#                       That owner's token becomes GH_TOKEN if
-#                       host/<owner>/token exists, else the personal one.
-#   gh-app-credential   git credential helper for https://github.com. With
-#                       credential.useHttpPath git sends path=OWNER/NAME.git;
-#                       the first segment picks the owner the same way.
-#
-# Both FAIL CLOSED on whichever file was picked: a missing, empty or stale
-# (older than 55 min; tokens live 60) token file is an error naming
-# gh-token.service. A stale org token never falls back to the personal one,
-# and there is deliberately no fallback to gh's keyring credential: the keyring
-# holds the founder's admin PAT until it is revoked, and an agent that can
-# reach it can merge its own PR or edit a ruleset. Only an ABSENT org token
-# file falls back to personal (no org installation configured yet).
-#
-# Escape hatch for the founder's own browser-session work (e.g. `gh auth
-# logout` of the old PAT): the unwrapped /run/current-system/sw/bin/gh.
-#
-# Import with: import ./gh-host-token.nix { inherit pkgs; }
+# Both fail closed. Only an absent org token falls back to the personal one;
+# nothing falls back to gh's keyring, which holds the founder's admin PAT. The
+# unwrapped /run/current-system/sw/bin/gh still acts as the founder.
 { pkgs }:
 let
   maxAgeMinutes = 55;
 
-  # Shared verbatim by both scripts so neither the owner rules nor the
-  # freshness rule can drift between them.
-  #
-  # normalize_owner <login>: lowercased GitHub owner, or rc 1 when it is not a
-  # plausible login (keeps `..`, slashes and empties out of the token path).
-  #
-  # owner_from_repo_spec <spec>: owner of OWNER/NAME, HOST/OWNER/NAME or an
-  # https/ssh/scp remote URL, `.git` stripped; rc 1 for another host or
-  # anything without OWNER/NAME.
-  #
-  # token_file_for_owner <owner|"">: host/<owner>/token when that file exists,
-  # else the personal host/token.
-  #
+  # normalize_owner: lowercased owner, rc 1 unless a plausible login (keeps
+  #   `..`, slashes and empties out of the token path).
+  # owner_from_repo_spec: owner of OWNER/NAME, HOST/OWNER/NAME or a remote
+  #   URL; rc 1 for another host or anything without OWNER/NAME.
   # load_token <file>: sets host_token, or host_token_error and returns 1.
   tokenLib = ''
     token_root="''${HOME:-}/.cache/gh-tokens/host"
@@ -126,9 +82,8 @@ let
         host_token_error="GitHub App host token $file is missing or empty; no fallback to a personal token. Fix: systemctl --user start gh-token.service"
         return 1
       fi
-      # Callers run this under `if !`, which switches errexit off inside the
-      # function, so every step checks its own result: a failed stat or date
-      # must refuse, never slip through as an empty number.
+      # Callers run this under `if !`, which turns errexit off here, so each
+      # step checks its own result: a failed stat or date must refuse.
       mtime=$(stat -c %Y -- "$file" 2>/dev/null) || mtime=""
       now=$(date +%s 2>/dev/null) || now=""
       if ! [[ "$mtime" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]]; then

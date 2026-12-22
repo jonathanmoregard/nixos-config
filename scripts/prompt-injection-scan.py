@@ -1,10 +1,8 @@
 """Local prompt-injection classifier (ProtectAI DeBERTa-v3 v2, ONNX).
 
-Packaged by overlays/prompt-injection-scan.nix, which pins the model files
-and points PROMPT_INJECTION_MODEL_DIR at them. Runs fully offline: no
-network, no model download at runtime, no torch.
-
-Same contract as the RSI plugin's scan_content.py, which delegates here:
+overlays/prompt-injection-scan.nix pins the model files and sets
+PROMPT_INJECTION_MODEL_DIR; nothing is downloaded at runtime, and there is no
+torch. The RSI plugin's scan_content.py delegates here:
 
     prompt-injection-scan --text "..."      | --file PATH | stdin
     exit 0  clean     (text echoed on stdout)
@@ -18,16 +16,13 @@ Same contract as the RSI plugin's scan_content.py, which delegates here:
             Exit codes are unchanged.
 
 The model sees at most 512 tokens, so long input is scored in overlapping
-windows and the verdict is the highest window score. Truncating instead
-(what llm-guard's MatchType.FULL does) would let a payload placed after the
-first few hundred tokens pass unseen.
+windows and the verdict is the highest window score; truncating would let a
+payload after the first few hundred tokens pass unseen.
 
-Input may hold several independent documents separated by lines that are
-just `---` (the permission-ledger aggregator joins its samples that way).
-Each document is windowed and scored on its own: in one shared window, a
-few benign neighbours dilute a payload's score far below threshold. --json
-reports which documents flagged; indices count every document, blank ones
-included, so they line up with the caller's own split.
+Input may hold several documents separated by lines that are just `---`. Each
+is windowed and scored on its own, since benign neighbours in a shared window
+dilute a payload's score below threshold. --json indices count every document,
+blank ones included, so they line up with the caller's own split.
 """
 import argparse
 import json
@@ -78,11 +73,9 @@ def load(model_dir):
 
 
 def score(text, model_dir):
-    """INJECTION probability of every `---`-separated document.
-
-    One float per document, in input order, blank documents included (as
-    0.0), so callers can map an index back to what they joined. A
-    document's score is its highest window score.
+    """INJECTION probability of every `---`-separated document, in input
+    order, blank documents as 0.0. A document's score is its highest window
+    score.
     """
     docs = DOC_SEPARATOR.split(text)
     scores = [0.0] * len(docs)

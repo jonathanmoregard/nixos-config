@@ -1,6 +1,5 @@
 export OFFLINE_AI_URL="${OFFLINE_AI_URL:-http://127.0.0.1:@port@}"
-# The default model alone, as the smoke test and a run without the
-# table read it; the table itself follows.
+# The default model alone, for the smoke test and a run without the table.
 export OFFLINE_AI_UNIT="${OFFLINE_AI_UNIT:-@unit@}"
 export OFFLINE_AI_MODEL="${OFFLINE_AI_MODEL:-@model@}"
 export OFFLINE_AI_CONFIG_ROOT="${OFFLINE_AI_CONFIG_ROOT:-/etc/nixos}"
