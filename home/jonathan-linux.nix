@@ -4,8 +4,8 @@ let
   wellbeingPython = pkgs.python3.withPackages (ps: with ps; [ python-dateutil ]);
 
   # PATH for the scheduled jobs. nix-profile first so user binaries win;
-  # /run/wrappers/bin last so a job never resolves to a setuid wrapper ahead of
-  # its nix-profile equivalent.
+  # /run/wrappers/bin after the Nix profiles so a job never resolves to a
+  # setuid wrapper ahead of its nix-profile equivalent.
   jobPath = lib.concatStringsSep ":" [
     "${config.home.homeDirectory}/.nix-profile/bin"
     "/etc/profiles/per-user/${config.home.username}/bin"
@@ -15,8 +15,8 @@ let
     "/bin"
   ];
 
-  # Sink for the RSI daily reviewer, which runs read-only and emits proposals as
-  # delimited stdout blocks: headless Claude cannot write under ~/.claude. Model
+  # Sink for the RSI daily reviewer: the model runs read-only and emits its
+  # proposals as delimited stdout blocks, which this parses and persists. Model
   # output is downstream of untrusted transcripts, so every check below is a
   # security boundary.
   rsiProposalSink = pkgs.writers.writePython3Bin "rsi-proposal-sink" { } ''
@@ -78,9 +78,9 @@ let
         print("sink: rejected %r (missing END marker)" % name)
         anomalies += 1
 
-    # Identity comes from content (content_id), not the filename: the reviewer
-    # re-raises an observation under a new date prefix. Frontmatter changes
-    # nightly and is left out. Reworded prose gets a new id.
+    # content_id hashes the slug (filename minus its date prefix) and the
+    # body minus frontmatter, so a re-raise under a new date prefix matches.
+    # Frontmatter changes nightly; reworded prose or a new slug gets a new id.
     fm_re = re.compile(r"\A---\n.*?\n---\n", re.DOTALL)
     date_prefix = re.compile(r"^\d{4}-\d{2}-\d{2}-")
     problem_re = re.compile(
@@ -177,8 +177,9 @@ let
         # destination is link(2)ed into place, which fails EEXIST instead of
         # clobbering (os.replace would overwrite). A crash leaves a dotfile the
         # *.md readers ignore or a complete proposal, never a truncated one.
-        # mkstemp because a pid-named leftover from a killed run would collide
-        # after pid reuse. Each I/O failure costs only its own proposal.
+        # mkstemp because it creates 0600 and a pid-named leftover from a
+        # killed run would collide after pid reuse. Each I/O failure costs
+        # only its own proposal.
         try:
             fd, tmp_s = tempfile.mkstemp(
                 prefix=".%s.tmp-" % fname, dir=str(dest)

@@ -8,7 +8,7 @@
 # The shell wrapper never reads a secret. It execs a Python bootstrap that makes
 # itself non-dumpable, loads the agenix files into env (which the server's
 # loader prefers over the keyring), runs the server in process, and strips the
-# secrets from every subprocess env.
+# secrets from the env of subprocess.Popen children.
 let
   lakera = import ../home/lakera.nix;
   modelArmor = import ../home/model-armor.nix;

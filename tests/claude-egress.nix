@@ -359,9 +359,9 @@ in
     )
 
     # ── 5b. The GUI spawn path ────────────────────────────────────────
-    # home/vscodium.nix points the extension's claudeProcessWrapper at
-    # claude-egress-launch, which the extension spawns by name, never through
-    # a shell function. VSCodium is not in this VM: the wrapper is the contract.
+    # home/vscodium.nix sets the extension's claudeProcessWrapper to the store
+    # path of claude-egress-launch, so no shell function is involved. VSCodium
+    # is not in this VM: the wrapper is the contract.
     wrapper = zsh("command -v claude-egress-launch").strip().splitlines()[-1]
     print("[5b] wrapper: " + wrapper)
 

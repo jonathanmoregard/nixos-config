@@ -3,8 +3,8 @@
 
 On the agent node's PATH as `claude`, so run-agent.sh, its bwrap jail and the
 shims from /workspace/agent/.mcp.json run unchanged. Each call runs a search,
-two renders, the canaries and the jail's key check over MCP stdio, and writes
-a report to the scratch path:
+two renders and the canaries over MCP stdio, then the jail's own key check
+and a TLS probe, and writes a report to the scratch path:
 
     MODE broker|no-token
     RESULT <step> ok|refused|error|clean|dirty|<count> [<closed detail>]

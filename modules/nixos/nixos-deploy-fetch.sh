@@ -9,10 +9,9 @@ if [ ! -e "$repo/HEAD" ]; then
   git init --quiet --bare "$repo"
 fi
 # Bound every network op so a stalled connection aborts instead of wedging the
-# deploy while root holds its flock. ConnectTimeout caps the handshake;
-# ServerAlive* drops a connection after three silent 15s probes.
-# StrictHostKeyChecking=yes against the pinned github.com keys
-# (programs.ssh.knownHosts).
+# deploy while root holds its flock. For an ssh remote, ConnectTimeout caps the
+# handshake, ServerAlive* drops a silent connection and StrictHostKeyChecking
+# pins github.com's keys (programs.ssh.knownHosts).
 export GIT_SSH_COMMAND=@gitSshCommand@
 # Belt-and-braces over the keepalives: bound the whole fetch.
 if ! timeout 120 git --git-dir="$repo" fetch --quiet --no-tags \

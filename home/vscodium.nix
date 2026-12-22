@@ -297,8 +297,8 @@ in
 
   # VSCodium creates ~/.vscode-oss/extensions itself, and a real directory
   # there stops the linker and poisons the deploy. Moved aside, not deleted,
-  # since a sideloaded extension is the user's: after writeBoundary so nothing
-  # can still abort, before linkGeneration, which needs the path free.
+  # since a sideloaded extension is the user's: after writeBoundary, past the
+  # pre-write checks, and before linkGeneration, which needs the path free.
   home.activation.vscodiumExtensionsDirMigration =
     lib.hm.dag.entryBetween [ "linkGeneration" ] [ "writeBoundary" ] (builtins.readFile ./activation-vscodium-extensions-dir-migration.sh);
 

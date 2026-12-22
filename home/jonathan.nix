@@ -107,10 +107,8 @@ in
       core.excludesfile = "~/.config/git/ignore";
 
       # Hardening: agents clone third-party repos here, so repo-local git
-      # config is attacker input. Everything below is an integrity check or a
-      # default-deny and leaves a normal fetch, commit or push unchanged.
+      # config is attacker input.
 
-      # Separate code paths: setting one does not cover the others.
       transfer.fsckObjects = true;
       fetch.fsckObjects = true;
       receive.fsckObjects = true;

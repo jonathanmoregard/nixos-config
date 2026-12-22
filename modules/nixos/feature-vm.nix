@@ -66,8 +66,7 @@ in
       forwardPorts = [
         {
           from = "host";
-          # Loopback only. Unset, QEMU's hostfwd listens on every
-          # interface; the guest holds a copy of the host user's ssh key.
+          # Loopback only: unset, QEMU's hostfwd listens on every interface.
           host.address = "127.0.0.1";
           host.port = 2222;
           guest.port = 22;

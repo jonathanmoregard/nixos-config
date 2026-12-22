@@ -23,8 +23,9 @@
 # While the fallback is in force, activation prints a banner, sends a desktop
 # notification (best effort) and writes $XDG_STATE_HOME/dcg/fallback-active.json
 # for the session-start guard-health hook in the ~/.claude repo. Not under
-# ~/.claude, which is protected for agents. The file exists only while `target`
-# is byte-identical to `fallback_source`; its fields are the jq object in
+# ~/.claude, which is protected for agents. Activation rewrites the file while
+# `target` is byte-identical to `fallback_source` and removes it otherwise, so
+# it holds as of `observed_at`; its fields are the jq object in
 # activation-dcg-config-state.sh, fallback_sha256 being base16 so that
 # `sha256sum <target>` re-checks it after GC. A reader that does not know
 # `schema` or cannot parse the file must warn.

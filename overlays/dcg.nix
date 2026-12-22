@@ -13,7 +13,7 @@
 # and its consumers fail open when it is missing. Bump `rev` and `version`
 # together; postPatch and installCheckPhase check that they agree.
 #
-# postPatch drops upstream's nightly-only `-Z threads` rustflags and
+# postPatch deletes .cargo/config.toml (nightly `-Z threads` rustflags) and
 # rust-toolchain.toml. aws-lc-sys builds C via cmake, so dontUseCmakeConfigure
 # keeps cmake's hook off the configure phase. Upstream's tests need an
 # installed `dcg`, so installCheckPhase asserts the hook protocol instead.

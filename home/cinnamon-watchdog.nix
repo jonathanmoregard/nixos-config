@@ -448,11 +448,10 @@ let
               return _recovered()
           if not _drop_unless_recovered(unit):
               return _recovered()
-          # With the old Cinnamon ended and its replacement dropped, nobody
-          # owns the name and the session has no window manager, so one
-          # bounded start is attempted. Not gated on name_owned(): after the
-          # --no-block stop, the dropped replacement can still own the name
-          # for a moment.
+          # The replacement is dropped, so the session may have no window
+          # manager left: one bounded start is attempted. Not gated on
+          # name_owned(): after the --no-block stop, the dropped replacement
+          # can still own the name for a moment.
           print("cinnamon-rescue: starting a window manager for the stranded session",
                 file=sys.stderr)
           launched, retry_unit = restart(exe)

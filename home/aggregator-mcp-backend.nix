@@ -1,4 +1,4 @@
-# One model-owning aggregator MCP server for every local Claude/Codex pane.
+# One shared aggregator MCP backend for every local Claude/Codex pane.
 { pkgs, ... }:
 let
   prepareToken = pkgs.writeShellApplication {

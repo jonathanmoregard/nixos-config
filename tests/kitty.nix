@@ -115,7 +115,7 @@ let
   # next ctrl+c. Press 1, with a selection, is consumed by the copy; press 2
   # must interrupt. The selection is confirmed with `kitty @ get-text --extent
   # selection` first, so a failed drag reads as an instrument failure. The
-  # drag is window-relative because the VM session has a window manager.
+  # drag is window-relative, so it does not depend on where the window sits.
   selectObserverPy = pkgs.writeText "vm-kitty-select-observer.py" ''
     """Prints selectable text, then counts the SIGINTs that arrive: press 1 must
     not interrupt, press 2 must. Canonical mode, as in interruptObserverPy.
@@ -590,8 +590,8 @@ in
     workstation.wait_for_unit("home-manager-jonathan.service")
     workstation.wait_for_unit("default.target", "jonathan")
 
-    # Copy and paste both preserve embedded newlines, so a multi-line command
-    # round-trips byte for byte through the X11 clipboard.
+    # Neither copy nor paste strips newlines wholesale: copy goes through
+    # kitty-copy-unwrap only, and paste has no replace-newline.
     kitty_conf = "/home/jonathan/.config/kitty/kitty.conf"
     # No `tr -d` in the ctrl+shift+c binding. Anchored on `^map` so a comment
     # mentioning `tr -d` does not match.
@@ -643,10 +643,10 @@ in
     # === Positive-path e2e: full save → kill → restore cycle ===
     workstation.wait_for_x()
 
-    # === Multi-line copy round-trip (Phase A, shell pipeline) ===
-    # Passes a known multi-line string as $0, as kitty's
-    # pass_selection_to_program does, and compares the xclip readback byte for
-    # byte. A failure means a transform was added to the ctrl+shift+c binding.
+    # === Multi-line copy unwrap (Phase A, shell pipeline) ===
+    # Passes a TUI-wrapped payload as $0, as kitty's pass_selection_to_program
+    # does, through kitty-copy-unwrap, and expects the original single line with
+    # no trailing newline.
     workstation.succeed(
         "su jonathan -c 'DISPLAY=:0 ${testCopyPipeline}'"
     )

@@ -1,7 +1,7 @@
 # local-stt: speech-to-text on this machine's iGPU, for Meetily. A router
 # (scripts/local-stt-router.py, local-stt.service) speaks the OpenAI
-# transcription API on http://127.0.0.1:8766/v1 and sends each request to one
-# of two whisper.cpp servers: whisper-large-v3-turbo detects the language and
+# transcription API on http://127.0.0.1:8766/v1 and sends each request to
+# whisper.cpp servers: whisper-large-v3-turbo detects the language and
 # answers everything but Swedish, which KBLab's kb-whisper-large transcribes
 # again. turbo repeats phrases and invents sentences on real Swedish speech;
 # kb-whisper answers English speech in Swedish.

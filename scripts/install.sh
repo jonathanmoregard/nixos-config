@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Guided installer for the CI/CD workflow on dellan. Run as your normal user;
-# it uses sudo for the privileged steps. Each phase skips itself when its work
-# is already done.
+# it uses sudo for the privileged steps. Rerunnable: steps whose output already
+# exists are skipped.
 #
 # Env knobs:
 #   CONFIG_PATH=/path        Target checkout (default: /etc/nixos)

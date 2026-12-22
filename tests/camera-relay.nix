@@ -83,6 +83,7 @@
         f"consumer dequeued only {frames}/90 frames — producer starved or died "
         f"mid-stream: {consumer[1]!r}"
     )
+    # 2. The producer survives the attach: no restart, same PID.
     assert restarts == restarts_before, (
         f"v4l2-relayd-test restarted ({restarts_before} -> {restarts}) during "
         "a consumer attach — v4l2sink buffer-pool starvation (v4l2loopback "

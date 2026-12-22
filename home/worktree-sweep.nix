@@ -28,7 +28,7 @@ in
     Unit.Description = "Daily merged-or-inactive worktree sweep";
     Timer = {
       OnCalendar = "daily";
-      # Laptop: catch up after suspend/boot when midnight was missed.
+      # Catch up after boot on a midnight missed while powered off.
       Persistent = true;
       RandomizedDelaySec = "30min";
     };

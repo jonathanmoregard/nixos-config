@@ -1,6 +1,6 @@
 # vm-auto-deploy: the CD path cannot wedge forever, a failed fetch is handled
-# cleanly, success and failure bookkeeping lands in `last-good`, and the
-# fetch/apply privilege split holds.
+# cleanly, a deploy that succeeds advances `last-good` while one that fails
+# latches its SHA in `poison-latch`, and the fetch/apply privilege split holds.
 #
 # A fetch stalled on a half-open ssh connection would hold the flock, and every
 # later timer tick would silently no-op. The VM cannot model a real network

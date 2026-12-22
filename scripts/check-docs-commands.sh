@@ -5,8 +5,8 @@
 # realizes nothing.
 #
 # Usage: scripts/check-docs-commands.sh [extra-root ...]
-# Extra roots (CI passes ~/.claude) are appended to the defaults; missing ones
-# are skipped. Exit 1 when a reference is stale, each listed with file:line.
+# Extra roots, such as a ~/.claude checkout, are appended; missing ones are
+# skipped. Exit 1 when a reference is stale, each listed with file:line.
 set -euo pipefail
 
 # proposals/ is excluded: archival records that quote dead syntax on purpose.
@@ -58,8 +58,8 @@ mapfile -t UNIQUE < <(printf '%s\n' "${ATTRS[@]}" | sort -u)
 
 echo "check-docs-commands: validating ${#UNIQUE[@]} unique attribute(s) across ${#HITS[@]} reference site(s)..."
 
-# Probe the chain `nix run` walks: the flake root, then apps.<system>,
-# packages.<system>, legacyPackages.<system>. A plain `nix eval .#X` checks
+# Probe the chain `nix run` walks: apps.<system>, packages.<system>,
+# legacyPackages.<system>, then the flake root. A plain `nix eval .#X` checks
 # only the root and would flag `.#feature-vm`.
 SYSTEM="${NIX_SYSTEM:-x86_64-linux}"
 PROBE_PREFIXES=(

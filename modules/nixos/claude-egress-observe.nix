@@ -16,7 +16,9 @@
 # a lower bound on the destinations.
 #
 # A standalone `inet claude_egress` table beside the iptables backend; it never
-# touches networking.firewall or enables networking.nftables (asserted).
+# touches networking.firewall or enables networking.nftables (asserted), since
+# switching the backend on a host running docker, libvirt and tailscale is a
+# risk this module does not take.
 { config, lib, pkgs, ... }:
 
 let
@@ -47,7 +49,7 @@ let
 
   baseRuleset = pkgs.writeText "claude-egress-base.nft" baseRulesetText;
 
-  # Its own string so the assertion below can prove it only observes.
+  # Its own string so the assertion below can check it for `drop`.
   ruleVerdict = ''ct state new counter log prefix "${logPrefix}"'';
 
   bindScript = pkgs.writeShellApplication {
@@ -377,8 +379,6 @@ in
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        # Switching the firewall backend on a host running docker, libvirt and
-        # tailscale is not risk this module takes.
         assertion = !config.networking.nftables.enable;
         message = ''
           services.claudeEgressObserve loads a standalone `inet claude_egress`
@@ -452,8 +452,8 @@ in
       description = "Refresh the claude-egress forward-resolution snapshot";
       wantedBy = [ "timers.target" ];
       timerConfig = {
-        # OnCalendar, because Persistent= works only with it: a suspended laptop
-        # catches up on a missed snapshot.
+        # Calendar, not monotonic: it catches up after suspend, and Persistent=
+        # (calendar timers only) catches up on time powered off.
         OnCalendar = "*:0/30";
         Persistent = true;
         AccuracySec = "1min";

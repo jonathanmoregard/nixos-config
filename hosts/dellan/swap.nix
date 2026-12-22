@@ -8,7 +8,7 @@
 {
   zramSwap.enable = true;
 
-  # Test VMs override this in tests/lib/common.nix: their disk cannot fit it.
+  # Test VMs get none: qemu-vm.nix forces swapDevices = [] (mkVMOverride).
   swapDevices = [{
     device = "/var/lib/swapfile";
     size = 16384;  # MiB

@@ -59,9 +59,8 @@
     Timer = {
       OnBootSec = "5min";
       OnUnitActiveSec = "1h";
-      # No Persistent on a monotonic timer (see gh-token in
-      # claude-services.nix): with a prior-boot stamp and an elapsed OnBootSec
-      # the timer has no next elapse.
+      # No Persistent on a monotonic timer: with a prior-boot stamp and an
+      # elapsed OnBootSec the timer has no next elapse.
       Unit = "router-ingestor-scan.service";
     };
     Install.WantedBy = [ "timers.target" ];

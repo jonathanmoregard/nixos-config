@@ -1,5 +1,6 @@
 # vm-base: boot, home-manager activation and host-wide checks that need the
-# full primary host config; the other lanes lack modules such as kindle.nix.
+# full primary host config; mkMinimalTest and mkFeatureTest lanes lack modules
+# such as kindle.nix.
 # Run: nix build .#checks.x86_64-linux.vm-base -L
 { pkgs, inputs }:
 let
@@ -131,10 +132,8 @@ let
       (builtins.readFile ../home/jonathan.nix);
   };
 
-  # Runs as an ExecStart drop-in on aggregator-ingest.service. uv's standalone
-  # CPython finds no trusted roots on NixOS without SSL_CERT_FILE, and the VM's
-  # python3 has a built-in cafile, so the probe loads the file the variables
-  # name.
+  # Runs as an ExecStart drop-in on aggregator-ingest.service. The VM's python3
+  # has a built-in cafile, so the probe loads the file the variables name.
   aggregatorCaProbePy = pkgs.writeText "vm-base-aggregator-ca-probe.py" ''
     import os
     import ssl
@@ -659,9 +658,9 @@ in
 
 
     # CLAUDE_CODE_MESSAGING_SOCKET and _TOKEN can drive the Claude session that
-    # spawned Codex, so commands Codex runs must not inherit them. -P :read-only
-    # needs no --include-managed-config, which the protected call sites omit.
-    # The VM has no Claude session, so the variables are injected.
+    # spawned Codex, so commands Codex runs must not inherit them. Run without
+    # --include-managed-config, as the protected call sites are. The VM has no
+    # Claude session, so the variables are injected.
     codex_env = workstation.succeed(
         "su - jonathan -c 'CLAUDE_CODE_MESSAGING_SOCKET=/tmp/fake.sock "
         "CLAUDE_CODE_MESSAGING_TOKEN=faketoken KEEP_ME_CONTROL=1 "
@@ -1523,7 +1522,7 @@ in
     assert workstation.succeed(f"cat {drift_latest}") == "last-good\n"
     workstation.succeed(f"cmp {drift_success} {drift_fixture}/success-before")
 
-    # The real failure record is written, and the next clean run clears it.
+    # The real failure record is written.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         f"systemctl --user set-environment NIXOS_DRIFT_NIX_ENV_BIN={drift_fixture}/nix-env-fail'"
@@ -2529,8 +2528,7 @@ in
 
     # aggregator-ingest (modules/nixos/aggregator-ingest-timer.nix): one user
     # timer ingests every source and reports failures. The CLI is the real store
-    # binary from overlays/aggregator.nix; synthetic exit codes override only
-    # ExecStart, so the production [Unit] and its OnFailure edge stay.
+    # binary from overlays/aggregator.nix.
     agg_timers = workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user list-timers --all'"
@@ -2715,9 +2713,8 @@ in
     )
 
     # The unit must name the writer: the user-unit PATH has no aggregator, so a
-    # search ends "could not be determined" while the unit succeeds. It must be
-    # agg_cli, the store path the ingest service execs and that stamps the
-    # cache.
+    # search reports UNVERIFIED. It must be agg_cli, the store path the ingest
+    # service execs and that stamps the cache.
     mw = _re.search(r'Environment="AGGREGATOR_WRITER_BIN=([^"]*)"', health_unit)
     health_writer = mw.group(1) if mw else ""
     assert health_writer == agg_cli, (
@@ -2966,9 +2963,9 @@ in
     workstation.fail(f"test -f {down_stamp}")
 
     # (2) The check died without announcing (killed, or reaped by
-    # TimeoutStartSec), which is what the toast is for. Only the marker, one
-    # byte off from (1), tells them apart: a set -e death also exits non-zero,
-    # and suppressing it would silence the detector-down report.
+    # TimeoutStartSec), which is what the toast is for. The notifier tells the
+    # two apart by the marker, not by exit status: a set -e death also exits
+    # non-zero, and suppressing it would silence the detector-down report.
     workstation.succeed(f"echo somethingelse > {marker}")
     down_out = workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
@@ -3087,7 +3084,7 @@ in
     )
 
     # OnBootSec plus Persistent can fire the timer under these assertions, so
-    # stop it. Everything below is a delta against a baseline taken after.
+    # stop it.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user stop aggregator-ingest.timer aggregator-ingest.service; true'"
@@ -3124,9 +3121,9 @@ in
             "journalctl --user -u aggregator-ingest.service --no-pager' || true"
         )
 
-    # (1) The real wrapper with no App host token and no gh keyring. The
-    # production CA environment gets it past the TLS preflight; it must report
-    # GitHub failed and exit non-zero, not take an empty API result as success.
+    # (1) The real wrapper with no App host token and no gh keyring. A CA bundle
+    # gets it past the TLS preflight; it must report GitHub failed and exit
+    # non-zero, not take an empty API result as success.
     workstation.succeed("install -d -m 0755 /run/aggregator-empty-gh-config")
     agg_auth_failure = workstation.fail(
         "su - jonathan -c 'env -u GH_TOKEN -u GITHUB_TOKEN "
@@ -3288,8 +3285,7 @@ in
         "systemctl --user reset-failed aggregator-ingest.service'"
     )
 
-    # (5) The unit gives its process a CA bundle OpenSSL can parse; without one
-    # uv's CPython has zero roots and ticktick reports a self-signed chain. An
+    # (5) The unit gives its process a CA bundle OpenSSL can parse. An
     # ExecStart-only drop-in, so the production Environment= is under test.
     workstation.succeed(
         "mkdir -p /home/jonathan/.config/systemd/user/aggregator-ingest.service.d && "
@@ -4575,8 +4571,8 @@ in
     )
 
     # virtualisation-desktop: no nested KVM, and libvirtd's network needs NAT,
-    # so only the image directory (root's; win-vm fetch-iso uses sudo) and
-    # win-vm's guard rails are checked.
+    # so no VM is started. The image directory is root's (win-vm fetch-iso
+    # uses sudo).
     img_perms = workstation.succeed("stat -c '%a %U %G' /var/lib/libvirt/images").strip()
     assert img_perms == "755 root root", (
         f"/var/lib/libvirt/images perms expected '755 root root', got {img_perms!r}"
@@ -4826,8 +4822,8 @@ in
         payload = _dcg_json.dumps(
             {"tool_name": "Bash", "tool_input": {"command": command}}
         )
-        # json.dumps emits no single quotes, so single-quoting the payload and
-        # binary path needs no escaping. stdout goes to a file because the
+        # Single-quoted without escaping: json.dumps leaves ' as is, so no
+        # probe command may contain one. stdout goes to a file because the
         # driver merges it with stderr, where dcg's banner goes.
         rc_line = workstation.succeed(
             "printf '%s' '" + payload + "' | su - jonathan -c '" + dcg_bin + "'"
@@ -5025,9 +5021,8 @@ in
         "install -D -o jonathan -g users -m 0644 "
         "${dcgVmConfig} /home/jonathan/.claude/dcg.toml"
     )
-    # Every config planted at the link target runs dcg, so each carries the
-    # self_heal_hook pin. Without the settings.json plant, dcg creates nothing
-    # whatever the setting says.
+    # dcgVmConfig runs dcg too, so it carries the self_heal_hook pin. Without
+    # the settings.json plant, dcg creates nothing whatever the setting says.
     workstation.succeed(
         "install -D -o jonathan -g users -m 0644 "
         "${dcgVmSettings} " + dcg_settings
@@ -5139,10 +5134,9 @@ in
         "curl -X DELETE https://example.com/x", "BOOTSTRAP FALLBACK"
     )
 
-    # (i) A changed fallback must reach a host running the old seed. After an
-    # edit to home/dcg-fallback.toml the marker's cmp fails and activation takes
-    # the operator's-own-file branch, going quiet over stale bytes. Staged with
-    # an older fallback at the target and a marker carrying its hash.
+    # (i) A changed fallback must reach a host running the old seed: a target
+    # that still hashes to the marker's fallback_sha256 is refreshed. Staged
+    # with an older fallback at the target and a marker carrying its hash.
     dcg_target = "/home/jonathan/.claude/dcg.toml"
     dcg_fallback_sha = workstation.succeed(
         "sha256sum ${../home/dcg-fallback.toml}"
@@ -5197,8 +5191,8 @@ in
         "curl -X DELETE https://example.com/x", "BOOTSTRAP FALLBACK"
     )
 
-    # (e) A malformed config fails activation: dcg reports a TOML parse error
-    # only on hook stderr, which Claude Code discards. The file is the
+    # (e) A malformed config fails activation: dcg warns about a TOML parse
+    # error on hook stderr, which Claude Code discards. The file is the
     # operator's, so activation refuses instead of rewriting it.
     workstation.succeed(
         "install -D -o jonathan -g users -m 0644 "
@@ -5335,9 +5329,9 @@ in
     )
     # (3) a dangling link, for a skill removed upstream; it must go.
     workstation.succeed(f"ln -sfn /nonexistent {codium}/skills/vm-stale-link")
-    # (4) a working symlink into the user's own directory must survive, so the
-    #     sweep removes dangling links only; sweeping every symlink would wipe
-    #     inherited skills before claude-runtime-links.service populates them.
+    # (4) a working symlink into the user's own directory must survive. Sweeping
+    #     every symlink would wipe inherited skills before
+    #     claude-runtime-links.service populates them.
     workstation.succeed(
         "install -d -o jonathan -g users /home/jonathan/vm-own-skill && "
         "printf 'my own\\n' > /home/jonathan/vm-own-skill/SKILL.md && "
@@ -5349,8 +5343,7 @@ in
         f"ln -sfn ${../home/claude-codium} {codium}/skills/vm-obsolete-declared"
     )
     # (4c) a link into this generation's declared source must survive: the
-    #      sweep removes other store paths, not every store path. No Codium-only
-    #      skill is declared yet, so only this arm exercises the keep branch.
+    #      sweep removes other store paths, not every store path.
     workstation.succeed(
         f"ln -sfn ${../home/claude-codium/skills}/README.md "
         f"{codium}/skills/vm-declared-current"
@@ -5408,8 +5401,8 @@ in
     # (3) the dangling link is gone. ! -L, because ! -e is already true for a
     #     dangling link.
     workstation.succeed(f"test ! -L {codium}/skills/vm-stale-link")
-    # (4) the user's own working symlink is still there, so the sweep
-    #     discriminates on whether the target resolves.
+    # (4) the user's own working symlink is still there: outside /nix/store the
+    #     sweep keeps a link whose target resolves.
     codium_own = workstation.succeed(
         f"readlink {codium}/skills/vm-own-link"
     ).strip()
@@ -5768,8 +5761,7 @@ in
         "systemctl start claude-runtime-links.path claude-runtime-links.timer"
     )
 
-    # settings.json is projected read-only like every entry; the regular file
-    # the dcg arms left there is disposable, so the link replaced it.
+    # settings.json is projected read-only like every entry.
     assert workstation.succeed(
         "readlink /home/jonathan/.claude/settings.json"
     ).strip() == "runtime/settings.json"

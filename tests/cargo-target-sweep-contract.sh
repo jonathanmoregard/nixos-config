@@ -47,9 +47,8 @@ ACTIVE=$(mk_real active)
 printf 'stale artifact\n' > "$ACTIVE/target/debug/deps/libstaleart-0000000000000000.rlib"
 touch -d "90 days ago" "$ACTIVE/target/debug/deps/libstaleart-0000000000000000.rlib"
 
-# Arm 4: a stale target dir whose Cargo lock is held by an otherwise idle lane.
-# The liveness scan excludes the lock fd, so this arm reaches the flock
-# predicate instead of tripping LIVE.
+# Arm 4: a stale target dir whose Cargo lock is held by an otherwise idle lane;
+# it must be kept for the flock reason.
 LOCKED=$(mk_real locked); backdate "$LOCKED/target" 90
 touch "$LOCKED/target/.klaffat-cargo.lock"
 exec {held}>>"$LOCKED/target/.klaffat-cargo.lock"

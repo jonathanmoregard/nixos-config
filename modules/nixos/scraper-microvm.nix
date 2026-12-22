@@ -196,8 +196,6 @@ in
       }];
 
       networking.hostName = "scraper";
-      # IPv4 only, as in research-agent: AAAA preference would cost each first
-      # connect a timeout against a v6 drop.
       networking.enableIPv6 = false;
 
       system.stateVersion = "25.11";

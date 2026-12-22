@@ -74,8 +74,8 @@
   # journal for that line and for a run of "Scheduled restart job" lines (a crash
   # loop) and restarts the relay. Passive, so an idle camera stays off.
   #
-  # Never an active frame probe: a second reader gets EBUSY while Chrome holds the
-  # stream, and older v4l2loopback can destroy that stream. Never touch the PCI
+  # The watchdog must not grab a frame: a second reader gets EBUSY while Chrome
+  # holds the stream, and older v4l2loopback can destroy it. Never touch the PCI
   # bus: rebinding IPU6 corrupts IVSC/CSE state into a reboot-only wedge.
   systemd.tmpfiles.rules = [
     "d /run/ipu6-camera-watchdog 0700 root root -"
@@ -97,8 +97,7 @@
       TimeoutStartSec = "30s";
     };
     path = [ pkgs.systemd pkgs.coreutils pkgs.gnugrep ];
-    # makeJobScript runs this under `bash -e`. Script comments must not contain the
-    # strings the vm-base PCI-guard greps reject.
+    # makeJobScript runs this under `bash -e`.
     script = builtins.readFile ./ipu6-camera-watchdog.sh;
   };
 

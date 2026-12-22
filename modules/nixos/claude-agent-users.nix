@@ -1,8 +1,7 @@
 # Unprivileged claude-agent-N users for AI agents working in worktrees: no
-# wheel, no gh token, no privileged group. jonathan's `gh` authenticates as an
-# admin, so an agent running as jonathan could approve its own PR. Agents get
-# group access to the shared worktree root and push with their own repo:write
-# SSH key; the `gh` wrapper (home/jonathan.nix) is on jonathan's PATH only.
+# wheel, no gh token, no privileged group. jonathan's gh keyring holds an admin
+# token (home/gh-host-token.nix), so an agent running as jonathan could approve
+# its own PR.
 { config, lib, pkgs, ... }:
 
 let
@@ -60,8 +59,8 @@ in
       { jonathan.extraGroups = [ "claude-agents" ]; }
     ];
 
-    # Agents may create and edit under the shared worktree root; the bare repo
-    # stays jonathan's, readable through the group.
+    # The worktree root is group-writable for the agents; the bare repo, outside
+    # it, stays jonathan's.
     #
     # SystemAccount=true keyfiles keep agents off the LightDM greeter, which reads
     # AccountsService and would list UIDs ≥ 1000 as humans. Dir modes mirror what

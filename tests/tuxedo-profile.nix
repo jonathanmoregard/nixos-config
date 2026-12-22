@@ -10,8 +10,8 @@ let
       ../modules/nixos/tuxedo-infinitybook-pro-15-gen10-amd.nix
       {
         boot.loader.grub.enable = false;
-        # This eval-only contract inspects environment.systemPackages. Keep the
-        # unrelated NixOS manual and its options.json derivation out of that list.
+        # Keeps the unrelated NixOS manual and its options.json derivation out
+        # of the evaluated system.
         documentation.enable = false;
         fileSystems."/" = {
           device = "none";
@@ -24,8 +24,8 @@ let
   cfg = evaluated.config;
 in
 # Only the kernel-parameter guards are asserted: nothing may force these
-# before suspend/GPU stress is measured on the real machine. Building the
-# profile, with the out-of-tree driver against its kernel, checks the rest.
+# before suspend/GPU stress is measured on the real machine. The build
+# compiles the out-of-tree driver against the profile's kernel, not the system.
 assert !(lib.elem "amd_pstate=active" cfg.boot.kernelParams);
 assert !(lib.elem "amdxdna" cfg.boot.kernelModules);
 pkgs.runCommand "tuxedo-profile-contract"

@@ -221,7 +221,7 @@ in
     # password field). The greeter runs as lightdm, outside jonathan's dconf,
     # so this happens at the X-server level, and in display-setup-script,
     # which runs on every X start, not greeter-setup-script, which autologin
-    # skips. wait_for_x does not wait for the script; it touches
+    # skips. wait_for_x does not wait for the script, which touches
     # /run/x11-bell-silenced after xset.
     workstation.wait_for_x()
     workstation.wait_for_file("/run/x11-bell-silenced")
@@ -1009,9 +1009,8 @@ in
             "| sed -n 's/.*uint32 \\([0-9]*\\).*/\\1/p'"
         ).strip()
 
-    # The diagnostic probe above tolerates "absent" (Cinnamon may not have
-    # claimed the name yet). This block cannot: without a live Cinnamon there
-    # is nothing to wedge and every assertion below would pass vacuously.
+    # This block needs a live Cinnamon: without one there is nothing to wedge
+    # and every assertion below would pass vacuously.
     workstation.wait_until_succeeds(
         f"su - jonathan -c '{rescue_env}; cinnamon-rescue probe'", timeout=120
     )

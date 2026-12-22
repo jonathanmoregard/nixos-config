@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Asserts every job in .github/workflows/ that runs on `pull_request` or
-# `pull_request_target` has a job-level `if:` guard on head.repo == base.repo,
-# or is a fork-handling job with the inverted predicate (close-fork-prs.yml).
+# Asserts each workflow in .github/workflows/ that triggers on `pull_request` or
+# `pull_request_target` contains a fork-guard predicate: head.repo == base.repo,
+# or the inverted one of a fork-handling job (close-fork-prs.yml). One match per
+# file passes, so an unguarded sibling job is not caught.
 # Runs in CI (ci.yml); a missing guard lets fork PRs spend CI minutes.
 
 set -euo pipefail

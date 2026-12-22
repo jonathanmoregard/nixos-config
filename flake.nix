@@ -47,8 +47,8 @@
     # than cache.db fails the ingest unit (SchemaAheadError). After a schema bump,
     # queries are refused until the first aggregator-ingest tick migrates the
     # cache (`systemctl --user start aggregator-ingest.service` runs it now), and
-    # Claude Code sessions whose aggregator-mcp started before the deploy keep
-    # refusing until restarted, while the health probe reports fine.
+    # an aggregator-mcp-backend.service started before the deploy keeps refusing
+    # until restarted, while the health probe reports fine.
     aggregator-src = {
       url = "github:jonathanmoregard/aggregator/71ac7421bc9f116750f7315ee4bf04234211d231";
       flake = false;
@@ -209,8 +209,8 @@
     # TUXEDO InfinityBook Pro AMD Gen10 — Dellan's successor
     nixosConfigurations.tuxedo = mkWorkstation ./hosts/tuxedo/default.nix;
 
-    # VM e2e tests, one per feature. A new lane is a tests/<feature>.nix wired
-    # here and added to the vm-minimal matrix in .github/workflows/ci.yml.
+    # VM e2e tests, one per feature, each a tests/<feature>.nix wired here. CI
+    # builds only the lanes in ci.yml's vm-minimal matrix.
     checks.${linuxSystem} =
       let
         mkLane = path: import path {
@@ -274,8 +274,8 @@
           pkgsLinux.runCommand "feature-vm-research-source" { } (import ./lib/script.nix ./feature-vm-research-source.sh {
             launcher = launcher;
           });
-        # The cache is public, so no host may push its local builds (a private
-        # flake's outputs would leak); CI's push:main run is the only writer.
+        # The cache is public, so no host may set a global post-build-hook: it
+        # would push every local build, private flakes' outputs included.
         no-global-cache-push =
           let
             hooks = nixpkgs.lib.mapAttrs (_: h: h.config.nix.settings.post-build-hook or null)

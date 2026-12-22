@@ -317,9 +317,8 @@ grep -q "gh auth unavailable.*age-only cleanup remains active" run2.log \
 # =====================================================================
 # Run 3: discovery mode — repos found from the roots, not named
 # =====================================================================
-# Three repos, each a normal checkout outside the swept root with its
-# worktrees inside it, as in production, so a repo's own checkout is never
-# a candidate.
+# Each repo is a normal checkout outside the swept root with its worktrees
+# inside it, as in production, so a repo's own checkout is never a candidate.
 ROOT3="$PWD/fix3/roots"
 mkdir -p "$ROOT3"
 

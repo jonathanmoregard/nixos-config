@@ -1,6 +1,6 @@
 # services.securityBatch.<name>: scheduled, sandboxed security scans whose
 # verdict reaches Claude sessions. One file per runner under security-batch/,
-# with <name>.accepted.txt beside it.
+# optionally with <name>.accepted.txt beside it.
 #
 # Script contract: cwd = $RUN_DIR (fresh runs/<utc>-<rand>/); $PREVIOUS_DIR is
 # the last run that exited 0, the baseline ("" on the first run, which seeds

@@ -17,7 +17,6 @@ SID=$(python3 @mkFixtures@ "$PWD/fx" "$PWD/fakebin")
 export HOME="$PWD/fx/home"
 export XDG_CACHE_HOME="$HOME/.cache"
 export XDG_STATE_HOME="$PWD/fx/state-home"
-# Not the real /tmp/kitty-stub-session: that belongs to the user's live kitty.
 export KITTY_STUB_PATH="$PWD/state/stub-session"
 
 # --- Phase A: the stub is exactly one line, notice or no notice ---
@@ -1033,7 +1032,7 @@ jq -e '.steps[-1] == ["focus", 201]' \
 ) || exit 1
 
 # E11: two reflows must not interleave. The lock is held for the whole run,
-# so a second invocation refuses before issuing any command.
+# so a second invocation refuses before moving anything.
 lockdir="$XDG_CACHE_HOME/kitty-session"
 mkdir -p "$lockdir"
 (
@@ -1162,9 +1161,8 @@ grep -q 'claude-egress: UNOBSERVED' state/pane0-stderr || {
   exit 1; }
 
 # F3: panes 1..N take the same path, so the wrapper must be in the argv that
-# reaches `kitty @ launch --`. kitty-restore-session finds kitty by globbing
-# /tmp/kitty.sock-* (it runs before kitty exists); the build sandbox has a
-# private, empty /tmp, so a stand-in planted there reaches no live socket.
+# reaches `kitty @ launch --`. The exported KITTY_LISTEN_ON leads restore to
+# the fake kitty; the build sandbox's /tmp is private and empty.
 : > /tmp/kitty.sock-1
 export LS_JSON="$PWD/grid/two-real.json"
 export KITTY_CMD_LOG="$PWD/state/restore-launch.log"
@@ -1242,7 +1240,7 @@ python3 @mkLineCheck@ state/zombie.session 1 || {
 # enrich rc 2 (partial-snapshot guard) are designed outcomes and stay silent;
 # any other rc must reach stderr and exit non-zero, which fails the unit.
 # Bash resolves an exported function before PATH, so the real script runs
-# with the three programs it calls replaced by functions.
+# with the programs it calls replaced by functions.
 save_bin=$(command -v kitty-session-save)
 mkdir -p gsave
 save_case() { # <label> <enrich-rc> <commit-rc>
@@ -1402,8 +1400,8 @@ grep -qi kitty state/wrapper-version.out || {
   echo "FAIL(H2b): ordinary no-session wrapper invocation did not run"
   exit 1; }
 
-# H3: the write does not follow a symlink. _write_atomic writes <path>.tmp
-# and renames it, so <path>.tmp is the name an attacker would plant.
+# H3: a symlink planted at the predictable name <path>.tmp is not followed;
+# _write_atomic writes through a mkstemp name.
 mkdir -p hlink/kitty-session
 echo "canary contents" > hlink/canary
 ln -sfn "$PWD/hlink/canary" "$PWD/hlink/stub-session.tmp"
@@ -1414,8 +1412,8 @@ ln -sfn "$PWD/hlink/canary" "$PWD/hlink/stub-session.tmp"
      "$XDG_CACHE_HOME/kitty-session/snapshot.json"
   kitty-restore-session --emit-stub
 ) 2> state/hlink.err || true
-# The refusal surfaces as an ELOOP traceback from os.open; that is the pass
-# case. The wrapper treats a failed --emit-stub as "launch plain kitty".
+# Only the canary is asserted: the wrapper treats a failed --emit-stub as
+# "launch plain kitty".
 echo "--- symlink attempt stderr ---"; cat state/hlink.err
 [ "$(cat hlink/canary)" = "canary contents" ] || {
   echo "canary now: $(cat hlink/canary)"

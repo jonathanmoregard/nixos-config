@@ -3,8 +3,8 @@
 # user's own `coderabbit auth login`, kept in the keyring through libsecret.
 #
 # Upstream ships a prebuilt Bun-compiled binary and no source; this is the zip
-# its install script downloads
-# (https://cli.coderabbit.ai/releases/latest/VERSION).
+# its install script downloads. The latest version number is at
+# https://cli.coderabbit.ai/releases/latest/VERSION.
 final: prev:
 let
   version = "0.9.9";

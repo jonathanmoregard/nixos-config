@@ -138,9 +138,9 @@ in
   systemd.user.timers.claude-marketplace-pull = {
     Unit.Description = "Poll origin for merged marketplace PRs every 10 minutes";
     Timer = {
-      # OnCalendar, because Persistent= applies only to calendar timers and the
-      # laptop suspends. Offset from the other GitHub pollers so they do not
-      # fetch at once.
+      # OnCalendar: it catches up after suspend, and Persistent= (calendar
+      # timers only) after power-off. Offset from the other GitHub pollers so
+      # they do not fetch at once.
       OnCalendar = "*:5/10";
       Persistent = true;
       AccuracySec = "1min";

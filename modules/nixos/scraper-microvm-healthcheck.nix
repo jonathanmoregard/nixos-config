@@ -19,7 +19,7 @@ in
 # only the VM in trouble.
 #
 # The probe is ssh-keyscan, not curl on :8123, because the HTTP endpoint needs a
-# bearer the watchdog must not read; a broken hostfwd breaks sshd too.
+# bearer the watchdog must not read. It checks the VM, not the HTTP path.
 #
 # No host-offline gate, unlike the twin: the probe is loopback-only and sshd has
 # no network dependency, so a gate would only mask real failures while offline.

@@ -12,7 +12,7 @@
 #   security-static              scan the current git checkout
 #   security-static --self-test  plant an unpinned action, a fake credential and
 #                                a shell error in a scratch copy and require
-#                                every scanner to fail on it
+#                                every scanner but actionlint to fail on it
 
 root=$(git rev-parse --show-toplevel)
 

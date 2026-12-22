@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Mutation check for the cache-publisher gates. Run by hand, not by CI.
 
-Each mutation breaks a security gate in a copy of scripts/cache-publisher.py;
-the unit suite run against that copy must fail.
+Each mutation breaks a gate in a copy of scripts/cache-publisher.py; the unit
+suite run against that copy must fail.
 
     python3 -I tests/cache-publisher/mutate.py
 

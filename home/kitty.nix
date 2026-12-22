@@ -425,8 +425,7 @@ let
 
   # `kitty @ ls` JSON to a kitty session file
   # (https://sw.kovidgoyal.net/kitty/overview/#startup-sessions): topology,
-  # layouts, cwds, titles. Not foreground commands or scrollback; kitty has no
-  # API for those.
+  # layouts, cwds, titles and each pane's command (pane_cmd). Not scrollback.
   kittySessionConvert = pkgs.writers.writePython3Bin "kitty-session-convert" {} ''
     import json
     import os
@@ -2927,9 +2926,8 @@ let
             )
             return None
         if not recorded:
-            # The stub always names pane 0's argv after the flag, so a bare
-            # arrival is a pane restored from a snapshot that recorded the
-            # launcher as its command.
+            # The stub writes pane 0's argv after the flag, so nothing
+            # legitimate arrives here bare.
             print(
                 "kitty-restore-session: " + PANE0_FLAG + " with no "
                 "command after it. Opening a shell rather than adopting "

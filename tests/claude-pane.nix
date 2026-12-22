@@ -267,7 +267,7 @@ in
 
     # CLAUDE_CODE_ENTRYPOINT != "cli" is a silent no-op: nested `claude -p`
     # runs inherit KITTY_WINDOW_ID and would overwrite the row, so restore
-    # would resume the subprocess. Checked for sdk-cli and another name.
+    # would resume the subprocess.
     sid_evil = "eeee5555-eeee-eeee-eeee-eeeeeeeeeeee"
     stage_input(
         "/tmp/hook-evil.json",

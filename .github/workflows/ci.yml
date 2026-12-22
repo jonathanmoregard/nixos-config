@@ -1,6 +1,5 @@
 # Builds, tests, lint and eval of PR-branch code, with read-only permissions.
-# Labelling, AI review and anything that gates merge live in gate.yml on
-# pull_request_target. Every job skips on fork PRs; close-fork-prs.yml closes them.
+# Every job skips on fork PRs; close-fork-prs.yml closes them.
 #
 # Docs-only PRs: preflight emits risk=TRIVIAL and the heavy *steps* skip, so each
 # job still succeeds. Skipping the job instead would leave its required check
@@ -21,7 +20,7 @@ permissions:
   contents: read
   pull-requests: read
 
-# NIX_CONFIG is read before any config file, so it survives cachix-action's
+# NIX_CONFIG is applied after every config file, so it survives cachix-action's
 # NIX_USER_CONF_FILES, which shadows /etc/nix/nix.conf for later steps; the
 # extra-conf of each determinate-nix-action covers the steps before cachix.
 # Substitution limits are raised for closures of many small paths; the narinfo
@@ -319,7 +318,7 @@ jobs:
         run: df -h / /mnt /tmp 2>/dev/null || df -h /
 
   vm-minimal:
-    # One lane per feature check, each its own VM boot; fail-fast is off so
+    # Each lane is its own VM boot; fail-fast is off so
     # every lane reports. Lanes run in parallel with build-tuxedo and
     # substitute from cachix, so an unchanged lane costs about one eval. A
     # cache probe job gating the lanes would cost more wall-clock than it

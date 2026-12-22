@@ -325,8 +325,7 @@ in
         # Both must hold. A failed condition skips the unit cleanly, so a missing or
         # half-built checkout is not a boot problem.
         ConditionPathExists = [ p.from marker ];
-        # The filesystem holding the backing tree, resolved by systemd: /home on
-        # tuxedo, the root mount in a VM.
+        # The filesystem holding the backing tree, resolved by systemd.
         RequiresMountsFor = p.from;
       };
       after = [ "local-fs.target" "systemd-tmpfiles-setup.service" ];

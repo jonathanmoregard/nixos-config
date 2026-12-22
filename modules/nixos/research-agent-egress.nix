@@ -57,8 +57,7 @@ in
         table inet filter {
           # Filled by dnsmasq (nftset=). No element timeouts: adding an existing
           # element does not refresh its timeout, so an address in use would
-          # expire while clients still hold it. The set only grows until the VM
-          # reboots.
+          # expire while clients still hold it.
           set research_allowed {
             type ipv4_addr
             flags interval

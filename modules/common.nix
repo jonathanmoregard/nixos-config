@@ -64,12 +64,13 @@
 
   # home-manager's default 5m TimeoutStartSec is too short for jonathan's
   # activation on CI's nested-KVM VM. mkForce because home-manager sets it at
-  # normal priority. tests/base.nix asserts this value.
+  # normal priority. tests/base.nix asserts at least 15min.
   systemd.services.home-manager-jonathan.serviceConfig.TimeoutStartSec =
     lib.mkForce "20min";
 
   # Scheduled GC lives in ./nixos/nix-gc.nix so tests/nix-gc.nix boots the exact
   # policy.
+
   nix.optimise = {
     automatic = true;
     dates = [ "Wed 04:15" ];
@@ -83,7 +84,7 @@
     min-free = lib.mkDefault (50 * 1024 * 1024 * 1024);
     max-free = lib.mkDefault (75 * 1024 * 1024 * 1024);
 
-    # CI pushes to the jonathanmoregard cache (.github/workflows/ci.yml, gate.yml).
+    # CI and cache-publisher.nix push to the jonathanmoregard cache.
     # nix prepends cache.nixos.org; trusted-public-keys is additive.
     substituters = [
       "https://jonathanmoregard.cachix.org"

@@ -23,7 +23,7 @@ fi
 
 : "${GH_TOKEN:?GH_TOKEN must be set (classic PAT with 'repo' scope)}"
 
-# Names must match the checks ci.yml and gate.yml emit. strict: false: a PR
+# Names must match the checks ci.yml emits. strict: false: a PR
 # need not be up to date with main, which keeps auto-merge fast.
 read -r -d '' BODY <<'JSON' || true
 {
