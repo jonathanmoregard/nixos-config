@@ -51,15 +51,10 @@ in
     workstation.wait_for_unit("home-manager-jonathan.service")
     workstation.wait_for_unit("default.target", "jonathan")
 
-    # Stop the periodic snapshotter — its enricher would race the
-    # synthetic phases below by pruning our planted window ids (101,
-    # 102) because they aren't in the real kitty's live-window set,
-    # and the resulting TSV would be missing rows by the time we
-    # assert on them.
-    # Production timer is OnBootSec=30s + OnUnitActiveSec=60s, well
-    # inside this test's ~100s wall time. `--machine=jonathan@.host`
-    # is what `wait_for_unit("...", "jonathan")` uses under the hood;
-    # `su -` alone doesn't set XDG_RUNTIME_DIR in this test VM.
+    # Stop the periodic snapshotter: its enricher would prune the planted
+    # window ids, which are not in the real kitty's live set.
+    # `--machine=jonathan@.host` is what wait_for_unit(..., "jonathan") uses;
+    # `su -` alone does not set XDG_RUNTIME_DIR in this VM.
     workstation.succeed(
         "systemctl --machine=jonathan@.host --user "
         "stop kitty-session-save.timer"
@@ -136,8 +131,8 @@ in
 
     # `codex exec` also emits SessionStart but is a one-shot subprocess,
     # not the interactive TUI this pane should later resume. It must not
-    # overwrite the main thread's same-window row. CODEX_THREAD_ID is
-    # deliberately unset in both calls: real hook subprocesses do not get it.
+    # overwrite the main thread's same-window row. CODEX_THREAD_ID is unset
+    # in both calls: real hook subprocesses do not get it.
     sid_codex_nested = "abab5555-abab-4555-8555-abababababab"
     stage_input(
         "/tmp/hook-codex-nested.json",
@@ -171,10 +166,10 @@ in
             "pane mapping"
         )
 
-    # Codex 0.146.0 declares `-i, --image <FILE>...`: space-separated
-    # tokens remain image values until another option appears, even when a
-    # value is spelled like a real subcommand. `--` likewise makes every
-    # later token a positional prompt, including help/version spellings.
+    # Codex 0.146.0 declares `-i, --image <FILE>...`: space-separated tokens
+    # remain image values until another option appears, even when a value is
+    # spelled like a real subcommand. `--` likewise makes every later token a
+    # positional prompt, including help/version spellings.
     interactive_grammar = (
         (120, "81234567-1111-4111-8111-111111111111",
          ("--image", "one.png", "two.png", "exec", "review")),
@@ -199,9 +194,8 @@ in
             f"grep -qP '^{grammar_wid}\\tcodex\\t{grammar_sid}\\t' {tsv}"
         )
 
-    # Re-invoking the hook for an existing window_id REPLACES the row,
-    # doesn't append a duplicate — guards against unbounded TSV growth
-    # when claude sessions are resumed multiple times in the same pane.
+    # Re-invoking the hook for an existing window_id replaces the row
+    # instead of appending, so resuming in one pane cannot grow the TSV.
     sid_a2 = "cccc3333-cccc-cccc-cccc-cccccccccccc"
     stage_input(
         "/tmp/hook-a2.json",
@@ -271,12 +265,9 @@ in
             f"unsafe cwd {bad_cwd!r} corrupted the TSV"
         )
 
-    # CLAUDE_CODE_ENTRYPOINT != "cli" silent no-op. Nested
-    # `claude -p` invocations inherit KITTY_WINDOW_ID from parent and
-    # would otherwise overwrite the row with the subprocess's session
-    # id, causing kitty restore to resume the subprocess on next
-    # restart (the watcher-prompt-on-resume bug). Verify the gate
-    # holds for sdk-cli AND any other non-cli entrypoint name.
+    # CLAUDE_CODE_ENTRYPOINT != "cli" is a silent no-op: nested `claude -p`
+    # runs inherit KITTY_WINDOW_ID and would overwrite the row, so restore
+    # would resume the subprocess. Checked for sdk-cli and another name.
     sid_evil = "eeee5555-eeee-eeee-eeee-eeeeeeeeeeee"
     stage_input(
         "/tmp/hook-evil.json",
@@ -295,11 +286,9 @@ in
             f"entrypoint={evil_entrypoint}: row written despite "
             f"non-cli gate; got {row_count_evil} matching rows"
         )
-        # Existing main row for wid_a must remain untouched.
         workstation.succeed(f"grep -qP '^{wid_a}\\tclaude\\t{sid_a}\\t' {tsv}")
 
-    # Non-numeric KITTY_WINDOW_ID rejected — defends against TSV
-    # corruption if some upstream sets the env var to a non-integer.
+    # Non-numeric KITTY_WINDOW_ID: no row.
     workstation.succeed(
         "su - jonathan -c 'KITTY_WINDOW_ID=abc "
         "claude-kitty-pane-record < /tmp/hook-a.json'"
@@ -343,10 +332,9 @@ in
         "Codex panes were mislabeled as Claude panes"
     )
 
-    # A real 2026-09-13 restore selected a background Haiku proposal scorer
-    # instead of this pane's root Codex session. The scorer inherited the
-    # PTY and appeared first in Kitty's PID-ordered process list. Typed row
-    # kind must select the matching live root, never the first agent process.
+    # A background Haiku scorer inherits the PTY and can come first in
+    # kitty's PID-ordered process list. The typed row kind must select the
+    # matching live root, never the first agent process.
     sid_mixed = "eeee5555-eeee-4555-8555-eeeeeeeeeeee"
     wid_mixed = 105
     stage_input(
@@ -451,10 +439,9 @@ in
         f"got rc={rc_codex_duplicate}"
     )
 
-    # Exercise the same Codex 0.146.0 grammar through foreground detection
-    # and restore. Stale TSV rows are deliberately present for every case:
-    # interactive roots must keep and resume them, while real subcommands
-    # must discard them and degrade to the recorded shell.
+    # The same Codex grammar through foreground detection and restore, with
+    # stale TSV rows for every case: interactive roots keep and resume them,
+    # real subcommands discard them and fall back to the recorded shell.
     codex_grammar_cases = [
         (120, "/tmp/image-long", "81234567-1111-4111-8111-111111111111",
          ["/usr/bin/codex", "--image", "one.png", "two.png", "exec",
@@ -866,7 +853,7 @@ in
         "same-cwd panes collapsed to a single claude_session_id"
     )
 
-    # Negative path: a non-claude foreground process must NOT get a
+    # Negative path: a non-claude foreground process must not get a
     # claude_session_id attached even with a matching TSV row.
     fake_ls_noclaude = json.dumps([{
         "tabs": [{
@@ -891,29 +878,18 @@ in
         f"non-claude window got claude_session_id (has_field={has_field!r})"
     )
 
-    # The fake_ls_noclaude run above had `live_window_ids = {wid_a}`,
-    # so the enricher's prune-pass DROPPED wid_b's row as a side effect.
-    # Re-add it before downstream phases that rely on both wids present.
+    # fake_ls_noclaude listed only wid_a, so the enricher's prune pass
+    # dropped wid_b's row; re-add it.
     workstation.succeed(
         f"su - jonathan -c 'KITTY_WINDOW_ID={wid_b} "
         "claude-kitty-pane-record < /tmp/hook-b.json'"
     )
 
-    # --- 6b-2: ZOMBIE pane. `claude` has exited but an orphaned stdio
-    # MCP server still holds the pty open, so kitty keeps the window
-    # alive and reports ONLY the orphan in foreground_processes.
-    # kitty's per-window `cmdline` still records what it launched —
-    # claude — so the pane is recoverable, and the TSV row keyed by
-    # window id is still valid.
-    #
-    # Regression guard for 2026-08-25: after a kitty restart, two of
-    # four panes came back running
-    #   uv run --project .../research-agent python3 -m mcp_server.server
-    # instead of claude, because the enricher decided "is this a claude
-    # pane?" from foreground_processes alone, left the zombie window
-    # un-enriched, and restore then relaunched the orphan verbatim.
-    # research-agent is the orphan that shows up in practice: it sits
-    # in a 60s scanner re-check loop and never notices stdin EOF.
+    # --- 6b-2: zombie pane. `claude` has exited but an orphaned stdio MCP
+    # server holds the pty open, so kitty keeps the window and reports only
+    # the orphan in foreground_processes. The window's `cmdline` still says
+    # claude, so the pane is recoverable and its TSV row valid; deciding from
+    # foreground_processes alone would make restore relaunch the orphan.
     orphan = [
         "/etc/profiles/per-user/jonathan/bin/uv", "run", "--project",
         "/home/jonathan/Repos/research-agent", "python3", "-m",
@@ -944,11 +920,10 @@ in
         f"was not enriched: expected {sid_a!r}, got {id_zombie!r}"
     )
 
-    # 6b-3: the mirror image. A pane whose window cmdline IS a shell
-    # and whose foreground is that shell — the user quit claude and
-    # stayed at the prompt — must NOT be marked as a claude pane, even
-    # though its TSV row survives for the window's whole lifetime.
-    # Otherwise restore would resurrect claude over the user's shell.
+    # 6b-3: the mirror image. A pane whose window cmdline and foreground
+    # are a shell (the user quit claude and stayed at the prompt) must not
+    # be marked as a claude pane, though its TSV row lives as long as the
+    # window. Otherwise restore would resurrect claude over the shell.
     fake_ls_shell = json.dumps([{
         "tabs": [{
             "windows": [
@@ -1042,11 +1017,8 @@ in
     )
 
     # --- 6e: malformed TSV lines (non-uuid sid, non-numeric wid, too
-    # few fields) are ignored by enricher rather than crashing or
-    # mis-attributing. Mix junk around a valid row and assert only the
-    # valid one wins. Uses a single-window fake_ls so the assertion is
-    # purely about row parsing (the multi-window race-window guard in
-    # 6f-1 is exercised separately and would mask this signal).
+    # few fields) are ignored; only the valid row among the junk wins. One
+    # window only, so 6f-1's collision guard cannot mask the result.
     workstation.succeed(
         f"su - jonathan -c \"printf '"
         f"not-a-number\\tnot-a-uuid\\n"
@@ -1079,18 +1051,13 @@ in
         f"junk TSV: expected {sid_a!r} for window {wid_a}, got {id_a_junk!r}"
     )
 
-    # --- 6f: race-window guards. The SessionStart hook can fire after
-    # the periodic kitty-session-save tick that captured the pane, so a
-    # snapshot can land with one same-cwd claude pane enriched and a
-    # sibling un-enriched. Without the guards, that snapshot would
-    # collapse both panes onto the enriched sibling's sid on next
-    # restore (un-enriched pane falls back to latest-by-mtime → finds
-    # sibling's freshly-touched jsonl).
+    # --- 6f: race-window guards. The SessionStart hook can fire after the
+    # save tick that captured the pane, so a snapshot can hold one same-cwd
+    # pane enriched and its sibling not, and restore would collapse both
+    # onto the enriched sid.
     #
-    # 6f-1: enricher exits 2 on collision-risk (multiple same-cwd
-    # claude panes with at least one un-enriched). The save wrapper
-    # treats exit 2 as "preserve prior good snapshot, don't commit
-    # this partial".
+    # 6f-1: the enricher exits 2 on collision risk (same-cwd panes, at
+    # least one un-enriched); the save wrapper then keeps the prior snapshot.
     workstation.succeed(f"rm -f {tsv}")
     workstation.succeed(
         f"su - jonathan -c 'KITTY_WINDOW_ID={wid_a} "
@@ -1162,11 +1129,8 @@ in
         f"both panes enriched: exit 0 expected, got rc={rc_full}"
     )
 
-    # 6f-4: empty CLAUDE_CODE_ENTRYPOINT fails the gate. Before this
-    # fix the bash ''${VAR:-cli} default treated empty-string the same
-    # as unset, so a misconfigured shell launcher injecting an empty
-    # env var would silently write to TSV as if it were the main
-    # interactive session. The bare ''${VAR-cli} default flips that.
+    # 6f-4: an empty CLAUDE_CODE_ENTRYPOINT fails the gate: the hook's
+    # default applies only when the variable is unset, not when it is empty.
     workstation.succeed(f"rm -f {tsv}")
     workstation.succeed(
         f"su - jonathan -c 'KITTY_WINDOW_ID={wid_a} "
@@ -1188,14 +1152,9 @@ in
     )
     workstation.succeed(f"grep -qP '^{wid_a}\\tclaude\\t{sid_a}\\t' {tsv}")
 
-    # 6f-5: restore-side load_panes refuses to collide. Stage a
-    # snapshot.json where two same-cwd claude panes share a cwd but
-    # only one has claude_session_id attached; pre-create both panes'
-    # .jsonl files in the encoded cwd dir, with the enriched pane's
-    # being the FRESHEST. The un-enriched pane's latest-by-mtime
-    # fallback would, without the guard, pick the sibling's sid and
-    # collide. With the guard, it must EITHER pick a different jsonl
-    # OR drop --resume entirely.
+    # 6f-5: restore's load_panes refuses to collide. Two same-cwd panes, only
+    # one enriched, whose .jsonl is the freshest: the un-enriched pane's
+    # latest-by-mtime fallback must pick a different jsonl or drop --resume.
     restore_cwd = "/tmp/restore-test"
     encoded = restore_cwd.replace("/", "-")
     proj = f"/home/jonathan/.claude/projects/{encoded}"
@@ -1236,13 +1195,12 @@ in
     print("[diag phase6f-5] resolved panes:\n" + dump)
     resolved = json.loads(dump)
     assert len(resolved) == 2, f"expected 2 panes, got {len(resolved)}"
-    # Pane 1: enriched, must resume sid_p1.
     cmd1 = resolved[0]["cmd"]
     assert cmd1[:3] == ["/usr/bin/claude", "--resume", sid_p1], (
         f"enriched pane: expected --resume {sid_p1!r}, got {cmd1!r}"
     )
     # Pane 2: un-enriched, latest-by-mtime would pick sid_p1
-    # (touch'd to 2030); the collision guard must NOT let it.
+    # (touch'd to 2030); the collision guard must not let it.
     cmd2 = resolved[1]["cmd"]
     if cmd2[1:2] == ["--resume"]:
         resumed_sid = cmd2[2]
@@ -1261,10 +1219,9 @@ in
             f"un-enriched pane has unexpected cmd: {cmd2!r}"
         )
 
-    # 6f-6: when EVERY jsonl in proj_dir is claimed by enriched
-    # siblings, un-enriched fallback must drop --resume rather than
-    # wrong-collide. Remove the spare sid_p2 jsonl so the only option
-    # collides; load_panes must return cmd unchanged for pane 2.
+    # 6f-6: when every jsonl in proj_dir is claimed by enriched siblings,
+    # the un-enriched fallback drops --resume. Remove the spare sid_p2
+    # jsonl so the only option collides.
     workstation.succeed(f"su - jonathan -c 'rm -f {proj}/{sid_p2}.jsonl'")
     dump_no_spare = workstation.succeed(
         "su - jonathan -c 'kitty-restore-session --dump-panes'"
@@ -1275,12 +1232,9 @@ in
         f"all-claimed fallback should drop --resume; got {cmd2_no_spare!r}"
     )
 
-    # 6f-7: restore side of the zombie pane (see 6b-2). snapshot.json
-    # holds a window whose foreground is the orphaned MCP server but
-    # whose cmdline + claude_session_id both say claude. load_panes
-    # must resolve it to `claude --resume <sid>` and must NOT relaunch
-    # the orphan — relaunching it is exactly what dropped two of the
-    # user's four sessions on 2026-08-25.
+    # 6f-7: restore side of the zombie pane (6b-2). The foreground is the
+    # orphaned MCP server, but cmdline and claude_session_id say claude:
+    # load_panes must resolve `claude --resume <sid>`, never the orphan.
     zsid = "33333333-3333-3333-3333-333333333333"
     workstation.succeed(f"su - jonathan -c 'touch {proj}/{zsid}.jsonl'")
     snap_zombie = json.dumps([{
@@ -1304,11 +1258,8 @@ in
         "su - jonathan -c 'kitty-restore-session --dump-panes'"
     ))
     cmd_z = resolved_zombie[0]["cmd"]
-    # Compared on the first three elements: every restore now carries the
-    # notice as a trailing positional prompt, so exact equality would be
-    # asserting the absence of a feature. What this arm is about is WHICH
-    # sid got resolved, and that a dead claude did not become a relaunch
-    # of the orphaned MCP server.
+    # First three elements only: every restore appends the notice as a
+    # trailing positional prompt. What matters is which sid was resolved.
     assert cmd_z[:3] == ["/home/jonathan/.local/bin/claude", "--resume",
                          zsid], (
         f"zombie pane restored as {cmd_z!r}; expected claude --resume "
@@ -1317,8 +1268,8 @@ in
 
     # 6f-8: kitty reports foreground_processes in pid order, so once a
     # pane has MCP-server children `claude` sits at index 0 only by
-    # luck — and not at all once claude itself dies. A claude entry
-    # ANYWHERE in the list must win, over both index 0 and the window
+    # luck, and not at all once claude itself dies. A claude entry
+    # anywhere in the list must win, over both index 0 and the window
     # cmdline.
     osid = "44444444-4444-4444-4444-444444444444"
     workstation.succeed(f"su - jonathan -c 'touch {proj}/{osid}.jsonl'")
@@ -1345,29 +1296,23 @@ in
         "su - jonathan -c 'kitty-restore-session --dump-panes'"
     ))
     cmd_o = resolved_order[0]["cmd"]
-    # First three elements only — see the note on the zombie arm above.
+    # First three elements only, as in 6f-7.
     assert cmd_o[:3] == ["/home/jonathan/.local/bin/claude", "--resume",
                          osid], (
         f"claude at a non-zero foreground index was missed; got {cmd_o!r}"
     )
 
-    # --- 6g: Layer C — pane-sessions.tsv wipe on kitty wrapper
-    # first-launch. The wrapper at home/kitty.nix's kittyWithSession
-    # wipes the TSV when no kitty sockets exist (cross-instance wid
-    # collision defense). Behaviourally replicates the wrapper's
-    # exact wipe condition here: stale TSV present, no kitty sockets
-    # in /tmp/kitty.sock-* → TSV gone after the snippet runs. If the
-    # wrapper diverges from this shape, this test will pass while the
-    # real wrapper breaks; keep them in sync (see kittyWithSession
-    # postBuild in home/kitty.nix).
+    # --- 6g: kittyWithSession (home/kitty.nix) wipes the TSV when no kitty
+    # sockets exist, since window ids collide across instances. This
+    # replicates the wrapper's wipe condition: keep it in sync with that
+    # postBuild, or the wrapper can break while this passes.
     workstation.succeed(
         f"su - jonathan -c \""
         f"printf '7\\t{sid_a}\\t/some/old/cwd\\t0\\n8\\t{sid_b}\\t/other\\t0\\n'"
         f" > {tsv}\""
     )
     workstation.succeed(f"test -s {tsv}")
-    # Write the wrapper's wipe snippet to a script so the test invokes
-    # the same shell logic without nested-quote escaping hell.
+    # The wipe snippet as a script, to avoid nested-quote escaping.
     wipe_script = (
         "#!/usr/bin/env bash\n"
         "shopt -s nullglob\n"
@@ -1385,16 +1330,14 @@ in
     workstation.succeed("su - jonathan -c '/tmp/wipe.sh'")
     workstation.fail(f"test -f {tsv}")
 
-    # 6g-2: a unix socket file present → wipe MUST NOT fire (defends
-    # against blast-radius: a live kitty whose @ ls transiently
-    # failed would otherwise get its TSV nuked underfoot).
+    # 6g-2: a unix socket present means the wipe must not fire: a live kitty
+    # whose @ ls failed transiently would lose its TSV.
     workstation.succeed(
         f"su - jonathan -c 'KITTY_WINDOW_ID={wid_a} "
         "claude-kitty-pane-record < /tmp/hook-a.json'"
     )
     workstation.succeed(f"test -s {tsv}")
-    # Synchronously create a unix-socket file at /tmp/kitty.sock-fake.
-    # bind() creates the inode; the file persists after python exits.
+    # bind() leaves the socket file behind after python exits.
     workstation.succeed(
         "rm -f /tmp/kitty.sock-fake && "
         "python3 -c 'import socket; "
@@ -1404,15 +1347,11 @@ in
     workstation.succeed("test -S /tmp/kitty.sock-fake")
     workstation.succeed("su - jonathan -c '/tmp/wipe.sh'")
     workstation.succeed(f"test -s {tsv}")
-    # Cleanup the fixture socket.
     workstation.succeed("rm -f /tmp/kitty.sock-fake")
 
-    # --- 6h: Layer B — kitty-session-save preserves prior good
-    # snapshot.json when kitty-session-enrich exits 2. Inline-replicate
-    # the save wrapper's enrich/mv/preserve flow; if the wrapper
-    # diverges from this shape, this test will silently pass while
-    # the real wrapper breaks. Keep in sync with kittySessionSave in
-    # home/kitty.nix.
+    # --- 6h: kitty-session-save keeps the prior snapshot.json when
+    # kitty-session-enrich exits 2. Replicates the save wrapper's flow; keep
+    # it in sync with kittySessionSave in home/kitty.nix.
     workstation.succeed(f"rm -f {tsv}")
     workstation.succeed(
         f"su - jonathan -c 'KITTY_WINDOW_ID={wid_a} "
@@ -1466,7 +1405,6 @@ in
         f"enricher should have exited 2 for the staged collision-risk "
         f"input; got: {out!r}"
     )
-    # snapshot.json bytes must be unchanged.
     sha_after = workstation.succeed(
         f"sha256sum {cache}/snapshot.json | cut -d\" \" -f1"
     ).strip()
@@ -1474,11 +1412,10 @@ in
         f"snapshot.json was overwritten despite rc=2 collision-risk; "
         f"sha_before={sha_before!r} sha_after={sha_after!r}"
     )
-    # Tmp must have been removed.
     workstation.fail(f"test -f {cache}/snapshot.json.tmp")
 
     # 6h-2: when collision-risk clears (TSV gains the missing row),
-    # the next save MUST overwrite the snapshot.
+    # the next save must overwrite the snapshot.
     workstation.succeed(
         f"su - jonathan -c 'KITTY_WINDOW_ID={wid_b} "
         "claude-kitty-pane-record < /tmp/hook-b.json'"
@@ -1492,10 +1429,8 @@ in
         "still bytes-equal to GOOD-1 fixture"
     )
 
-    # --- 6i: concurrent SessionStart hooks (N panes start in rapid
-    # succession). flock + atomic mv must yield exactly N rows, no
-    # corruption, no duplicates. Stress: 20 parallel writes, distinct
-    # window ids + sids.
+    # --- 6i: 20 SessionStart hooks at once: flock + atomic mv must yield
+    # exactly one well-formed row each, no duplicates.
     workstation.succeed(f"rm -f {tsv}")
     parallel_n = 20
     for i in range(parallel_n):
@@ -1504,7 +1439,6 @@ in
             f"/tmp/hook-par-{i}.json",
             f'{{"session_id":"{sid}","cwd":"/tmp/par-{i}"}}',
         )
-    # Spawn all N concurrently as jonathan; wait for all to finish.
     par_cmd = "su - jonathan -c '" + " ".join(
         f"KITTY_WINDOW_ID={200 + i} "
         f"claude-kitty-pane-record < /tmp/hook-par-{i}.json &"
@@ -1531,7 +1465,6 @@ in
         f"concurrent hooks corrupted TSV: {bad} malformed row(s); "
         f"see TSV at {tsv}"
     )
-    # Every wid must appear exactly once (no duplicates).
     dup_wids = workstation.succeed(
         f"awk -F'\\t' '{{print $1}}' {tsv} | sort | uniq -d | wc -l"
     ).strip()
@@ -1541,33 +1474,12 @@ in
     )
 
     # ── restore notice (home/kitty.nix) ───────────────────────────────
-    #
-    # A restored pane resumes a conversation whose PROCESSES are gone.
-    # Background subagents die with the parent; their file edits usually
-    # do not. The probe reads each subagent transcript this session
-    # spawned and reports the ones with no completion record, so the
-    # resumed session does not go on believing an agent is still running
-    # and does not re-dispatch work that is already staged on disk.
-    #
-    # The notice fires on EVERY restore, so the arms below assert on its
-    # CONTENT rather than on its presence. "Silent" is not a valid
-    # outcome any more; the discriminating question is whether an agent
-    # is named and whether the files listed under it are its own.
-    #
-    # Attribution comes from each agent's own tool_use records, not from
-    # a git diff — a diff shows that a file changed, never who changed
-    # it, and the whole point is to separate an orphan's unowned work
-    # from the main session's.
-    #
-    # Completion is decided by a RECORDED TERMINAL VALUE, not a
-    # timestamp: mtime-threshold recovery is defeated by clock movement
-    # in both directions, and a stop_reason already written to the
-    # transcript cannot move. The assertions below therefore never plant
-    # or compare mtimes.
-    #
-    # The deployed script carries an `if __name__ == "__main__"` guard,
-    # so the lane imports the REAL installed binary and calls the real
-    # function rather than reimplementing the rule and testing a copy.
+    # Background subagents die with the parent; their file edits usually do
+    # not. The notice names each subagent of the session with no completion
+    # record, and fires on every restore, so the arms assert on its content.
+    # Attribution comes from each agent's own tool_use records, completion
+    # from a recorded stop_reason, never an mtime. The installed binary is
+    # imported, not reimplemented.
     krs = workstation.succeed(
         "su - jonathan -c 'command -v kitty-restore-session'"
     ).strip()
@@ -1624,11 +1536,9 @@ in
     # end_turn is the only shape that means "this agent finished".
     _plant(clean_sid, "cleanone", "end_turn")
     _plant(clean_sid, "cleantwo", "end_turn")
-    # Named "sibclean" rather than "finished": the notice's own prose
-    # contains the word finished ("may have finished or failed", about
-    # detached units), so a substring assertion on that name would match
-    # boilerplate instead of a reported agent and pass for the wrong
-    # reason. Fixture names here must not be words the notice can say.
+    # Not named "finished": the notice's own prose contains that word, so a
+    # substring assertion would match boilerplate. Fixture names must not be
+    # words the notice can say.
     _plant(orphan_sid, "sibclean", "end_turn",
            edits=["/repo/edited-by-sibclean.txt"])
     _plant(orphan_sid, "diedmidrun", None,
@@ -1637,12 +1547,8 @@ in
 
     def _notice(sid):
         """Call restore_notice() inside the deployed script."""
-        # An explicit SourceFileLoader is required, not optional:
-        # spec_from_file_location() infers the loader from the file
-        # EXTENSION, and the deployed script has none (it is
-        # .../bin/kitty-restore-session), so it returns None and the
-        # import dies on `.loader`. Naming the loader keeps this arm
-        # pointed at the REAL installed binary instead of a .py copy.
+        # An explicit SourceFileLoader: spec_from_file_location() infers the
+        # loader from the file extension, and the installed script has none.
         prog = (
             "import importlib.util as u, sys;"
             "from importlib.machinery import SourceFileLoader as L;"
@@ -1657,7 +1563,7 @@ in
             "su - jonathan -c " + shlex.quote(f"python3 -c {shlex.quote(prog)}")
         ).strip()
 
-    # THE POSITIVE CASE: the orphan is named, the finished sibling is not.
+    # The positive case: the orphan is named, the finished sibling is not.
     got = _notice(orphan_sid)
     assert "diedmidrun" in got, (
         "the restore probe did not report a subagent whose transcript ends "
@@ -1674,10 +1580,8 @@ in
         f"told where to look:\n{got}"
     )
 
-    # ATTRIBUTION. The orphan's own edits are listed under it, and the
-    # finished sibling's edit is not — the probe reads each agent's own
-    # transcript rather than inferring authorship from a git diff, which
-    # cannot say who made a change.
+    # Attribution: the orphan's own edits are listed under it, the finished
+    # sibling's are not.
     for _f in ("edited-by-orphan-one.txt", "edited-by-orphan-two.txt"):
         assert _f in got, (
             f"the notice does not list {_f}, which the orphaned agent "
@@ -1690,11 +1594,9 @@ in
         f"the reader to re-do settled work:\n{got}"
     )
 
-    # THE NEGATIVE CONTROL, and the reason the assertions above are worth
-    # anything: an identical session whose agents all completed must still
-    # produce a notice (it fires on every restore) but must name NO agent.
-    # Without this the probe could report every agent unconditionally and
-    # the positive case would still pass.
+    # The negative control: a session whose agents all completed still gets
+    # a notice but names no agent. Otherwise a probe that reported every
+    # agent would pass the positive case.
     quiet = _notice(clean_sid)
     assert quiet != "NONE", (
         "a restored pane whose subagents all completed got no notice. The "
@@ -1706,12 +1608,9 @@ in
         "the all-completed session's notice does not say that nothing was "
         f"left mid-run, so the reader cannot tell the probe ran:\n{quiet}"
     )
-    # Detached units are the OPPOSITE case to subagents — they survive the
-    # boundary — so the reminder has to appear even when no agent was
-    # orphaned. Asserted on the all-completed session precisely because
-    # that is the arm where a reader would wrongly conclude "nothing to
-    # check". This fact was the sole unique content of the deleted
-    # SessionStart resume-notice hook.
+    # Detached units survive the boundary, unlike subagents, so the reminder
+    # appears even when no agent was orphaned: the case where a reader would
+    # conclude there is nothing to check.
     assert "systemctl --user list-units" in quiet, (
         "the notice does not mention surviving detached systemd-run units. "
         "Subagents die at this boundary and detached units do not, so a "

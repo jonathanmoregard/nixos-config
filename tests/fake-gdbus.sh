@@ -1,9 +1,8 @@
 #!@bash@/bin/bash
 mode="${FAKE_GDBUS_MODE:-alive}"
 args="$*"
-# A started replacement owns the name, so "unowned" has to be able to
-# become owned -- otherwise a started window manager could never be
-# observed to take over and that assertion could not pass honestly.
+# A started replacement owns the name, so "unowned" must be able to become
+# owned, or a takeover could never be observed.
 took_over() {
   [ -n "${FAKE_TAKEOVER_MARKER:-}" ] && [ -e "$FAKE_TAKEOVER_MARKER" ]
 }

@@ -199,9 +199,6 @@ in
     assert media_keys in ("@as []", "[]", "EMPTY", ""), \
         f"default screenshot media-key not cleared: {media_keys!r}"
 
-    # XDG MIME defaults — magnet links and .torrent files route to qBittorrent.
-    # User-realistic check: `xdg-open magnet:?xt=...` resolves via xdg-mime,
-    # which must find both mimeapps.list and the handler's .desktop file.
     magnet_default = workstation.succeed(
         "su - jonathan -c 'xdg-mime query default x-scheme-handler/magnet'"
     ).strip()
@@ -220,22 +217,12 @@ in
         assert video_default == "vlc.desktop", \
             f"xdg-mime resolves {mime} to {video_default!r}, expected vlc.desktop"
 
-    # LightDM display-setup-script — silences the X11 bell so arrow
-    # keys at the password field don't "twoink". Greeter user is
-    # `lightdm`, separate from jonathan's user-session dconf, so the
-    # silencing has to happen at the X-server level. Hook is
-    # `display-setup-script` (runs on every X start) rather than
-    # `greeter-setup-script` (skipped on autologin path).
-    #
-    # Empirical: with autologin enabled (test scaffolding mirrors
-    # feature-vm), display-setup-script runs and the X server reports
-    # bell volume 0. Confirms the hook fires on the autologin path —
-    # the failure mode that greeter-setup-script had.
-    #
-    # Sync barrier: `wait_for_x` only confirms the X socket is up; it
-    # does not wait for display-setup-script to finish. The script
-    # touches /run/x11-bell-silenced after xset, so this gives a
-    # deterministic post-condition to wait on (no retry loop, no race).
+    # LightDM's display-setup-script silences the X11 bell (arrow keys at the
+    # password field). The greeter runs as lightdm, outside jonathan's dconf,
+    # so this happens at the X-server level, and in display-setup-script,
+    # which runs on every X start, not greeter-setup-script, which autologin
+    # skips. wait_for_x does not wait for the script; it touches
+    # /run/x11-bell-silenced after xset.
     workstation.wait_for_x()
     workstation.wait_for_file("/run/x11-bell-silenced")
     bell_q = workstation.succeed(
@@ -256,11 +243,8 @@ in
         timeout=120,
     )
 
-    # notification-log (home/notification-log.nix): every Notify call on the
-    # session bus is appended to ~/.local/state/notification-log/
-    # notifications.jsonl and shown by `notifications`, while Cinnamon keeps
-    # delivering it. Runs before the cinnamon-rescue block, which ends the
-    # session's notification daemon.
+    # notification-log (home/notification-log.nix) runs before the
+    # cinnamon-rescue block, which ends the notification daemon.
     import json as nl_json
     from datetime import datetime, timedelta, timezone
 
@@ -339,7 +323,7 @@ in
         "| grep -q e2e-body"
     )
 
-    # Monitor only: the daemon that owns the name is not in our unit.
+    # Monitor only: the daemon that owns the name is not in this unit.
     owner = workstation.succeed(
         f"su - jonathan -c '{nl_env}; gdbus call --session --dest org.freedesktop.DBus "
         "--object-path /org/freedesktop/DBus --method "
@@ -350,7 +334,6 @@ in
     assert "notification-log" not in workstation.succeed(f"cat /proc/{owner}/cgroup"), \
         "notification-log claimed org.freedesktop.Notifications"
 
-    # The CLI, as a user would run it.
     rc, out = nl_as_j("notifications")
     print(f"[diag] notifications rc={rc}:\n{out}")
     assert rc == 0, out
@@ -368,7 +351,7 @@ in
     rc, out = nl_as_j("notifications --json --since 2089-01-01")
     assert rc == 0 and "e2e-summary" not in out, f"--since in the future kept it:\n{out}"
 
-    # An empty log must say so AND say whether capture is running, so "no
+    # An empty log must say so and say whether capture is running, so "no
     # notifications" can never read as "capture is down", or the reverse.
     workstation.succeed("install -d -o jonathan -m 700 /tmp/nl-empty")
     rc, out = nl_as_j("XDG_STATE_HOME=/tmp/nl-empty notifications")
@@ -452,12 +435,9 @@ in
         f"trim kept the wrong end: {trimmed_summaries[0]} .. {trimmed_summaries[-1]}"
 
     # cinnamon-rescue (home/cinnamon-watchdog.nix): recover a wedged Cinnamon
-    # main loop without a reboot.
-    #
-    # The probe reads a property off Cinnamon's own interface instead of
-    # calling Peer.Ping, because GDBus answers Peer.Ping from its worker
-    # thread — a Cinnamon that has stopped dispatching still replies to it.
-    # fake-gdbus rejects Peer.Ping outright so that regression fails here.
+    # main loop without a reboot. The probe reads a property off Cinnamon's
+    # own interface, since GDBus answers Peer.Ping from its worker thread
+    # even when the main loop has stopped.
     rstate = "/tmp/rescue-reports"
     rcount = "/tmp/rescue-counters"
     rlog = "/tmp/rescue-restarts"
@@ -529,10 +509,9 @@ in
             f"install -o jonathan -m 644 /dev/null {rsctl}"
         )
 
-    # Starts a process that stands in for a wedged Cinnamon, so os.kill has a
-    # real target whose death the test can observe. Waits for argv[0] to carry
-    # the name, which is both what the guard matches on and proof the exec
-    # landed before the escalation reads /proc.
+    # A stand-in for a wedged Cinnamon, so os.kill has a real target. Waits
+    # until argv[0] carries the name the guard matches, which also proves the
+    # exec landed before the escalation reads /proc.
     def start_victim(name, trapped):
         pid = int(workstation.succeed(
             "su - jonathan -c "
@@ -550,7 +529,6 @@ in
 
     # A killed orphan can sit as a zombie until init reaps it, and
     # /proc/<pid> still exists for a zombie, so "gone" has to accept Z.
-    # Times out loudly if the escalation never ended the process.
     def wait_until_gone(pid):
         workstation.wait_until_succeeds(
             f"! test -e /proc/{pid}/status "
@@ -558,17 +536,15 @@ in
             timeout=30,
         )
 
-    # The real probe, against the live Cinnamon in this session. The fakes
-    # below prove the branching; this proves the probe itself is pointed at
-    # something that answers.
+    # The real probe against the live Cinnamon: the fakes below prove the
+    # branching, this proves the probe is aimed at something that answers.
     workstation.succeed(
         "su - jonathan -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u); "
         "systemctl --user is-active cinnamon-watchdog.timer'"
     )
-    # Cinnamon's shell may take a while to claim org.Cinnamon here, so wait
-    # for it, then assert the discriminating property: a session that is NOT
-    # wedged must never read as hung, which is the misreport that would make
-    # the watchdog replace a healthy window manager.
+    # Wait for Cinnamon to claim org.Cinnamon, then assert that a session
+    # that is not wedged never reads as hung, which would make the watchdog
+    # replace a healthy window manager.
     def live_probe():
         return workstation.execute(
             "su - jonathan -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u) "
@@ -583,9 +559,9 @@ in
         workstation.sleep(5)
         live = live_probe()
     print(f"[diag] live cinnamon-rescue probe: {live} (0 alive, 1 hung, 2 absent)")
-    # == 0, not "in (0, 2)": accepting "absent" let this pass in a session
-    # where Cinnamon never claimed the bus name, which is the one state that
-    # makes every real-probe assertion below vacuous.
+    # == 0, not "in (0, 2)": accepting absent would pass in a session where
+    # Cinnamon never claimed the name, which makes every real-probe assertion
+    # below vacuous.
     assert live == 0, \
         f"the real probe did not read a healthy session as alive (rc={live})"
 
@@ -608,7 +584,7 @@ in
     assert restarts() == 0, "watchdog fired before 3 consecutive failed probes"
 
     # Threshold reached: recover, and leave a report carrying the real pid,
-    # the probe actually used, and a real thread state — so a capture that
+    # the probe actually used, and a real thread state, so a capture that
     # quietly stopped reading /proc fails here instead of passing on labels.
     out = rescue_ok("check", mode="hung", takes_over=True)
     assert restarts() == 1, "watchdog did not restart Cinnamon at the threshold"
@@ -666,14 +642,11 @@ in
 
     # `cinnamon --replace` blocks in XWindowEvent until the outgoing window
     # manager destroys its selection window (muffin 6.6.3
-    # take_manager_selection: "We sort of block infinitely here"). A wedged
-    # main loop never gets there, so a launch that is merely queued must not
-    # be reported as a recovery, and the hung process has to be ended for the
-    # waiting replacement to proceed. takes_over stays False throughout:
-    # that is what models the blocked replacement.
-    #
-    # A process that ignores SIGTERM proves both rungs of the ladder are
-    # real — it can only die of SIGKILL.
+    # take_manager_selection). A wedged main loop never does, so a merely
+    # queued launch must not count as a recovery, and the hung process must be
+    # ended for the replacement to proceed; takes_over stays False to model
+    # that. A process that ignores SIGTERM can only die of SIGKILL, which
+    # proves both rungs.
     reset_rescue()
     victim = start_victim("cinnamon-kill-victim", trapped=True)
     out = rescue_fails("now", mode="hung", pid=victim)
@@ -694,8 +667,8 @@ in
     assert "SIGKILL" not in out, \
         f"escalated to SIGKILL against a process that honoured SIGTERM:\n{out}"
 
-    # The guard that makes escalation safe. The pid comes from the broker, so
-    # a stale or recycled one must never be signalled — here it is PID 1, and
+    # The guard that makes escalation safe: the pid comes from the broker, so
+    # a stale or recycled one must never be signalled. Here it is PID 1, and
     # the VM surviving this assertion is itself the evidence.
     reset_rescue()
     out = rescue_fails("now", mode="hung", pid=1)
@@ -703,15 +676,10 @@ in
         f"escalation did not refuse a pid that is not Cinnamon:\n{out}"
     assert alive_pid(1), "escalation signalled PID 1"
 
-    # A pid whose process has gone is reported as exited and the ladder stops
-    # there, rather than escalating at a number the kernel is free to hand to
-    # somebody else.
-    #
-    # The start-time half of the identity guard is NOT covered here. It only
-    # bites when a pid is reaped and reissued between the diagnosis and a
-    # signal, and staging that needs CAP_SYS_ADMIN to write ns_last_pid from
-    # inside the rescue's own timing window. It is defence in depth whose
-    # removal this lane would not catch.
+    # A pid whose process has gone is reported as exited and the ladder stops,
+    # rather than signalling a number the kernel may reissue. The start-time
+    # half of the identity guard is not covered: staging a reissued pid needs
+    # CAP_SYS_ADMIN to write ns_last_pid.
     reset_rescue()
     ghost = start_victim("cinnamon-ghost-victim", trapped=False)
     workstation.succeed(f"kill -9 {ghost}")
@@ -756,10 +724,9 @@ in
     assert restarts() == 0, \
         "watchdog started a window manager in a session that has no Cinnamon"
 
-    # And the stranded-session retries are bounded. Linger keeps this timer
+    # And the stranded-session retries are bounded: linger keeps this timer
     # and its runtime dir alive after a logout, so an unbounded retry would
-    # start a Cinnamon with no display every cooldown for as long as the
-    # machine stays up. After the limit it concludes the session is gone.
+    # start a Cinnamon with no display every cooldown.
     reset_rescue()
     doomed = start_victim("cinnamon-doomed-victim", trapped=True)
     rescue_fails("now", mode="hung", pid=doomed)
@@ -782,22 +749,20 @@ in
     assert restarts() == before, \
         "watchdog kept starting Cinnamon after giving the session up"
 
-    # A rescued Cinnamon has nothing supervising it. cinnamon-launcher reads
-    # our kill as a crash, and both answers to the dialog it then puts up end
-    # the launcher, so when that Cinnamon later crashes outright no fallback
-    # is left -- and reading the unowned name as "no Cinnamon here" would
-    # leave the session without a window manager for the rest of it.
+    # A rescued Cinnamon has nothing supervising it: cinnamon-launcher reads
+    # the kill as a crash, and both answers to its dialog end the launcher.
+    # Reading a later unowned name as "no Cinnamon here" would leave the
+    # session without a window manager.
     reset_rescue()
     rescue_ok("check", mode="hung", threshold=1, takes_over=True)
-    # The healthy tick is the whole point of this block: it clears the record
-    # of our own kill, which is what made a crash afterwards read as a session
-    # that never had a Cinnamon at all.
+    # The healthy tick clears the record of the rescue's own kill, without
+    # which a later crash reads as a session that never had a Cinnamon.
     rescue_ok("check", mode="alive")
     assert workstation.succeed(f"cat {rcount}/ended-cinnamon").strip() == "0", (
         "the healthy tick left the record of our own kill in place, so the "
         "crash below would be covered by that record and prove nothing"
     )
-    # The crash: the Cinnamon we started stops owning the name.
+    # The crash: the started Cinnamon stops owning the name.
     workstation.succeed(f"rm -f {rmark}")
     before = restarts()
     workstation.succeed(
@@ -830,11 +795,10 @@ in
     # blocking stop would spend the unit's whole start timeout waiting.
     assert "--no-block" in stops, \
         f"the stop would block on the stuck replacement:\n{stops}"
-    # Every launch has to name the binary the wedged session was running,
-    # including the stranded start -- which runs after escalation ended that
-    # pid, so reading /proc for it there falls back to the newest system
-    # Cinnamon, or, once the kernel has reissued the number, hands --replace
-    # some unrelated process's binary.
+    # Every launch names the binary the wedged session ran, including the
+    # stranded start, which runs after escalation ended that pid: /proc would
+    # then give the newest system Cinnamon or, once the pid is reissued, some
+    # unrelated binary.
     launches = [ln for ln in launched.splitlines() if ln.strip()]
     assert len(launches) == 2, \
         f"expected a replacement and a stranded start, got {len(launches)}:\n{launched}"
@@ -842,14 +806,13 @@ in
         assert stale_exe in line, \
             f"a launch did not name the wedged session's binary {stale_exe}:\n{line}"
 
-    # Runs last: it takes ~40 s, and the X-bell check above samples server
-    # state at one instant, so running this first shifted that sample past
-    # the Cinnamon session's own bell setup.
+    # Keep after the X-bell check: run before it, this ~40 s block delays that
+    # one-instant sample until after the session's own bell setup.
     # lid-guard (home/lid-guard.nix): the lid suspends unless a Claude/Codex
-    # pane has work in flight. A fake `claude` (comm == "claude", so it is
-    # the agent ancestor agent-activity looks for) pipes real hook JSON into
-    # `agent-activity mark` the way the settings.json hook does, then stays
-    # alive for $2 seconds. Asserted on the dconf keys csd-power reads.
+    # pane has work in flight. A fake `claude` (comm "claude", the ancestor
+    # agent-activity looks for) pipes real hook JSON into
+    # `agent-activity mark` as the settings.json hook does. Asserted on the
+    # dconf keys csd-power reads.
     def as_j(cmd):
         return workstation.succeed(
             "su - jonathan -c 'export XDG_RUNTIME_DIR=/run/user/$(id -u) "
@@ -889,7 +852,6 @@ in
     as_j("systemctl --user is-active lid-guard.timer")
     expect_lid("suspend", "default with no agent activity")
 
-    # Open turn → stays awake; Stop (control back to user) → suspends.
     hook("UserPromptSubmit", "s1")
     expect_lid("nothing", "UserPromptSubmit opens a turn")
     hook("Stop", "s1")
@@ -928,14 +890,12 @@ in
     hook("SubagentStop", "s1", ', "agent_id": "a1"')
     expect_lid("suspend", "subagent finished, no turn open")
 
-    # Crashed pane: the marker's agent pid dies → reaped on reconcile.
     hook("UserPromptSubmit", "s2", alive=5)
     expect_lid("nothing", "short-lived agent's turn")
     workstation.sleep(6)
     as_j("agent-activity reconcile")
     expect_lid("suspend", "dead agent pid must not pin the lid")
 
-    # SessionEnd clears everything for that session.
     hook("UserPromptSubmit", "s3")
     hook("SubagentStart", "s3", ', "agent_id": "a2"')
     hook("SessionEnd", "s3")
@@ -960,14 +920,11 @@ in
     out = as_j("echo not-json | agent-activity mark; echo rc=$?")
     assert out.strip() == "rc=0", f"mark on garbage printed or failed: {out!r}"
 
-    # Tooltip text is untrusted: CopyQ publishes the clipboard on line 2 of
-    # its tray tooltip, so an empty clipboard ("<EMPTY>") or a copied '&'
-    # reaches Pango as invalid markup. Clutter keeps the literal text either
-    # way, so what it renders cannot tell a fixed Cinnamon from a broken one
-    # — the absence of the warning is the only observable difference, and it
-    # is also the damage (92 of them in the host journal over five weeks).
-    # The valid-markup case is asserted alongside so that a "fix" which
-    # escapes unconditionally, throwing away real formatting, fails too.
+    # Tooltip text is untrusted: CopyQ puts the clipboard on line 2 of its tray
+    # tooltip, so an empty clipboard ("<EMPTY>") or a copied '&' reaches Pango
+    # as invalid markup. Clutter renders the literal text either way, so the
+    # missing warning is the only observable difference. Valid markup is
+    # asserted too, so a fix that escapes unconditionally fails.
     def markup_failures():
         return int(workstation.succeed(
             "journalctl -b 0 --no-pager | "
@@ -1015,18 +972,13 @@ in
         f"(before={before} after={after}, expected {before + 1})"
     )
 
-    # The live fault, end to end, with no fakes anywhere in the path: wedge
-    # the real Cinnamon's main loop the way the 2026-11-07 hang did, then
-    # recover it with the real `cinnamon --replace`.
-    #
-    # This is the assertion the fakes cannot make. muffin blocks in
+    # The live fault end to end, no fakes: wedge the real Cinnamon's main loop
+    # and recover it with the real `cinnamon --replace`. muffin blocks in
     # XWindowEvent until the outgoing window manager destroys its selection
-    # window, and a main loop spinning in JS never will -- it will not even
-    # act on SIGTERM, because GLib's handler defers to that same loop. So
-    # the handover completes only because the escalation reaches SIGKILL.
-    #
-    # Runs last: it ends the session's window manager, which nothing after
-    # it could rely on.
+    # window, and a main loop spinning in JS never will, nor act on SIGTERM,
+    # since GLib's handler defers to that loop: the handover completes only
+    # because escalation reaches SIGKILL. Runs last: it ends the session's
+    # window manager.
     rescue_env = (
         "export XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus"
@@ -1071,10 +1023,9 @@ in
         f"cinnamon-session pid {session_pid}"
     )
 
-    # Eval runs the script on Cinnamon's main loop, so an endless loop there
-    # is the real fault rather than a simulation of it. The reply never
-    # comes, so the client is given a short --timeout and abandoned; the loop
-    # it started keeps spinning inside Cinnamon regardless.
+    # Eval runs the script on Cinnamon's main loop, so an endless loop there is
+    # the real fault. The reply never comes, so the client gets a short
+    # --timeout and is abandoned while the loop keeps spinning.
     rc_eval, eval_out = workstation.execute(
         f"su - jonathan -c '{rescue_env}; "
         "timeout 30 gdbus call --session --timeout 3 --dest org.Cinnamon "
@@ -1099,9 +1050,8 @@ in
         f"probes={probes}"
     )
 
-    # No deadline overrides: this runs the production takeover deadline and
-    # both escalation graces, so the shipped numbers are the ones proven to
-    # fit a real handover rather than numbers no test ever exercised.
+    # No deadline overrides: the shipped takeover deadline and escalation
+    # graces are the ones proven to fit a real handover.
     rc, out = workstation.execute(
         f"su - jonathan -c '{rescue_env} "
         f"CINNAMON_RESCUE_STATE_DIR={rstate} CINNAMON_RESCUE_COUNTER_DIR={rcount}; "
@@ -1136,17 +1086,11 @@ in
     ), "cinnamon-session kept the bus name but stopped answering"
 
     # The launcher reads a signal death as a crash and takes its fallback
-    # branch unconditionally: fork, metacity --replace, then confirm_restart()
-    # puts up a keep-above "Cinnamon just crashed" dialog. Recorded rather than
-    # asserted absent: the dialog cannot be avoided by a kill-based rescue on
-    # 6.6.9, because the launcher only treats a signal death as its own when
-    # self.killed is set, and that happens only in its memory monitor.
-    #
-    # Counted from the forked child's traceback rather than the launcher's own
-    # prints: the launcher block-buffers stdout and flushes it only when it
-    # exits, so its "Launching for fallback session: nm-applet" reaches the
-    # journal minutes late. That buffering, not a missing helper, is why an
-    # earlier version of this diagnostic read 0 with the branch taken.
+    # branch: fork, metacity --replace, then a keep-above "Cinnamon just
+    # crashed" dialog. Recorded, not asserted absent: on cinnamon 6.6.9 the
+    # launcher treats a signal death as its own only when self.killed is set,
+    # which only its memory monitor does. Counted from the forked child's
+    # traceback, because the launcher block-buffers stdout until it exits.
     print("[diag] launcher took its crash-fallback branch: " + workstation.succeed(
         "journalctl -b 0 --no-pager | grep -c 'os.execvp(FALLBACK_COMMAND' || true"
     ).strip())
@@ -1165,13 +1109,11 @@ in
     )[0] == 0, "the replacement does not answer its own main loop"
     print(f"[diag] live Cinnamon recovered: pid {wedged_pid} -> {recovered_pid}")
 
-    # Answering that dialog. Its No button and its window close reach the same
-    # branch -- Gtk.main_quit(), launcher line 199, the only alternative to
-    # YES -- so WM_DELETE_WINDOW is the No click without depending on focus or
-    # on button coordinates GTK does not expose to X. The launcher provides
-    # panel;windowmanager with X-GNOME-AutoRestart=false, so what happens to
-    # the session when it quits decides whether the rescue saved the session
-    # or only postponed losing it to the user's next click.
+    # Answering that dialog: its No button and its window close reach the
+    # same branch, Gtk.main_quit(), so WM_DELETE_WINDOW is the No click
+    # without depending on focus or button coordinates. The launcher provides
+    # panel;windowmanager with X-GNOME-AutoRestart=false, so its quitting
+    # decides whether the rescue saved the session.
     def launcher_pids():
         rc, out = workstation.execute("pgrep -f 'cinnamon-launche[r]' 2>&1")
         return sorted(out.split()) if rc == 0 else []
@@ -1211,11 +1153,9 @@ in
     assert cinnamon_owner_pid() == recovered_pid, \
         "the rescued Cinnamon did not survive the launcher quitting"
 
-    # The gap the rescue itself opens, live. With the launcher gone, nothing
-    # supervises the Cinnamon the rescue left running: a crash from here on is
-    # the watchdog's to catch or nobody's. The healthy tick first, because it
-    # is what makes the next part a crash rather than the aftermath of our own
-    # kill -- it clears the record escalation wrote.
+    # With the launcher gone nothing supervises the rescued Cinnamon: a crash
+    # is the watchdog's to catch or nobody's. The healthy tick first clears the
+    # record escalation wrote, so the kill below reads as a crash.
     rescue_counters = (
         f"CINNAMON_RESCUE_STATE_DIR={rstate} CINNAMON_RESCUE_COUNTER_DIR={rcount}"
     )
@@ -1228,10 +1168,9 @@ in
     )
     workstation.succeed(f"kill -KILL {recovered_pid}")
 
-    # 2 is ABSENT: the session now has no window manager at all, which is the
-    # state the launcher used to cover. Polled by exit code rather than with
-    # wait_until_succeeds, because the driver runs each command under `set -e`,
-    # where a probe exiting non-zero ends the shell before any test of $?.
+    # 2 is absent: no window manager at all. Polled by exit code, not with
+    # wait_until_succeeds: the driver runs each command under `set -e`, where
+    # a probe exiting non-zero ends the shell before any test of $?.
     def probe_state():
         return workstation.execute(
             f"su - jonathan -c '{rescue_env}; cinnamon-rescue probe'"
@@ -1247,10 +1186,8 @@ in
         "the killed Cinnamon still owns org.Cinnamon, so what follows would "
         f"not be the absent-name case this covers: probe={state}"
     )
-    # Only the cooldown is overridden. The production 300s would idle the lane
-    # for five minutes here; the fake-driven block above is where the cooldown
-    # behaviour itself is asserted. Everything else, the cold-start deadline
-    # included, runs at the shipped numbers.
+    # Only the cooldown is overridden (the fake-driven block asserts its
+    # behaviour); the cold-start deadline and the rest run at shipped values.
     t0 = int(workstation.succeed("date +%s").strip())
     rc_crash, crash_out = workstation.execute(
         f"su - jonathan -c '{rescue_env} {rescue_counters} "
