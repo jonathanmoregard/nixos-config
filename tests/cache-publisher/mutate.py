@@ -1,39 +1,17 @@
 #!/usr/bin/env python3
 """Mutation check for the cache-publisher gates. Run by hand, not by CI.
 
-Every mutation below breaks a gate the publisher's security rests on. Each is
-applied to a copy of scripts/cache-publisher.py, the unit suite is run against
-that copy, and the suite MUST fail. A mutation that SURVIVES means the tests no
-longer bite there — the suite can be fully green and still be asserting
-nothing.
-
-That is not hypothetical here. Two tests in this suite were vacuous and passed
-for weeks:
-
-  - test_200_but_private_or_internal_never_pushes reused one sha across both
-    iterations, and `done` drops a later entry for a retired sha, so the
-    `internal` case never ran. Deleting the `visibility == "public"` check —
-    the central security gate of the whole module — kept all 55 tests green.
-  - test_input_cache_not_used_for_final_recheck expressed a flip as
-    ["public", "private"] consumed one element per call, so changing the
-    number of preliminary calls silently re-aimed it at a different call.
-
-Both were found by this script and by nothing else. A passing suite never
-showed either one.
-
-Usage:
+Each mutation breaks a security gate in a copy of scripts/cache-publisher.py;
+the unit suite run against that copy must fail.
 
     python3 -I tests/cache-publisher/mutate.py
 
 Exits 0 only if every mutation was killed; non-zero lists the survivors.
 
-Deliberately NOT wired as a nix check (`flake.nix` checks) even though it runs
-in seconds. Its mutations are exact source strings, so any refactor of the
-lines they quote reports ANCHOR MISSING — correct as a signal, but as a CI gate
-it would fail on unrelated edits to this file. ANCHOR MISSING is counted as a
-survivor on purpose: an anchor that no longer matches is testing nothing, which
-is the same failure as a mutation that lived. When it fires, re-read the moved
-code and update the anchor to the gate's new shape; do not delete the entry.
+Not a nix check: mutations are exact source strings, so a refactor of the lines
+they quote reports ANCHOR MISSING, which in CI would fail unrelated edits.
+ANCHOR MISSING counts as a survivor, since a stale anchor tests nothing: update
+the anchor to the gate's new shape, do not delete the entry.
 """
 import os
 import subprocess
@@ -47,7 +25,7 @@ TEST = os.path.join(HERE, "test_publisher.py")
 
 # name -> (exact source to find, what to replace it with)
 MUTATIONS = {
-    # Gate (a): the one check the entire module exists to perform.
+    # Gate (a): only public repos are published.
     "visibility gate dropped": (
         '        return d.get("private") is False and d.get("visibility") == "public"',
         '        return d.get("private") is False'),

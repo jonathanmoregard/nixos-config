@@ -34,11 +34,9 @@
     dev = workstation.succeed("cat /run/v4l2-relayd-test/device").strip()
     print(f"[diag] loopback device: {dev}")
 
-    # The loopback is created with exclusive caps (-x 1): the capture
-    # side only advertises formats once the producer's v4l2sink has
-    # completed STREAMON (splash preroll). Without this gate v4l2-ctl
-    # exits 0 with "unsupported stream type" WITHOUT streaming and the
-    # frame assertions below would be hollow.
+    # The loopback has exclusive caps (-x 1): capture formats appear only once
+    # the producer's v4l2sink is streaming. Before that, v4l2-ctl exits 0
+    # without streaming and the frame assertions would be hollow.
     workstation.wait_until_succeeds(
         f"v4l2-ctl -d {dev} --list-formats 2>&1 | grep -q YUYV", timeout=60
     )
@@ -46,27 +44,23 @@
     pid_before = workstation.succeed(
         "systemctl show -p MainPID --value v4l2-relayd-test.service"
     ).strip()
-    # Baseline, not assumed 0: a benign restart during early startup
-    # (before the format gate passed) must not false-red the lane. The
-    # assertions below check the DELTA across the consumer sessions.
+    # A baseline, not 0: a restart before the format gate passed must not fail
+    # the lane. The assertions check the delta across consumer sessions.
     restarts_before = workstation.succeed(
         "systemctl show -p NRestarts --value v4l2-relayd-test.service"
     ).strip()
 
-    # Attach a consumer exactly like a browser does: open the capture
-    # side and stream frames. This is what flips the producer from
-    # instant buffer recycling to consumer-paced recycling — and, with
-    # only 2 write buffers, kills it ~2 frames in. 90 frames @30fps =
-    # 3s of sustained streaming, well past the failure point.
-    # timeout(1) bounds the hang when the producer dies mid-stream and
-    # the consumer's DQBUF blocks forever.
+    # Attach a consumer as a browser does, which switches the producer to
+    # consumer-paced recycling; 90 frames at 30 fps is well past the failure
+    # point, about 2 frames in. timeout bounds the hang when the producer dies
+    # and the consumer's DQBUF blocks.
     consumer = workstation.execute(
         f"timeout 30 v4l2-ctl -d {dev} --stream-mmap --stream-count=90 "
         "--stream-to=/dev/null 2>&1"
     )
     print(f"[diag] consumer rc={consumer[0]} out={consumer[1]!r}")
 
-    # Diagnostics BEFORE assertions — once one fails the VM is gone.
+    # Diagnostics before assertions: once one fails the VM is gone.
     print("[diag] relay journal:\n" + workstation.succeed(
         "journalctl -u v4l2-relayd-test.service --no-pager | tail -40"
     ))
@@ -89,10 +83,6 @@
         f"consumer dequeued only {frames}/90 frames — producer starved or died "
         f"mid-stream: {consumer[1]!r}"
     )
-    # 2. The producer must survive the consumer attach — same PID, no
-    #    restarts. Without buffer headroom the relay hits "Internal
-    #    data stream error", exits 0 silently ~2 frames after attach,
-    #    and systemd restart-loops it.
     assert restarts == restarts_before, (
         f"v4l2-relayd-test restarted ({restarts_before} -> {restarts}) during "
         "a consumer attach — v4l2sink buffer-pool starvation (v4l2loopback "
@@ -102,9 +92,8 @@
         f"relay main PID changed {pid_before} -> {pid_after} during consumer attach"
     )
 
-    # 3. Detach/re-attach: a second consumer session must work too
-    #    (Meet rejoin path). Guards against wedges that only appear on
-    #    the second open — prod also died 0.3s after consumer DETACH.
+    # 3. A second consumer session works too (rejoining a call): a wedge can
+    #    appear only on the second open or after a detach.
     consumer2 = workstation.execute(
         f"timeout 30 v4l2-ctl -d {dev} --stream-mmap --stream-count=30 "
         "--stream-to=/dev/null 2>&1"
