@@ -155,18 +155,14 @@ let
         if not os.path.isfile(value):
             failures.append(var + "=" + value + " does not exist in the unit's view")
 
-    # Both spellings must name the same bundle. A unit where they disagree is
-    # a unit where half the process tree (openssl consumers) trusts a
-    # different set of roots than the other half (nixpkgs cacert wrappers).
+    # Both must name the same bundle, or openssl consumers and nixpkgs cacert
+    # wrappers trust different roots.
     if len(paths) == 2 and paths["SSL_CERT_FILE"] != paths["NIX_SSL_CERT_FILE"]:
         failures.append(
             "SSL_CERT_FILE and NIX_SSL_CERT_FILE name different bundles: "
             + paths["SSL_CERT_FILE"] + " vs " + paths["NIX_SSL_CERT_FILE"]
         )
 
-    # The behavioural half: OpenSSL must actually parse the named file into
-    # CA certificates. A path that exists but is empty, truncated, or a
-    # non-PEM blob loads zero roots and fails exactly like no path at all.
     cafile = paths.get("SSL_CERT_FILE")
     if cafile and os.path.isfile(cafile):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -223,20 +219,8 @@ let
     [general]
     verbose = false
 
-    # Pinned off for the same reason home/dcg-fallback.toml pins it: this
-    # file gets planted at the link target and then probed with a denying
-    # payload, which is precisely the invocation that reaches
-    # ensure_hook_registered(). Omitting the key takes dcg's upstream
-    # default of TRUE, so the probe would run with self-heal ARMED and
-    # rewrite ~/.claude/settings.json. The version of this fixture that
-    # omitted it was harmless only because settings.json happened to have
-    # been deleted a few lines earlier in the lane — an ordering accident,
-    # asserted nowhere, that any later edit could undo. The arm that probes
-    # this fixture now plants settings.json first and asserts it comes back
-    # byte-identical, so dropping this line fails the lane instead.
-    #
-    # Not to be confused with dcgSelfHealConfig below, which omits the key
-    # DELIBERATELY and must keep omitting it.
+    # Off, as in home/dcg-fallback.toml: with dcg's default (true) a denying
+    # probe rewrites ~/.claude/settings.json.
     self_heal_hook = false
 
     [packs]
@@ -342,20 +326,16 @@ in
   }];
   testScript = ''
     workstation.wait_for_unit("multi-user.target")
-    # Keep the TUXEDO hardware profile's kernel-parameter and driver-build contract in
-    # this authoritative lane without wrapping the VM derivation in another
-    # symlinkJoin. Determinate Nix parallel evaluation rejects that wrapper's
-    # inherited NixOS option-documentation source context in a fresh store.
+    # Run here, not in a symlinkJoin around the VM: Determinate Nix parallel
+    # evaluation rejects that wrapper's option-documentation context.
     workstation.succeed("test -s ${tuxedoProfileContract}/result")
     workstation.wait_for_unit("home-manager-jonathan.service")
     # systemd --user for jonathan comes up via linger
     workstation.wait_for_unit("default.target", "jonathan")
 
-    # research-agent-mcp must make the final Python process non-dumpable
-    # before it reads any of its twelve agenix secrets. That turns the
-    # process's /proc files into root-owned, same-UID-unreadable files. Its
-    # parent must never receive a secret in its environment. PYTHONPATH puts
-    # the probe ahead of the packaged mcp_server, keeping this offline.
+    # research-agent-mcp makes its final Python process non-dumpable before it
+    # reads a secret, so its /proc files are root-owned. PYTHONPATH puts the
+    # probe ahead of the packaged mcp_server.
     workstation.succeed(
         "cp -r ${researchAgentMcpProbeProject}/. /home/jonathan/Repos/research-agent/ && "
         "chown -R jonathan:users /home/jonathan/Repos/research-agent"
@@ -423,9 +403,8 @@ in
     assert "/run/agenix/openai-api-key" in out, out
     workstation.succeed("chmod 0400 /run/agenix/openai-api-key")
 
-    # Stdin comes from a file rather than a pipe into a nested `sh -c`: the
-    # driver shell runs with `set -u`, and it would expand `$!` itself before
-    # the inner shell ever saw the background job.
+    # Stdin from a file, not a pipe into a nested sh -c: the driver shell runs
+    # with set -u and would expand $! itself.
     workstation.succeed(
         "printf 'stdio-marker\\n' > /tmp/research-agent-mcp-probe.in"
     )
@@ -473,9 +452,8 @@ in
     else:
         assert parent_environ_owner == "root root", parent_environ_owner
 
-    # execve resets dumpability in descendants, so bootstrap also strips all
-    # five secret variables from every Python subprocess environment. The
-    # child can remain dumpable only because there is no secret left to read.
+    # execve resets dumpability in descendants, so bootstrap also strips the
+    # secret variables from every Python subprocess environment.
     workstation.succeed(
         f"runuser -u jonathan -- cat /proc/{child_pid}/environ >/dev/null"
     )
@@ -498,10 +476,9 @@ in
         f"kill {child_pid} {server_pid} {wrapper_pid} 2>/dev/null || true"
     )
 
-    # A seccomp denial makes prctl(2) fail. The bootstrap must report that
-    # security-control failure and stop before importing the server module.
-    # SystemCallErrorNumber turns the denial into an errno return instead of
-    # systemd's default SIGSYS kill, which is the case the code handles.
+    # A seccomp denial makes prctl(2) fail, and bootstrap must stop before
+    # importing the server. SystemCallErrorNumber turns it into an errno instead
+    # of a SIGSYS kill.
     rc, out = workstation.execute(
         "systemd-run --quiet --wait --pipe --collect "
         "--property=Type=exec --property=User=jonathan "
@@ -518,18 +495,16 @@ in
         f"{research_mcp_path} --exit-37 </dev/null 2>&1"
     )
     assert rc == 37, (rc, out)
-    # Deploy-webhook Funnel: this node's tailscale was never `up`'d, so the
-    # unit must skip cleanly (active, not failed) rather than wedge boot.
+    # tailscale is never up here: the Funnel unit must skip, not fail.
     workstation.wait_for_unit("nixos-deploy-funnel.service")
     workstation.succeed(
         "journalctl -b -u nixos-deploy-funnel.service "
         "| grep -q 'skipping funnel'"
     )
 
-    # sudo never caches a password: an agent sharing jonathan's terminal
-    # must not ride a sudo he just typed. Authenticate once, then a
-    # non-interactive sudo from the SAME parent (with no tty, sudo keys its
-    # timestamp on the parent process) must still demand a password.
+    # sudo never caches a password, so an agent in jonathan's terminal cannot
+    # ride one he typed. Without a tty sudo keys its timestamp on the parent, so
+    # both calls share one parent.
     rc, out = workstation.execute(
         "timeout 60 runuser -u jonathan -- bash -c "
         "'echo test | sudo -S -p \"\" true && sudo -n true' </dev/null 2>&1"
@@ -548,32 +523,22 @@ in
     ]
     assert ssh_sock_lines == [], f"sudoers keeps SSH_AUTH_SOCK: {ssh_sock_lines!r}"
 
-    # This lane runs longer than OnBootSec. Keep default network sync from
-    # racing fixture-controlled service invocations near test end.
+    # This lane outlasts OnBootSec; keep the sync timer from racing fixtures.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user stop ai-client-config-codex-sync.timer'"
     )
 
-    # Codex hooks are advisory and fail open on timeout/error, so the managed
-    # native profile is the machine-enforced floor.
-    #
-    # Scope, because the previous wording ("user, project, and CLI settings
-    # cannot widen it") was broader than anything measured: the runs below
-    # exercise `codex sandbox` WITH --include-managed-config. Without that
-    # flag the managed profile does not apply to that subcommand at all —
-    # `-P :danger-full-access` escapes the workspace roots for an unconfined
-    # caller. `codex exec` is enforced unflagged; `codex exec resume` and the
-    # TUI are untested. See modules/nixos/codex-security.nix.
+    # Codex hooks fail open, so the managed profile is the enforced floor. It
+    # applies to codex sandbox only with --include-managed-config; codex exec is
+    # enforced unflagged. See modules/nixos/codex-security.nix.
     codex_requirements = workstation.succeed(
         "cat /etc/codex/requirements.toml"
     )
-    # The profile's roots and protections are proven by the sandbox runs
-    # below; only the hardening keys no run exercises are read back here.
+    # Only keys that no sandbox run below exercises are read back here.
     assert 'allowed_sandbox_modes' not in codex_requirements
     assert 'allow_managed_hooks_only = true' in codex_requirements
 
-    # Exact broad source roots work without prompts.
     workstation.succeed("install -d -o jonathan -g users /home/jonathan/Repos")
     workstation.succeed("install -d -o jonathan -g users /home/jonathan/worktrees")
     workstation.succeed(
@@ -585,20 +550,10 @@ in
         "-C /home/jonathan/worktrees -- touch /home/jonathan/worktrees/profile-write'"
     )
 
-    # Every negative run from here on carries its own control, inside ONE
-    # invocation: a write that must SUCCEED in a managed root, then the
-    # escape that must be REFUSED. A bare `workstation.fail` on a `codex
-    # sandbox` run cannot tell "policy refused the write" from "the command
-    # never ran", and that is not a hypothetical worry in this file: three
-    # runs in the block below passed for exactly that reason until #382,
-    # because they omitted `-P` and died on clap argument validation (exit
-    # 2) before any sandbox or policy decision. A trailing
-    # `test -e <escape>` backstop does not rescue such a run either — a
-    # command that never executed leaves no escape file.
-    #
-    # `expect_absent=False` is for an escape target that legitimately exists
-    # already (a linked worktree's `.git` file). There the proof is the
-    # refusal itself; asserting absence would assert the repo is broken.
+    # Each negative run carries its control: a write that must succeed in a
+    # managed root, then the escape that must be refused. A bare fail cannot
+    # tell a refusal from a command that never ran. expect_absent=False is for
+    # an escape target that already exists (a linked worktree's .git file).
     def codex_sandbox_probe(name, args, cwd, ctl, esc,
                             reason="Read-only file system",
                             expect_absent=True):
@@ -606,13 +561,11 @@ in
             f"su - jonathan -c 'codex sandbox {args} -C {cwd} -- sh -c "
             f"\"touch {ctl}; echo ctl=\\$?; touch {esc} 2>&1; echo esc=\\$?\"'"
         )
-        # Logged so the measured refusal text is visible on a GREEN run too,
-        # not only when an assertion trips.
         print(f"codex_sandbox_probe {name}: {out!r}")
         assert "ctl=0" in out, f"{name}: control write did not run: {out!r}"
         assert "esc=1" in out, f"{name}: escape was not refused: {out!r}"
-        # Pin the reason: an escape blocked by Unix permissions rather than
-        # by the sandbox would prove nothing, since jonathan owns these trees.
+        # Pin the reason: jonathan owns these trees, so a refusal by Unix
+        # permissions would prove nothing.
         assert reason in out, (
             f"{name}: escape refused for an unexpected reason "
             f"(expected {reason!r}): {out!r}"
@@ -621,7 +574,6 @@ in
         if expect_absent:
             workstation.fail(f"test -e {esc}")
 
-    # Home outside the explicit roots stays read-only.
     codex_sandbox_probe(
         "codex-policy-escape",
         "-P repos_dev --include-managed-config",
@@ -630,11 +582,8 @@ in
         "/home/jonathan/codex-policy-escape",
     )
 
-    # :workspace protection covers normal and linked-worktree metadata even
-    # though their source trees live below broad writable roots. Each control
-    # writes a plain file in the SAME tree as the metadata the run then fails
-    # to touch, so a refusal is attributable to metadata protection and not
-    # to the tree being unwritable.
+    # Repo and linked-worktree metadata stay protected under writable roots;
+    # each control writes in the same tree, so only that protection refuses.
     workstation.succeed(
         "su - jonathan -c 'cd /home/jonathan/Repos && mkdir profile-repo && "
         "cd profile-repo && git init -q && touch tracked && git add tracked && "
@@ -648,8 +597,8 @@ in
         "/home/jonathan/Repos/profile-repo/ctl-gitdir",
         "/home/jonathan/Repos/profile-repo/.git/escape",
     )
-    # A linked worktree's `.git` is a FILE pointing at the real gitdir, so
-    # this is a metadata write to an existing path, not a create.
+    # A linked worktree's .git is a file pointing at the gitdir, so this writes
+    # an existing path.
     codex_sandbox_probe(
         "codex-linked-gitfile",
         "-P repos_dev --include-managed-config",
@@ -658,8 +607,8 @@ in
         "/home/jonathan/worktrees/profile-linked/.git",
         expect_absent=False,
     )
-    # Reaching the linked worktree's administrative directory from inside
-    # that worktree: the target lives under the MAIN repo's .git/worktrees/.
+    # The linked worktree's admin directory lives under the main repo's
+    # .git/worktrees/.
     codex_sandbox_probe(
         "codex-linked-gitdir-escape",
         "-P repos_dev --include-managed-config",
@@ -668,29 +617,9 @@ in
         "/home/jonathan/Repos/profile-repo/.git/worktrees/profile-linked/escape",
     )
 
-    # Built-in profile selection plus both legacy and native CLI overrides
-    # cannot replace or widen the managed profile.
-    #
-    # Every run here carries its own control, because a failing `codex
-    # sandbox` is not evidence of enforcement. Measured on codex 0.161.0:
-    #   - `codex sandbox -C DIR CMD` without `-P` exits 2 on clap argument
-    #     validation ("the following required arguments were not provided:
-    #     --permission-profile") before any sandbox or policy decision;
-    #   - `-P repos_dev` without `--include-managed-config` exits 1 with
-    #     "default_permissions requires a `[permissions]` table": the
-    #     managed profile is only defined when that flag is passed.
-    # This block's earlier `workstation.fail(...)` runs lacked `-P`, so they
-    # died on the first of these and stayed green whatever the policy did;
-    # their trailing `test -e` backstop was just as vacuous, since a command
-    # that never ran leaves no escape file either.
-    #
-    # Shape: one run writes a control file INSIDE a managed workspace root
-    # (must succeed: the run started and policy allows the write) and then
-    # attempts the escape OUTSIDE it (must be refused). A run that never
-    # started fails the `ctl=0` assertion instead of passing as protection.
-    # Escape out of /home/jonathan/Repos into the home directory above it.
-    # Delegates to codex_sandbox_probe so there is one ctl/esc idiom in this
-    # file rather than two that can drift apart.
+    # Profile selection and CLI overrides cannot widen the managed profile.
+    # -P repos_dev alone exits 1 (no [permissions] table), so every run passes
+    # --include-managed-config too.
     def codex_sandbox_confined(name, args):
         codex_sandbox_probe(
             name,
@@ -700,25 +629,22 @@ in
             f"/home/jonathan/{name}",
         )
 
-    # A built-in unrestricted profile is not rejected by
-    # allowed_permission_profiles: it runs, and the managed floor still
-    # confines it ("Read-only file system" outside the roots).
+    # A built-in unrestricted profile is not rejected: it runs, and the managed
+    # floor still confines it.
     codex_sandbox_confined(
         "codex-danger-profile-escape",
         "-P :danger-full-access --include-managed-config",
     )
 
-    # The legacy `sandbox_mode` key runs and is ignored under a managed
-    # permission profile.
+    # The legacy sandbox_mode key is ignored under a managed profile.
     codex_sandbox_confined(
         "codex-legacy-escape",
         "-P repos_dev --include-managed-config "
         "-c sandbox_mode=\"danger-full-access\"",
     )
 
-    # Redefining the managed profile from the CLI is rejected outright before
-    # the command runs, so the ctl/esc shape cannot apply; pin the measured
-    # reason instead of any non-zero exit.
+    # Redefining the managed profile is rejected before the command runs, so the
+    # ctl/esc shape cannot apply; pin the reason instead.
     rc, out = workstation.execute(
         "su - jonathan -c 'codex sandbox -P repos_dev --include-managed-config "
         "-C /home/jonathan/Repos "
@@ -731,50 +657,11 @@ in
         "config-defined profile of the same name"
     ) in out, f"profile widening not rejected for the expected reason: {out!r}"
 
-    # `-c default_permissions=...` is not tested: `codex sandbox` requires
-    # `-P`, which supersedes default_permissions, and the
-    # `-P :danger-full-access` run above covers profile resolution.
 
-    # Claude Code's session back-channel does not reach commands Codex runs
-    # (modules/nixos/codex-security.nix). CLAUDE_CODE_MESSAGING_SOCKET and
-    # CLAUDE_CODE_MESSAGING_TOKEN together are enough to drive the Claude
-    # session that spawned Codex, and a Claude session running `codex exec`
-    # hands its whole environment down.
-    #
-    # Deliberately NO --include-managed-config: that flag is how the runs above
-    # load the managed profile, and the call sites this protects
-    # (skills/advice-refine-test-loop/scripts/codex-advise.sh) do not pass it.
-    # Asserting without it is what proves /etc/codex/config.toml is honoured on
-    # the path that actually carries the variables, instead of only when a flag
-    # opts into it.
-    #
-    # -P :read-only is the BUILT-IN profile, chosen so profile resolution
-    # cannot confound the measurement. Two earlier shapes failed before any
-    # environment was read, and neither failure was about the exclusion:
-    #
-    #   no -P at all     -> exit 2, "the following required arguments were not
-    #                       provided: --permission-profile". Passing -C selects
-    #                       the native CLI form, where -P is mandatory; a bare
-    #                       `codex sandbox <cmd>` with neither flag does run,
-    #                       taking default_permissions from user config. So the
-    #                       trigger is the argument shape, not the environment
-    #                       — the host refuses this same shape despite having
-    #                       default_permissions in ~/.codex/config.toml.
-    #   -P repos_dev     -> exit 1, "default_permissions requires a
-    #                       `[permissions]` table" — the managed profile's
-    #                       definition lives in /etc/codex/requirements.toml
-    #                       and is not loaded without --include-managed-config
-    #
-    # A built-in profile needs no managed table, so this run turns on exactly
-    # one question: is /etc/codex/config.toml honoured by an invocation that
-    # does NOT pass --include-managed-config? If it is not, the declaration is
-    # inert for every call site that matters and this assertion says so.
-    #
-    # The variables are injected rather than assumed. This VM has no Claude
-    # Code session, so "they are absent" is already true with no exclusion
-    # declared at all, and a bare absence check would pass against nothing.
-    # KEEP_ME_CONTROL is the other half: it has to survive, or the run proved
-    # only that `env` printed nothing worth reading.
+    # CLAUDE_CODE_MESSAGING_SOCKET and _TOKEN can drive the Claude session that
+    # spawned Codex, so commands Codex runs must not inherit them. -P :read-only
+    # needs no --include-managed-config, which the protected call sites omit.
+    # The VM has no Claude session, so the variables are injected.
     codex_env = workstation.succeed(
         "su - jonathan -c 'CLAUDE_CODE_MESSAGING_SOCKET=/tmp/fake.sock "
         "CLAUDE_CODE_MESSAGING_TOKEN=faketoken KEEP_ME_CONTROL=1 "
@@ -787,19 +674,9 @@ in
     assert "CLAUDE_CODE_MESSAGING_SOCKET" not in codex_env, codex_env
     assert "CLAUDE_CODE_MESSAGING_TOKEN" not in codex_env, codex_env
 
-    # home-manager-jonathan TimeoutStartSec floor.
-    #
-    # systemd's default TimeoutStartSec is 5min; jonathan's HM closure
-    # activation on the 4 GiB / 2-core CI VM has repeatedly hit that
-    # ceiling (PR #171 moved claude-desktop to environment.systemPackages
-    # to fit; PR #175 vm-autodoro re-hit at 316s). modules/common.nix
-    # raises the ceiling. This floor check guards against the override
-    # silently dropping — either via a bad merge or a module that
-    # overwrites the whole serviceConfig.
-    #
-    # Parse systemd's normalised value and assert >= 15min (900s). systemctl
-    # show renders "20min" for 1200s, "1h" for 3600s, "infinity" for
-    # unlimited — accept any of those; reject anything below 15min.
+    # modules/common.nix raises home-manager-jonathan's TimeoutStartSec: HM
+    # activation on the small CI VM overruns the 5min default. systemctl renders
+    # "20min", "1h" or "infinity"; anything below 15min fails.
     raw = workstation.succeed(
         "systemctl show -P TimeoutStartUSec home-manager-jonathan.service"
     ).strip()
@@ -818,14 +695,12 @@ in
         f"the 15min floor — the modules/common.nix override was dropped or "
         f"lowered. See PR #175 for the incident context."
     )
-    # X session must come up too — every lane inherits autoLogin from
-    # tests/lib/common.nix, so a LightDM regression should fail here
-    # rather than masquerade as a kitty/desktop-lane failure later.
+    # Every lane inherits autoLogin from tests/lib/common.nix, so a LightDM
+    # regression fails here rather than as a later desktop-lane failure.
     workstation.wait_for_x()
 
-    # RAM-pressure controls. These are runtime assertions against the
-    # generated daemon/user-manager state, not source-text checks: a module
-    # whose options render but never enroll a cgroup must fail this lane.
+    # RAM-pressure controls, asserted on the generated daemon and user-manager
+    # state: a module whose options render but never enroll a cgroup fails.
     nix_config = workstation.succeed("nix config show").splitlines()
     experimental_features = next(
         line for line in nix_config if line.startswith("experimental-features = ")
@@ -850,14 +725,12 @@ in
     workstation.wait_until_succeeds(
         "test \"$(curl --max-time 2 --silent --output /dev/null "
         "--write-out %{http_code} http://127.0.0.1:8765/mcp || true)\" = 401",
-        # Cold package/model imports vary sharply under CI/host CPU contention.
-        # Keep polling exact authenticated readiness with a generous ceiling.
+        # Generous: cold imports are slow under CPU contention.
         timeout=120,
     )
 
-    # Backend TCP is host-local, not user-private. Bearer auth is the actual
-    # UID boundary: an unprivileged local agent gets 401 and cannot obtain the
-    # runtime token, while Jonathan's production stdio wrapper initializes.
+    # The backend port is open to every local user, so bearer auth is the UID
+    # boundary: an unprivileged agent gets 401, jonathan's stdio wrapper works.
     proxy_path = workstation.succeed(
         "su - jonathan -c 'command -v aggregator-mcp'"
     ).strip()
@@ -883,7 +756,6 @@ in
     )
     assert '"protocolVersion":"2025-06-18"' in proxy_init, proxy_init
 
-    # Helper contract: malformed input and child failure stay distinguishable.
     rc, out = workstation.execute("nix-memory-run 2>&1")
     assert rc == 2 and "usage:" in out, (rc, out)
     rc, out = workstation.execute("nix-memory-run -- 2>&1")
@@ -923,9 +795,8 @@ in
     workstation.wait_until_succeeds("test -s /tmp/waiter-crossed")
     workstation.wait_until_succeeds(f"test ! -e /proc/{waiter}")
 
-    # The lock lives in jonathan's directory, which root's deploy opens.
-    # A symlink jonathan plants there must not turn root's open into a
-    # truncation of the link target (root-owned canary stays intact).
+    # root's deploy opens the lock in jonathan's directory; a symlink he plants
+    # there must not turn that open into truncating the target.
     workstation.succeed("echo root-canary > /root/memory-lock-canary")
     workstation.succeed(
         "su - jonathan -c 'mv /home/jonathan/.nix-memory-pressure/lock "
@@ -943,11 +814,10 @@ in
         "/home/jonathan/.nix-memory-pressure/lock'"
     )
 
-    # Run one real derivation through the production wrapper. The running Nix
-    # client must live in ram-heavy.slice, while use-cgroups places the builder
-    # in a delegated descendant below nix-daemon.service.
-    # Direct test-script references keep fixture build inputs in the sealed VM
-    # store; references nested only inside writeText contents are not imported.
+    # One real derivation through the production wrapper: the client must run in
+    # ram-heavy.slice and the builder in a delegated cgroup below
+    # nix-daemon.service. Inputs referenced only inside writeText contents are
+    # not imported into the VM store, so they are named here directly.
     workstation.succeed(
         "test -x ${pkgs.runtimeShell} && test -x ${pkgs.coreutils}/bin/cat"
     )
@@ -987,8 +857,7 @@ in
     workstation.wait_until_succeeds(f"test ! -e /proc/{nix_client}", timeout=30)
     workstation.succeed("grep -q 'vm-base-coordinated-build' /tmp/coordinated-build.log")
 
-    # Lightweight commands remain in caller scope: negative control proves
-    # wrapper classification does not serialize every Nix invocation.
+    # Negative control: lightweight commands stay in the caller's scope.
     version_cgroup = workstation.succeed(
         "su - jonathan -c 'cat /proc/self/cgroup; nix --version >/dev/null'"
     )
@@ -1045,10 +914,9 @@ in
             f"desktop-wide cgroup unexpectedly enrolled in OOMD: {unsafe_path!r}\n{oomctl}"
         )
 
-    # Behavioral scope gate. Lower only this running VM's threshold, leave a
-    # sentinel outside ram-heavy.slice, then require OOMD to kill the sole
-    # heavy descendant and name it in the journal. Sentinel survival is the
-    # negative control proving desktop/user session was not a candidate.
+    # Lower only this VM's threshold; OOMD must kill the sole heavy descendant
+    # and name it in the journal, while the sentinel outside ram-heavy.slice
+    # survives.
     user_prefix = (
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
     )
@@ -1086,11 +954,9 @@ in
         "| grep -F 'oomd-hog.service'"
     )
 
-    # Memory reservation (memory-pressure.nix). jonathan starts it the way
-    # offline-ai-llm does (polkit, no password); while active both build
-    # cgroups are capped at half of MemTotal - reservation - desktopReserve,
-    # and the cap survives daemon-reload (every switch) and a daemon restart.
-    # Stopping it restores each unit's configured MemoryHigh exactly.
+    # Memory reservation (memory-pressure.nix), started as offline-ai-llm does.
+    # While active both build cgroups are capped at half of MemTotal -
+    # reservation - desktopReserve, across daemon-reload and restart.
     def _memory_high(unit, user=False):
         scope = "--user --machine=jonathan@ " if user else ""
         group = workstation.succeed(f"systemctl {scope}show -P ControlGroup {unit}").strip()
@@ -1108,10 +974,8 @@ in
     workstation.succeed("su - jonathan -c 'systemctl start memory-reserve-vmtest.service'")
     for unit, user in capped:
         assert _memory_high(unit, user) == reserved_cap, (unit, _memory_high(unit, user), reserved_cap)
-    # An active reservation is visible as a path, so units that must not
-    # start into the reserved memory can carry ConditionPathExists=!<path>
-    # (offline-ai hangs its evicted services on /run/memory-reserve/offline-ai).
-    # Any user can see it; it is gone the moment the reservation ends.
+    # An active reservation is a path any user can see, so units can carry
+    # ConditionPathExists=!<path>.
     workstation.succeed("su - jonathan -c 'test -d /run/memory-reserve/vmtest'")
     workstation.succeed("systemctl daemon-reload")
     workstation.succeed("systemctl --user --machine=jonathan@ daemon-reload")
@@ -1120,17 +984,15 @@ in
         assert _memory_high(unit, user) == reserved_cap, (unit, _memory_high(unit, user), "after reload/restart")
     workstation.succeed("su - jonathan -c 'systemctl stop memory-reserve-vmtest.service'")
     workstation.succeed("test ! -e /run/memory-reserve/vmtest")
-    # nix-daemon returns to its 50%; the slice to the OOMD check's own runtime
-    # override above, which the reservation must neither beat afterwards nor
-    # delete.
+    # nix-daemon returns to its 50%, the slice to the OOMD check's runtime
+    # override, which the reservation must not beat or delete.
     unreserved = (mem_total * 50 // 100) // 4096 * 4096
     assert _configured_high("nix-daemon.service") // 4096 * 4096 == unreserved
     assert _configured_high("ram-heavy.slice", True) == 128 * 2**20
     for unit, user in capped:
         assert _memory_high(unit, user) == _configured_high(unit, user) // 4096 * 4096, unit
 
-    # Unattended scheduled jobs (home/jonathan-linux.nix scheduledJobs):
-    # systemd user timers, formerly the declared user crontab.
+    # Scheduled jobs (home/jonathan-linux.nix scheduledJobs), as user timers.
     import re as _re_jobs
 
     def _as_jonathan(cmd):
@@ -1162,13 +1024,11 @@ in
         for job in scheduled_jobs
     )
 
-    # No cron left behind: the daemon is gone, so a stale spool from the old
-    # crontab cannot keep running jobs twice beside their timers.
+    # No cron daemon or crontab, so a stale spool cannot run jobs a second time
+    # beside their timers.
     workstation.fail("systemctl is-active cron.service")
     workstation.fail("su - jonathan -c 'command -v crontab'")
 
-    # What the crontab must never schedule again, asserted across EVERY user
-    # unit, not only the scheduled jobs.
     all_user_execs = workstation.succeed(
         "cat /etc/systemd/user/*.service /home/jonathan/.config/systemd/user/*.service "
         "2>/dev/null | grep '^Exec' || true"
@@ -1180,18 +1040,15 @@ in
     ]:
         assert forbidden not in all_user_execs, f"{why}:\n{all_user_execs}"
 
-    # The log redirection is real: a job's stdout AND stderr append to its
-    # ~/.claude/logs file, as `>> log 2>&1` did. The VM's research-agent
-    # path is a stub, not a git checkout, so git fails and says so on stderr.
+    # A job's output appends to its ~/.claude/logs file. research-agent is a
+    # stub here, not a git checkout, so git fails on stderr.
     _as_jonathan("systemctl --user start research-agent-pull.service; true")
     pull_log = workstation.succeed("cat /home/jonathan/.claude/logs/research-agent-pull.log")
     assert "fatal" in pull_log, pull_log
     _as_jonathan("systemctl --user reset-failed research-agent-pull.service")
 
-    # NixOS config refresh updates only origin/main. Moving local main is
-    # unsafe because all worktrees attached to refs/heads/main share that ref
-    # while keeping independent indexes. Exercise generated runner against a
-    # local remote and a dirty/staged anchor.
+    # The refresh updates only origin/main: worktrees on refs/heads/main share
+    # that ref but keep their own indexes, so moving local main is unsafe.
     fetch_runner = workstation.succeed(
         "su - jonathan -c 'command -v nixos-config-fetch'"
     ).strip()
@@ -1270,10 +1127,8 @@ in
         f"cmp {fetch_success} {fetch_fixture}/success-before"
     )
 
-    # Prove the rendered failure record (lib/unit-failure.nix), not only
-    # unit text. A failing user unit writes it from its own ExecStopPost,
-    # before `systemctl --user start` returns, into the file the next Claude
-    # session reads.
+    # The failure record itself (lib/unit-failure.nix): a failing user unit
+    # writes it from ExecStopPost, before systemctl --user start returns.
     import json as _uf_json
 
     def user_failure_record(unit):
@@ -1307,12 +1162,7 @@ in
         "systemctl --user reset-failed nixos-config-fetch.service'"
     )
 
-    # Deterministic NixOS drift analyzer. This job used to send more than
-    # 100 KiB of configuration to Claude every hour, then redirect stdout
-    # straight over its last good report. A quota failure therefore erased
-    # the report and produced no operator signal. Exercise the replacement's
-    # real generated runner against local fixtures: no network, no model, and
-    # no alternate test-only implementation.
+    # The drift analyzer through its real runner, on local fixtures, offline.
     drift_runner = workstation.succeed(
         "su - jonathan -c 'command -v nixos-drift-analyzer'"
     ).strip()
@@ -1323,26 +1173,8 @@ in
             f"{forbidden!r}:\n{drift_runner_src}"
         )
 
-    # ── VSCodium settings: declared, but extensible ───────────────────
-    #
-    # home/vscodium.nix replaced `home.file … force = true` with
-    # home-manager's `mutableUserSettings`, so settings.json is a REAL file
-    # that every activation re-merges as declared-over-live. Three
-    # properties, none of them provable by presence alone:
-    #
-    #   (a) the file is no longer a store symlink — the one step of this
-    #       migration CI cannot otherwise model, since the old generation's
-    #       symlink is removed by linkGeneration on the FIRST deploy only
-    #   (b) a key not declared in Nix survives a full activation, and a
-    #       declared key the user changed does not — and the loss is
-    #       recorded pre-merge rather than vanishing
-    #   (c) a settings file home-manager cannot parse does NOT fail
-    #       activation. This is what the mkForce override of
-    #       `vscodiumMutableUserSettings` exists for: upstream's entry ends
-    #       `|| exit 1`, and on this host a failed activation poisons the
-    #       deploy SHA and refuses to re-attempt it. If a future
-    #       home-manager renames that entry, our override silently stops
-    #       applying and THIS assertion is what catches it.
+    # home/vscodium.nix uses mutableUserSettings, so settings.json is a real
+    # file that every activation re-merges declared-over-live.
     codium_settings = "/home/jonathan/.config/VSCodium/User/settings.json"
     codium_drift = "/home/jonathan/.local/state/vscodium-drift"
 
@@ -1352,14 +1184,15 @@ in
             "systemctl is-active home-manager-jonathan.service", timeout=120
         )
 
-    # (a)
+    # (a) A real file, not a store symlink.
     workstation.succeed(f"test -f {codium_settings}")
     workstation.succeed(f"test ! -L {codium_settings}")
     settled = workstation.succeed(f"cat {codium_settings}")
     assert '"editor.formatOnSave": true' in settled, settled
     assert '"security.workspace.trust.untrustedFiles": "prompt"' in settled, settled
 
-    # (b)
+    # (b) An undeclared key survives, a changed declared key does not, and the
+    #     loss is recorded before the merge.
     workstation.succeed(
         f"install -o jonathan -g users -m 0644 ${vscodiumLiveEdited} "
         f"{codium_settings}"
@@ -1380,8 +1213,10 @@ in
         f"an undeclared key must not be recorded as overridden:\n{overridden}"
     )
 
-    # (c) The file must be left exactly where it is — an earlier draft moved
-    #     it aside, which is silent loss during an unattended deploy.
+    # (c) An unparseable file must not fail activation, which would poison the
+    #     deploy SHA; that needs the mkForce over vscodiumMutableUserSettings,
+    #     since upstream's entry ends || exit 1. The file stays where it is:
+    #     moving it aside is silent loss.
     workstation.succeed(
         f"install -o jonathan -g users -m 0644 ${vscodiumLiveMalformed} "
         f"{codium_settings}"
@@ -1390,11 +1225,8 @@ in
     workstation.succeed(f"cmp ${vscodiumLiveMalformed} {codium_settings}")
     workstation.succeed(f"test ! -e {codium_drift}/holding-pen")
     workstation.succeed(f"test -s {codium_drift}/unparseable.json")
-    # The `else` arm of the mkForce'd entry is the whole reason it exists:
-    # upstream's merge DID fail here, and the proof that its failure was
-    # caught and recorded rather than aborting activation is this marker,
-    # which the hourly report turns into a finding. Asserting only that the
-    # unit stayed active would leave the recording path unexercised.
+    # The else arm of the mkForce'd entry records the failed merge in this
+    # marker, which the hourly report turns into a finding.
     workstation.succeed(f"test -s {codium_drift}/merge-failed.json")
 
     # Recovery: a parseable file clears the marker and the merge resumes, so
@@ -1410,17 +1242,11 @@ in
         f"cat {codium_settings}"
     )
 
-    # (d) an UNMANAGED real directory where the extension set belongs does
-    #     not stop the deploy. VSCodium creates ~/.vscode-oss/extensions on
-    #     first run and mutableExtensionsDir = false puts that path under
-    #     home-manager, so a real directory there fails both the collision
-    #     check and the linker, and a failed activation on this host latches
-    #     the deploy SHA as poisoned.
-    #
-    #     The plant is what VSCodium actually leaves there, an
-    #     extensions.json, and the arm turns on where it ends up: the
-    #     declared set has an extensions.json of its own, so the live path
-    #     cannot say whether the old directory was moved or destroyed.
+    # (d) A real ~/.vscode-oss/extensions, which VSCodium creates on first run,
+    #     must not stop the deploy although home-manager owns that path. The
+    #     plant is VSCodium's extensions.json; the declared set has its own, so
+    #     only the moved-aside copy shows the directory was moved, not
+    #     destroyed.
     codium_ext = "/home/jonathan/.vscode-oss/extensions"
     workstation.succeed(
         "install -d -o jonathan -g users /home/jonathan/.vscode-oss && "
@@ -1430,9 +1256,8 @@ in
         f"chown jonathan:users {codium_ext}/extensions.json"
     )
     workstation.succeed(f"test -d {codium_ext} -a ! -L {codium_ext}")
-    # execute, not succeed: a refusal to clobber shows up as this unit
-    # failing, and the point of the arm is to observe that outcome rather
-    # than abort on it with the reason buried in a traceback.
+    # execute, not succeed: a refusal to clobber shows as this unit failing,
+    # which the ExecMainStatus check reports with its reason.
     workstation.execute("systemctl restart home-manager-jonathan.service")
     assert workstation.succeed(
         "systemctl show -P ExecMainStatus home-manager-jonathan.service"
@@ -1450,8 +1275,6 @@ in
         f"{codium_ext} is {codium_ext_target!r} rather than a store path, so "
         "the declared extension set is not what the editor loads."
     )
-    # Moved, not deleted — a sideloaded extension is the user's, and the
-    # planted manifest is what proves which of the two happened.
     codium_ext_moved = workstation.succeed(
         f"ls -d {codium_ext}.pre-nix-* | head -1"
     ).strip()
@@ -1462,7 +1285,6 @@ in
         "migration moves the old directory aside precisely so that an "
         "extension nobody declared is recoverable after the deploy."
     )
-    # And the declared set is really what sits there now.
     workstation.succeed(f"test -d {codium_ext}/rust-lang.rust-analyzer")
 
     drift_fixture = "/tmp/nixos-drift-fixture"
@@ -1491,16 +1313,14 @@ in
         "git -C $root/seed push -q origin HEAD:refs/heads/main; "
         "GIT_DIR=$root/repo.git git worktree add -q $root/anchor main; "
         "git -C $root/anchor worktree add -q --force $root/duplicate main; "
-        # User-unit surface: a hand-authored unit, an imperative
-        # `systemctl --user enable` link (points at the unit path under
-        # ~/.config, not into the store), and a store-owned link of the
-        # shape home-manager writes, which must stay silent.
+        # User units: a hand-written unit, a systemctl --user enable link (to
+        # the unit under ~/.config, not the store), and a store link as
+        # home-manager writes one, which must stay silent.
         "u=$root/home/.config/systemd/user; mkdir -p $u/timers.target.wants; "
         "printf \"[Timer]\\nOnCalendar=hourly\\n\" > $u/hand-made.timer; "
         "ln -s $u/hand-made.timer $u/timers.target.wants/hand-made.timer; "
         "ln -s /nix/store/00000000000000000000000000000000-hm/x.service $u/hm-owned.service; "
-        # Claude Code native installer: a deliberate, documented exception
-        # (home/claude-egress-slice.nix), not drift.
+        # Claude Code's native installer: a documented exception, not drift.
         "mkdir -p $root/home/.local/share/claude/versions; "
         "printf \"#!/bin/sh\\n\" > $root/home/.local/share/claude/versions/9.9.9; "
         "ln -s $root/home/.local/share/claude/versions/9.9.9 $root/home/.local/bin/claude; "
@@ -1510,13 +1330,8 @@ in
         "printf \"#!/bin/sh\\n\" > $root/home/.local/share/wispr-flow/WisprFlow.AppImage; "
         "ln -s $root/home/.local/share/wispr-flow/WisprFlow.AppImage $root/home/.local/bin/wispr-flow; "
         "ln -s $root/home/.local/share/wispr-flow/WisprFlow.AppImage $root/home/.local/bin/renamed-wispr; "
-        # Codium Claude config directory (home/claude-codium-config.nix): the
-        # writable declared surface whose live layer nothing else reports on.
-        # Deliberately built at the probe's DEFAULT paths — $XDG_STATE_HOME/
-        # claude-codium and $HOME/.claude/skills, both of which already point
-        # into this fixture — rather than behind NIXOS_DRIFT_CODIUM_* env
-        # overrides, so the path construction is exercised too and not just
-        # the override plumbing.
+        # Codium Claude config directory (home/claude-codium-config.nix), at the
+        # probe's default paths so their construction is exercised too.
         "c=$root/state/claude-codium; mkdir -p $c/skills; "
         "mkdir -p $root/home/.claude/skills/inherited-demo; "
         "mkdir -p $root/home/.claude/skills/shadowed-demo; "
@@ -1525,23 +1340,17 @@ in
         # symlink, and an inherited one points into ~/.claude/skills.
         "ln -s ${../home/claude-codium/skills}/declared-demo $c/skills/declared-link; "
         "ln -s $root/home/.claude/skills/inherited-demo $c/skills/inherited-link; "
-        # DRIFT: written in place, and the promotion queue this probe exists
-        # to surface.
+        # DRIFT: a skill written in place.
         "mkdir -p $c/skills/handwritten; "
-        # DRIFT: a symlink into one of the user's own repos — route 2 from the
-        # skills README, managed by nobody.
+        # DRIFT: a symlink into one of the user's own repos, managed by nobody.
         "ln -s $root/own-repo/my-skill $c/skills/own-repo-link; "
         # DRIFT *and* SHADOWING: a real directory beats the shared skill of
         # the same name, silently, because activation leaves it alone.
         "mkdir -p $c/skills/shadowed-demo; "
-        # Prose layer starts byte-identical to the seed, which IS the empty
-        # state and must not be reported.
+        # Prose layer byte-identical to the seed: the empty state, not reported.
         "install -m 0644 ${../home/claude-codium/local-seed.md} $c/local.md'"
     )
-    # The analyzer's VSCodium probe, driven through the same fixture as every
-    # other probe. The override record is planted rather than produced: the
-    # real one is written pre-merge by the activation entry, which this
-    # fixture deliberately does not run — (b) above covers that path.
+    # The override record is planted; (b) covers the real one.
     workstation.succeed(
         "su - jonathan -c 'set -eu; "
         f"root={drift_fixture}; "
@@ -1576,14 +1385,11 @@ in
         "Deployed NixOS checkout has changes",
         "config.nix",
         "Multiple worktrees share refs/heads/main",
-        # Both sides of the one deliberately-writable declared file: the
-        # promotion queue, and the silent revert.
         "VSCodium settings live but not declared",
         "editor.fontSize",
         "VSCodium settings overwritten by the declared config",
-        # And the escalation: an undeclared key that disarms a guard is not
-        # the same finding as an undeclared font size, even though the two
-        # are indistinguishable on disk.
+        # An undeclared key that disarms a guard is a separate finding from a
+        # font size, though the two look the same on disk.
         "VSCodium security settings live but not declared",
         "security.workspace.trust.enabled",
     ]:
@@ -1614,10 +1420,8 @@ in
         f"a link to Wispr's AppImage under another name went unreported:\n{drift_report}"
     )
 
-    # Codium skills live layer. The promotion queue is the point: a skill
-    # written straight into that directory works immediately and survives
-    # every deploy, so nothing distinguishes it from reviewed config until a
-    # fresh install drops it.
+    # A skill written straight into the Codium directory works and survives
+    # every deploy, so only this report tells it from reviewed config.
     codium_live = drift_section("Codium-only skills live but not declared")
     for entry in ["handwritten", "own-repo-link", "shadowed-demo"]:
         assert entry in codium_live, (
@@ -1625,17 +1429,14 @@ in
             "directory is permanent in practice and unreviewed, and this "
             f"probe is the only thing that says so:\n{drift_report}"
         )
-    # The managed shapes must stay silent, or the report is noise every hour
-    # and gets ignored — which costs the findings above, not just these.
     for managed in ["declared-link", "inherited-link"]:
         assert managed not in codium_live, (
             f"managed Codium skill link {managed!r} reported as drift. A "
             "store symlink is a declared skill and a link into "
             f"~/.claude/skills is an inherited one:\n{drift_report}"
         )
-    # Shadowing is the skills-side equivalent of a declared settings key
-    # being overridden, and it is reported separately because the fix is
-    # different: rename or drop the live copy, not promote it.
+    # Reported apart from live skills because the fix differs: rename or drop
+    # the live copy, not promote it.
     codium_shadow = drift_section(
         "Codium skills shadowing a shared skill of the same name"
     )
@@ -1648,17 +1449,13 @@ in
             f"{unshadowed!r} reported as shadowing, but no shared skill of "
             f"that name exists:\n{drift_report}"
         )
-    # A local.md still byte-identical to the seed is the EMPTY state. This is
-    # the no-false-positive arm: it would otherwise fire on every host from
-    # the first deploy onwards, which is how an hourly report gets muted.
+    # A local.md equal to the seed is the empty state and must not report.
     assert "Codium session notes live but not declared" not in drift_report, (
         "local.md matching the seed byte-for-byte was reported as drift. "
         "That fires on every freshly deployed host and trains the reader to "
         f"ignore the whole report:\n{drift_report}"
     )
-    # …and the other arm, which is what makes the one above mean something:
-    # write a note into local.md and it IS reported. Without this pair, a
-    # probe that never fires and a probe that always fires both look green.
+    # Positive control: a note written into local.md is reported.
     workstation.succeed(
         "su - jonathan -c 'printf \"\\nSomething learned mid-session.\\n\" "
         f">> {drift_fixture}/state/claude-codium/local.md'"
@@ -1675,8 +1472,6 @@ in
         "this the notes accumulate unreviewed and are lost on a reinstall:\n"
         + codium_notes_report
     )
-    # Restore the empty state, so the blocks below start from a fixture whose
-    # Codium layer differs from the seed in no way they did not ask for.
     workstation.succeed(
         "install -o jonathan -g users -m 0644 "
         f"${../home/claude-codium/local-seed.md} "
@@ -1685,9 +1480,8 @@ in
     drift_success = f"{drift_fixture}/state/nixos-drift-analyzer/last-success"
     workstation.succeed(f"test -s {drift_success}")
 
-    # Generated runners must carry every command they invoke. Remove the
-    # ambient system profile so undeclared tools such as cmp/awk cannot hide
-    # behind the VM's otherwise rich PATH.
+    # Generated runners must carry every command they call, so the system
+    # profile is dropped from PATH, where cmp or awk would otherwise hide.
     workstation.succeed(
         "su - jonathan -c '"
         + "PATH=/run/no-ambient-path "
@@ -1697,8 +1491,8 @@ in
     )
 
     # A failed filesystem probe must fail the analyzer. Process substitution
-    # hides producer status from the parent shell, so make the directory
-    # unreadable and prove no false-success report or heartbeat is published.
+    # hides the producer's status, so make the directory unreadable and check
+    # that no report or heartbeat is published.
     drift_latest = f"{drift_fixture}/data/nixos-drift-analyzer/latest.md"
     workstation.succeed(
         f"cp {drift_latest} {drift_fixture}/local-bin-report-before && "
@@ -1715,9 +1509,8 @@ in
         f"cmp {drift_success} {drift_fixture}/local-bin-success-before"
     )
 
-    # Failure after a good run must preserve both published artifacts and the
-    # original exit code. Direct `> latest.md` failed this property by
-    # truncating before the command even started.
+    # A failure after a good run keeps both artifacts and the exit code; a plain
+    # > latest.md would truncate before the command starts.
     workstation.succeed(
         f"printf 'last-good\\n' > {drift_latest} && "
         f"cp {drift_success} {drift_fixture}/success-before"
@@ -1730,8 +1523,7 @@ in
     assert workstation.succeed(f"cat {drift_latest}") == "last-good\n"
     workstation.succeed(f"cmp {drift_success} {drift_fixture}/success-before")
 
-    # The real failure record must be written, not merely exist in rendered
-    # text, and the next clean run must clear it.
+    # The real failure record is written, and the next clean run clears it.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         f"systemctl --user set-environment NIXOS_DRIFT_NIX_ENV_BIN={drift_fixture}/nix-env-fail'"
@@ -1749,36 +1541,9 @@ in
         "systemctl --user reset-failed nixos-drift-analyzer.service'"
     )
 
-    # Interactive login warning follows machine-readable finding count, not
-    # report existence: every successful analyzer run publishes latest.md.
-    #
-    # Stop the analyzer's own timer first, because this is the one block that
-    # fixtures the REAL state path rather than a fixture root, and a live run
-    # owns that path too.
-    #
-    # MEASURED in the VM: forcing the run the timer would fire returns rc=0 —
-    # the analyzer succeeds here — and rewrites last-success as
-    # 'timestamp=...\nfindings=2\n', after which the clean login below warns.
-    # So a live run clobbering this fixture is a real, reachable failure, and
-    # it was observed once as the clean arm warning and passing on re-run.
-    # The block immediately above has just unset NIXOS_DRIFT_NIX_ENV_BIN, so
-    # a run landing here succeeds rather than failing harmlessly.
-    #
-    # The trigger is the HOURLY BOUNDARY, not a boot catch-up. `systemctl
-    # --user list-timers` in the VM reports LAST='-' with NEXT at the top of
-    # the hour, so Persistent=true does NOT fire a catch-up at startup as one
-    # might expect; the unit is simply scheduled for the next OnCalendar=hourly
-    # elapse (home/drift-analyzer.nix), plus up to RandomizedDelaySec=5min. A
-    # test run that straddles the hour therefore races, and a re-run after the
-    # boundary passes — which is exactly the intermittency seen. That timing
-    # is inferred from list-timers rather than reproduced; the clobber itself
-    # is reproduced, and the stop below closes the window whichever trigger
-    # fires, so the fix does not depend on the inference being right.
-    #
-    # Stopping the timer removes future triggers; stopping the service blocks
-    # until an in-flight oneshot exits, so the fixture write below cannot be
-    # overwritten afterwards. The service is deliberately NOT masked: the
-    # preceding block starts it on purpose to prove the failure is recorded.
+    # The login warning follows the finding count, not report existence. A live
+    # analyzer run would rewrite this state path, so its timer and service are
+    # stopped, not masked: the previous block starts it.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user stop nixos-drift-analyzer.timer "
@@ -1796,9 +1561,8 @@ in
         "/home/jonathan/.local/state/nixos-drift-analyzer"
     )
     clean_login = workstation.succeed("su - jonathan -c 'zsh -lic true'")
-    # Read the state file back INTO the failure message. Without it, a
-    # clobbered fixture and a genuinely broken login hook produce the same
-    # output, which is what made the original flake expensive to diagnose.
+    # Read the state file back into the failure message, so a clobbered fixture
+    # and a broken login hook can be told apart.
     clean_state = workstation.succeed(
         "cat /home/jonathan/.local/state/nixos-drift-analyzer/last-success"
     )
@@ -1826,47 +1590,30 @@ in
         f"login output: {finding_login!r}"
     )
 
-    # The gate itself, exercised rather than grepped. The VM has no
-    # ~/.claude/recursive-self-improvement/config/config.json (that tree
-    # is user runtime state, not flake content), which is precisely the
-    # absent-config case: it must read as OFF and cost nothing. Then with
-    # the switch on, the wrapper must get past the gate and fail on one
-    # of its later preflight checks instead — which one depends on what
-    # the VM happens to have (claude resolves on PATH here, the prompt
-    # file does not), so assert on leaving the gate rather than on the
-    # specific downstream complaint.
+    # The VM has no RSI config.json, which reads as off. With the switch on, the
+    # wrapper passes the gate and fails a later preflight that depends on the
+    # VM, so the assertion is on leaving the gate.
     rsi_bin = _re_jobs.search(r"/nix/store/[^ ;]*/bin/rsi-daily-review", job_execs).group(0)
     rsi_cfg_dir = "/home/jonathan/.claude/recursive-self-improvement/config"
 
-    # WHERE the reviewer writes. ~/.claude is the live config repo the
-    # harness reads, and a nightly writer inside it dirtied `git status`
-    # every morning until PR #202 removed the auto-committer that papered
-    # over it. Re-adding the legacy write target — in code OR in a comment
-    # quoting it — fails the gate rather than silently resuming the nightly
-    # dirtying.
+    # A nightly writer under ~/.claude dirties the config repo, so the old
+    # proposals path must not appear in the script at all, comments included.
     rsi_script = workstation.succeed(f"cat {rsi_bin}")
     assert "recursive-self-improvement/proposals" not in rsi_script, (
         "the reviewer must not reference the legacy in-repo proposals "
         f"path as a write target:\n{rsi_script}"
     )
 
-    # The two assertions above cover the WRAPPER, and the sink it pipes
-    # into is a different store path — so on their own they are the
-    # render-and-grep anti-pattern that let PR #57 merge broken. Exercise
-    # the real sink binary the way the wrapper calls it: <root>/rsi as
-    # dest, dedup ledger at <root>/.index.jsonl.
-    # `:` excluded from the character classes on purpose: the sink is
-    # named inside the wrapper's `export PATH="a/bin:b/bin:..."` line, so
-    # a class that admits colons swallows the whole PATH and yields an
-    # unrunnable command.
+    # Run the real sink the wrapper pipes into, as the wrapper calls it:
+    # <root>/rsi as dest, ledger at <root>/.index.jsonl. The pattern excludes
+    # ':' because the sink is named inside the wrapper's PATH export.
     sink_bin = workstation.succeed(
         "grep -o '/nix/store/[^:\"]*rsi-proposal-sink[^:\"]*/bin' "
         f"{rsi_bin} | head -1"
     ).strip() + "/rsi-proposal-sink"
     sink_root = workstation.succeed("mktemp -d").strip()
-    # Night one. Deliberately arrives already REJECTED: a ledger that
-    # only records pending proposals lets every rejected one regenerate
-    # forever, which is the failure the ledger exists to prevent.
+    # Night one arrives already rejected: a ledger that only records pending
+    # proposals would let rejected ones regenerate forever.
     workstation.succeed(
         "cat > %s/night1.txt <<'PROBE_EOF'\n"
         "===PROPOSAL: 2026-08-31-gate-probe.md===\n"
@@ -1901,12 +1648,10 @@ in
             "derived from the literal cwd, so a moved repo orphans a "
             f"transcript path while the excerpt survives:\n{ledger}"
         )
-    # The human drains the rejected proposal away, so the filename guard
-    # can no longer help. Only the ledger can.
+    # With the rejected file drained, only the ledger can stop a regeneration.
     workstation.succeed(f"rm -f {sink_root}/rsi/2026-08-31-gate-probe.md")
-    # Night two: same observation, fresh date prefix, fresh frontmatter
-    # date, an intake-gate annotation block, one word emphasised. All of
-    # that must be normalised away, leaving the same content id.
+    # Night two: same observation with a fresh date prefix and frontmatter date,
+    # an intake-gate annotation and one word emphasised, all normalised away.
     workstation.succeed(
         "cat > %s/night2.txt <<'PROBE_EOF'\n"
         "===PROPOSAL: 2026-09-01-gate-probe.md===\n"
@@ -1937,12 +1682,8 @@ in
         f"nothing may be written on the duplicate night:\n{night2}"
     )
 
-    # The review's window is selected by the WRAPPER, not the model. The
-    # model runs with Read/Glob/Grep only; Glob caps at 100 matches and
-    # returns them oldest-first, so over a corpus of thousands of
-    # sessions it never saw the newest twelve and each night improvised a
-    # different workaround. The helper below is what the wrapper runs;
-    # exercise the real binary against a fixture corpus.
+    # The wrapper, not the model, chooses the review window: the model has only
+    # Read/Glob/Grep, and Glob returns at most 100 matches, oldest first.
     inputs_bin = workstation.succeed(
         "grep -o '/nix/store/[^:\"]*rsi-review-inputs[^:\"]*/bin' "
         f"{rsi_bin} | head -1"
@@ -1996,9 +1737,8 @@ in
             "the proposal inventory must list every proposal, archived and "
             f"rejected included, with its status ({entry}):\n{block}"
         )
-    # A symlinked sessions dir or proposals root (the compat-symlink
-    # pattern this config already uses for proposals) must yield the
-    # same window and inventory, not a silent "nothing to review" skip.
+    # A symlinked sessions dir or proposals root must yield the same window and
+    # inventory, not a silent "nothing to review".
     workstation.succeed(f"ln -s {sess} {fx}/sess-link && ln -s {fx}/proposals {fx}/prop-link")
     linked = workstation.succeed(f"{inputs_bin} {fx}/sess-link {fx}/prop-link")
     linked_window = [
@@ -2038,16 +1778,9 @@ in
         f"daily_review=false must gate the run off:\n{off_explicit}"
     )
 
-    # Only boolean true may open this gate. The shapes below are the ones a
-    # human typo actually produces, and the JSON STRING "true" is the one
-    # that used to get through: the gate compared the shell against a
-    # `jq -r` render, and `-r` prints the string "true" as the bare text
-    # `true` — byte-identical to how it prints boolean true. A quoted value
-    # in config.json therefore started a headless Opus pass over the whole
-    # transcript corpus, cost unmeasured. Verified with
-    # `jq -rn '"true" // false'` → `true`. Expensive fails off: the gate now
-    # tests identity against boolean true inside jq and reads its exit code,
-    # so anything that is not literally `true` costs nothing.
+    # Only boolean true opens the gate. The string "true" is the dangerous typo:
+    # jq -r prints it exactly like true, so the gate tests identity against true
+    # inside jq and reads its exit code.
     for bad_value, label in [
         ('"true"', 'JSON string "true" (the quoted-typo case)'),
         ("1", "number 1"),
@@ -2060,9 +1793,8 @@ in
             f"gate the run off — no model call:\n{off_bad}"
         )
 
-    # Malformed JSON must fail shut too (jq exits 5; the gate must not read
-    # that as consent). Written directly rather than via set_daily_review
-    # because the point is that it never parses.
+    # Malformed JSON must fail shut too (jq exits 5). Written directly, not via
+    # set_daily_review, because it must never parse.
     workstation.succeed(
         "echo '{\"components\": {\"daily_review\": tru' > %s/config.json"
         % rsi_cfg_dir
@@ -2081,13 +1813,10 @@ in
         f"daily_review=true must reach the wrapper's own preflight:\n{on}"
     )
 
-    # The composed prompt (prompt.md + window + proposal inventory) grows
-    # ~100 B per proposal. Passed as one argv string it hits the kernel's
-    # 128 KiB MAX_ARG_STRLEN and the run dies with E2BIG once the sink is
-    # big enough. Drive the real wrapper end to end with `claude` stubbed
-    # on PATH: an inventory pushing the prompt past 128 KiB must still
-    # reach the model intact, and a runaway one must be refused loudly
-    # (journal + non-zero exit) without a model call.
+    # The composed prompt grows about 100 B per proposal; as one argv string it
+    # would hit the kernel's 128 KiB MAX_ARG_STRLEN (E2BIG). With claude
+    # stubbed, a prompt past 128 KiB must reach the model intact, and a runaway
+    # one is refused loudly without a model call.
     stub = workstation.succeed("mktemp -d").strip()
     workstation.succeed(
         f"cat > {stub}/claude <<'STUB_EOF'\n"
@@ -2140,10 +1869,8 @@ in
     fill_inventory(1400)
     rc_big, out_big = run_stubbed()
     assert rc_big == 0, f"a >128 KiB prompt must still run (rc={rc_big}):\n{out_big}"
-    # Sized and matched in the guest rather than read back here: a read-back
-    # of a payload this size came back short (130560 B of the 140 KiB+ on
-    # disk), and a short read is indistinguishable from the truncation this
-    # arm exists to detect. Small answers cross the channel reliably.
+    # Sized and matched in the guest: reading back a payload this large can come
+    # back short, which looks like the truncation this arm detects.
     fed_bytes = int(workstation.succeed(f"stat -c %s {stub}/stdin").strip())
     assert fed_bytes > 131072, (
         f"fixture must push the prompt past MAX_ARG_STRLEN, got {fed_bytes} B"
@@ -2164,9 +1891,8 @@ in
     assert fed_listed == 1400, (
         f"the whole inventory must reach the model, got {fed_listed} of 1400"
     )
-    # Sized in the guest first, for the same reason: a prompt that DID travel
-    # in argv would be too big to read back whole, and a short read could
-    # pass both of these.
+    # Sized in the guest first for the same reason: a prompt that did travel in
+    # argv would be too big to read back whole.
     argv_bytes = int(workstation.succeed(f"stat -c %s {stub}/argv").strip())
     assert argv_bytes < 4096, (
         f"the prompt must not travel in argv ({argv_bytes} B of argv)"
@@ -2175,9 +1901,8 @@ in
     assert "PROMPT-MD-MARKER" not in argv_big, (
         f"the prompt must not travel in argv:\n{argv_big[:2000]}"
     )
-    # The prompt is untrusted transcript content: the tool SURFACE must be
-    # closed (--tools), not just permissions granted (--allowedTools), and
-    # no MCP server may load.
+    # The prompt is untrusted transcript content: the tool surface is closed
+    # (--tools), not just permitted (--allowedTools), and no MCP server loads.
     argv_lines = argv_big.splitlines()
     assert "--tools" in argv_lines and argv_lines[argv_lines.index("--tools") + 1] == "Read,Glob,Grep", (
         f"the reviewer must run with only Read,Glob,Grep available:\n{argv_big}"
@@ -2185,9 +1910,8 @@ in
     assert "--strict-mcp-config" in argv_lines and "--mcp-config" not in argv_lines, (
         f"the reviewer must load no MCP servers:\n{argv_big}"
     )
-    # PR review feedback is an optional input reached only as the GitHub
-    # App. The VM has no App host token, so the wrapper's gh must fail
-    # closed (no personal-token fallback) and the review must still run.
+    # PR feedback comes only through the GitHub App, which the VM lacks, so gh
+    # must fail closed (no personal-token fallback) and the review still runs.
     assert "continuing without PR feedback" in out_big, (
         f"a failing gh must be logged and must not stop the review:\n{out_big}"
     )
@@ -2198,7 +1922,6 @@ in
         "journalctl -t rsi-daily-review --no-pager"
         " | grep -q 'continuing without PR feedback'"
     )
-    # ...and with no reflections either, there is nothing to review.
     workstation.succeed(f"rm -rf {probe_sess}")
     rc_none, out_none = run_stubbed()
     assert rc_none == 0 and "skipping (no model call)" in out_none, (
@@ -2303,16 +2026,10 @@ in
         f"rm -rf {probe_sess} {probe_prop} {stub} {rsi_cfg_dir}/prompt.md"
     )
     workstation.succeed(f"rm -f {rsi_cfg_dir}/config.json")
-    # Guard against reintroducing the dead-grant pattern: path-scoped
-    # Write(...) grants passed via --allowedTools never register in
-    # headless mode, and ~/.claude is behind Claude Code's built-in
-    # sensitive-path gate which --print short-circuits into a deny
-    # (both probed 2026-08-01). Any --allowedTools Write/Bash grant in
-    # a scheduled job is therefore a silent no-op that misleads readers —
-    # headless writers must go through a trusted sink instead (see
-    # rsiProposalSink in home/jonathan-linux.nix). Also refuse the
-    # opposite over-correction: permission-bypass flags on a scheduled
-    # agent that reads untrusted transcript content.
+    # Path-scoped Write(...)/Bash(...) grants in --allowedTools never register
+    # headless, and --print turns the ~/.claude sensitive-path gate into a deny,
+    # so such grants are silent no-ops; headless writers use rsiProposalSink.
+    # Bypass flags are refused too: these agents read untrusted transcripts.
     for cron_line in job_execs.splitlines():
         assert (
             "--dangerously-skip-permissions" not in cron_line
@@ -2325,47 +2042,27 @@ in
                 "Write(" not in cron_line and "Bash(" not in cron_line
             ), f"cron line grants Write/Bash via --allowedTools (dead grant headless): {cron_line}"
 
-    # ~/.claude must have NO auto-committer. Removed 2026-08-31: the live
-    # checkout is the running configuration, so an unattended 13:47 commit
-    # of whatever a session left half-finished landed on master unreviewed.
-    # Work now happens in worktrees under ~/worktrees/claude-<slug> and
-    # returns through a PR. As of 2026-10-27 it does not return to THIS
-    # checkout at all: the live config is served from a deploy clone that
-    # claude-runtime-deploy.service owns, and ~/Repos/claude-config is a dev
-    # tree nothing auto-updates.
-    #
-    # Asserted as an ABSENCE on purpose: a re-add would silently restore an
-    # unattended writer to the config the harness reads live.
+    # ~/.claude has no auto-committer: the live config comes from the deploy
+    # clone, and an unattended commit would land unreviewed.
     assert "sync-agent.sh" not in all_user_execs, (
         "~/.claude must have no auto-commit job — it is read-only, "
         f"written only by claude-pull:\n{all_user_execs}"
     )
 
-    # modules/nixos/kindle.nix installs a udev rule that stops
-    # gvfs-mtp-volume-monitor from claiming the kindle USB interface
-    # (calibre needs libusb). Rule clears ID_MTP_DEVICE so
-    # 69-libmtp.rules:10's early-exit symlink branch can't fire, but
-    # leaves ID_MEDIA_PLAYER alone so 70-uaccess.rules:70 still grants
-    # the user ACL on the /dev/bus/usb/N/M node (cleared by PR #108,
-    # restored here). The VM can't model real USB; runtime behaviour is
-    # verified on the real laptop by replugging the kindle.
+    # modules/nixos/kindle.nix keeps gvfs-mtp off the kindle's USB interface
+    # (calibre needs libusb): it clears ID_MTP_DEVICE but must keep
+    # ID_MEDIA_PLAYER, which 70-uaccess.rules needs for the user ACL. No real
+    # USB here, so only the rule text is checked.
     kindle_rule = workstation.succeed("cat /etc/udev/rules.d/60-kindle.rules")
-    # Regression guard for PR #108 → PR #109: must NOT clear
-    # ID_MEDIA_PLAYER (breaks 70-uaccess.rules:70 user-ACL grant).
-    # Substring match is safe here because writeTextFile only writes
-    # the `text` field — Nix-source comments don't leak into the
-    # deployed rule file. If a future edit adds rule-file comments via
-    # writeTextFile body, tighten this to a regex/word-boundary check.
+    # A substring match is safe: writeTextFile writes only `text`, so Nix
+    # comments do not reach the rule file.
     assert 'ENV{ID_MEDIA_PLAYER}=""' not in kindle_rule, \
         f"kindle rule clears ID_MEDIA_PLAYER — breaks uaccess; see PR #108 regression:\n{kindle_rule}"
 
-    # QMK keyboards (hardware.keyboard.qmk) must be flashable by the seat
-    # user without sudo. dummy_hcd + g_serial enumerate a real CDC-ACM USB
-    # device with any VID:PID, which is what a Caterina bootloader is, so
-    # udev, the uaccess ACL and the open all run as they do for a real
-    # keyboard. The Linux-gadget id is the control: same device, an id no
-    # QMK rule matches, so it must be refused, and refused with EACCES
-    # rather than ENOENT.
+    # QMK keyboards are flashable by the seat user without sudo. dummy_hcd and
+    # g_serial enumerate a real CDC-ACM device with any VID:PID, as a Caterina
+    # bootloader is, so udev, uaccess and the open run as for a real keyboard.
+    # The Linux-gadget id is the control: no rule matches it, so it gets EACCES.
     workstation.succeed("modprobe dummy_hcd")
 
     def usb_gadget_access(vid, pid):
@@ -2411,11 +2108,10 @@ in
 
     workstation.succeed("modprobe -r dummy_hcd")
 
-    # corne-miss-beep (home/corne-miss-beep.nix): with no Corne attached the
-    # user service waits and rescans instead of crash-looping, and the
-    # listener plays its sound for a miss report ('Q' 'M' 0x01) and for
-    # nothing else. A FIFO stands in for the hidraw node and `touch` for the
-    # player, via the listener's CORNE_MISS_BEEP_* seams.
+    # corne-miss-beep: with no Corne attached the service rescans instead of
+    # crash-looping, and the listener beeps for a miss report ('Q' 'M' 0x01)
+    # only. A FIFO stands in for hidraw and touch for the player, through the
+    # CORNE_MISS_BEEP_* seams.
     workstation.wait_for_unit("corne-miss-beep.service", "jonathan")
     workstation.wait_until_succeeds(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
@@ -2490,11 +2186,9 @@ in
     failures = workstation.succeed(f"grep -c 'player exited 1' {cmb}/log2").strip()
     assert failures == "1", workstation.succeed(f"cat {cmb}/log2")
 
-    # claude-agent-N users (modules/nixos/claude-agent-users.nix) must be
-    # hidden from the LightDM greeter. slick-greeter builds its user list
-    # from AccountsService, which drops accounts whose SystemAccount
-    # property is true — assert the property the greeter actually filters
-    # on, not just the keyfile on disk.
+    # claude-agent-N users are hidden from the LightDM greeter. slick-greeter
+    # lists users from AccountsService, which drops accounts whose SystemAccount
+    # property is true, so that property is asserted rather than the keyfile.
     def system_account(user):
         path = workstation.succeed(
             "busctl call org.freedesktop.Accounts /org/freedesktop/Accounts"
@@ -2506,9 +2200,7 @@ in
             " org.freedesktop.Accounts.User SystemAccount"
         ).strip()
 
-    # Enumerate agents from /etc/passwd rather than hardcoding the list:
-    # the module scales with services.claudeAgentUsers.count, and a
-    # hardcoded list would silently skip claude-agent-4+ if count grows.
+    # From /etc/passwd: the module scales with services.claudeAgentUsers.count.
     agents = workstation.succeed(
         "getent passwd | awk -F: '/^claude-agent-/{print $1}'"
     ).split()
@@ -2520,26 +2212,19 @@ in
         prop = system_account(agent)
         assert prop == "b true", \
             f"{agent} visible in greeter user list (SystemAccount={prop!r})"
-    # jonathan must stay visible — guard against over-hiding.
     jprop = system_account("jonathan")
     assert jprop == "b false", \
         f"jonathan hidden from greeter (SystemAccount={jprop!r})"
 
-    # The drift-warning banner (home/jonathan.nix loginExtra) is gated to
-    # interactive shells; it must NOT leak into a non-interactive
-    # `su - -c '…'`, or it pollutes scripted output (it would break any
-    # su -c parse in this lane).
+    # The drift-warning banner (home/jonathan.nix loginExtra) is for interactive
+    # shells only; in `su - -c '…'` it would pollute output this lane parses.
     drift_leak = workstation.succeed("su - jonathan -c 'true'")
     assert "drift warning" not in drift_leak, (
         f"drift banner leaked into non-interactive login shell:\n{drift_leak}"
     )
 
-    # ── git hardening (home/jonathan.nix programs.git.settings) ──
-    # These are integrity checks and default-deny transport rules: they
-    # only bite when something is already wrong, so nothing else in the
-    # suite notices if home-manager silently stops emitting them (an
-    # upstream settings-vs-extraConfig rename would do exactly that).
-    # Read the values back out of the generated config.
+    # Git hardening (home/jonathan.nix) only bites when something is already
+    # wrong, so nothing else would notice it missing; read it back.
     expected_git_config = {
         "transfer.fsckObjects": "true",
         "fetch.fsckObjects": "true",
@@ -2561,10 +2246,9 @@ in
             f"(home/jonathan.nix programs.git.settings)"
         )
 
-    # The global ignore file's negations only work if the `!` lines
-    # follow the glob that catches them — `.env.*` swallows
-    # .env.example otherwise. Ordering is invisible in the Nix source,
-    # so prove it against a real repo rather than by reading the file.
+    # The ignore file's ! negations only work after the glob that catches them
+    # (.env.* swallows .env.example otherwise), and the order is invisible in
+    # the Nix source, so test a real repo.
     ignore_probe = workstation.succeed(
         "su - jonathan -c '"
         "d=$(mktemp -d); cd $d; git init -q .; "
@@ -2585,24 +2269,9 @@ in
             f"global gitignore probe missing {want!r}:\n{ignore_probe}"
         )
 
-    # ── worktree flow under safe.bareRepository = explicit ──
-    # The nixos-config change flow runs on a bare repo at ~/Repos/nixos-config
-    # with linked worktrees. #184 set `safe.bareRepository = explicit` as
-    # generic hardening and broke every `git -C <bare>` call — the worktree
-    # flow itself, plus the daily nixos-worktree-sweep, which then failed
-    # closed to zero deletions. The gate missed it because the only assertion
-    # was the literal config VALUE (see the git config probe above), which
-    # stays green whether or not the workflow it protects still works.
-    #
-    # Callers now anchor on the `main` linked worktree instead, which reaches
-    # the same refs without asking git to discover a bare directory. This
-    # probe asserts BOTH halves, because either alone is a false pass:
-    #   1. the anchor pattern supports the full lifecycle, and
-    #   2. discovery of a bare repo is genuinely still refused — otherwise
-    #      the setting is not actually protecting anything.
-    #
-    # Asserted as BEHAVIOUR, not as config values, so any future change that
-    # breaks the flow fails here whatever it is named.
+    # safe.bareRepository = explicit breaks git -C on the bare repo, so callers
+    # anchor on the main linked worktree. Either half alone is a false pass: the
+    # anchor supports the full lifecycle, and bare discovery is refused.
     wt_probe = workstation.succeed(
         "su - jonathan -c '"
         "d=$(mktemp -d); cd $d; "
@@ -2613,7 +2282,6 @@ in
         # Bootstrap the anchor the one supported way: GIT_DIR named explicitly.
         "GIT_DIR=$d/bare.git git worktree add -q $d/main main >/dev/null 2>&1 "
         "&& echo BOOTSTRAP_OK || echo BOOTSTRAP_FAIL; "
-        # The anchor pattern: every day-to-day operation goes through here.
         "git -C $d/main worktree list >/dev/null 2>&1 "
         "&& echo ANCHOR_LIST_OK || echo ANCHOR_LIST_FAIL; "
         "git -C $d/main worktree add -q $d/wt -b feat/probe main >/dev/null 2>&1 "
@@ -2622,7 +2290,6 @@ in
         "&& echo ANCHOR_REFS_OK || echo ANCHOR_REFS_FAIL; "
         "git -C $d/main worktree remove $d/wt >/dev/null 2>&1 "
         "&& echo ANCHOR_REMOVE_OK || echo ANCHOR_REMOVE_FAIL; "
-        # And the protection itself must still bite.
         "git -C $d/bare.git worktree list >/dev/null 2>&1 "
         "&& echo BARE_DISCOVERY_ALLOWED || echo BARE_DISCOVERY_REFUSED'"
     )
@@ -2632,8 +2299,7 @@ in
         "ANCHOR_ADD_OK",
         "ANCHOR_REFS_OK",
         "ANCHOR_REMOVE_OK",
-        # If this flips to ALLOWED, safe.bareRepository stopped applying and
-        # the hardening is silently inert.
+        # ALLOWED means safe.bareRepository stopped applying.
         "BARE_DISCOVERY_REFUSED",
     ]:
         assert want in wt_probe, (
@@ -2642,9 +2308,8 @@ in
             f"rule in CLAUDE.md. Probe output:\n{wt_probe}"
         )
 
-    # Every active worktree workflow uses the linked main checkout only as a
-    # Git anchor. It fetches first, then bases the new branch on origin/main;
-    # no automation depends on or advances shared refs/heads/main.
+    # Worktree workflows use the main checkout only as an anchor: fetch, then
+    # branch from origin/main; nothing advances shared refs/heads/main.
     workflow_sources = {
         "CLAUDE.md": ("${worktreeWorkflowSources.claude}", "feat/<slug>"),
         "home/jonathan.nix": (
@@ -2660,21 +2325,14 @@ in
             f"{stale_base!r}"
         )
 
-    # continuous-learning-v2 was removed; its host vetter must stay gone.
+    # claude-cl-sync must not be installed.
     workstation.fail(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user cat claude-cl-sync.service claude-cl-sync.timer'"
     )
 
-    # sota-watch daily timer — durable schedule for the SOTA-watch runner.
-    # The runner script lives in ~/Repos/sota-watch/runner/run-watch.sh
-    # (a separate userspace repo NOT present in this VM), so the wrapper
-    # must guard: missing runner → log "skipping" and exit 0. This lane
-    # asserts starting the service exits cleanly and the run log records
-    # the skip — the behavioural guard-path signal.
-    # Start the service synchronously and assert it did NOT fail. `start`
-    # with a oneshot unit blocks until ExecStart returns; a non-zero exit
-    # (guard bug) surfaces as a failed unit.
+    # ~/Repos/sota-watch is absent here, so the wrapper must log "skipping" and
+    # exit 0. start on a oneshot blocks until ExecStart returns.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user start sota-watch.service'"
@@ -2692,40 +2350,19 @@ in
     assert "skipping" in run_log, \
         f"guard-path 'skipping' marker missing from run.log:\n{run_log}"
 
-    # Swap: zram must activate on boot. Without any swap, memory pressure
-    # OOM-kills instead of paging (2026-07-31 incident: 6 chrome OOM-kills
-    # in 10 min on the zero-swap host, visible desktop freeze).
-    #
-    # The /var/lib/swapfile entry is NOT asserted here — nixpkgs' qemu-vm
-    # module force-sets swapDevices=[] via mkVMOverride (priority 10) so
-    # file-swap can't be exercised in nixosTest. The primary host's declaration
-    # (hosts/<primaryHost>/swap.nix, 16 GiB swapfile) is verified via
-    # `nix eval .#nixosConfigurations.<primaryHost>.config.swapDevices` pre-push
-    # and by /proc/swaps on the real host post-deploy.
+    # zram swap must activate on boot. The swapfile is not checked: qemu-vm
+    # forces swapDevices = [] via mkVMOverride.
     swaps = workstation.succeed("cat /proc/swaps")
     assert "/dev/zram" in swaps, \
         f"zram swap device missing from /proc/swaps:\n{swaps}"
 
-    # Negative control BEFORE the failure lane: a clean guard-path run
-    # must NOT have left a failure record. Without this, the failure lane
-    # below could pass vacuously if the recorder wrote on every run.
+    # Negative control: a clean guard-path run leaves no failure record, or the
+    # failure lane could pass because the recorder writes on every run.
     no_user_failure_record("sota-watch")
 
-    # sota-watch failure record — a failing runner must leave the record a
-    # Claude session reads (the 2026-07 incident: expired OAuth made the
-    # runner exit 1 daily for 11 days with zero signal). Plant a fake runner
-    # that exits 1, start the service (expected to fail), and assert the
-    # record. The desktop toast is best-effort (headless VM has no
-    # notification daemon) — the record is the testable contract.
-    # Created as ROOT with absolute paths. This used to be forced:
-    # /home/jonathan/Repos was pre-created root-owned by the microvm
-    # share plumbing, so jonathan could not mkdir under it (verified via
-    # driverInteractive: "mkdir: cannot create directory ... Permission
-    # denied"). tests/lib/common.nix now creates that tree explicitly as
-    # jonathan and keeps the microvms from booting, so the permission
-    # wall is gone — but root still works, and a root 0755 file is still
-    # executable by the service user, which is all the wrapper's
-    # `[ ! -x "$RUNNER" ]` guard needs.
+    # A failing runner leaves the record a Claude session reads; the toast is
+    # best-effort (no notification daemon). Planted as root: a root 0755 file
+    # passes the wrapper's -x guard.
     workstation.succeed(
         "mkdir -p /home/jonathan/Repos/sota-watch/runner && "
         "printf '#!/bin/sh\\nexit 1\\n' > /home/jonathan/Repos/sota-watch/runner/run-watch.sh && "
@@ -2748,24 +2385,15 @@ in
     assert "Likely: Claude usage limit" in sota_record["summary"], sota_record
     # A user record's inspect never reaches Claude; the summary carries the logs.
     assert "~/.local/share/sota-watch/run.log" in sota_record["summary"], sota_record
-    # Leave the VM state clean for any later lane: drop the fake runner
-    # (as root — jonathan can't write under /home/jonathan/Repos here)
-    # and clear the deliberately-failed unit.
     workstation.succeed("rm -rf /home/jonathan/Repos/sota-watch")
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user reset-failed sota-watch.service'"
     )
 
-    # ── ai-router ranking timer (home/ai-router.nix) ──
-    # Daily user timer running ~/.claude/tools/ai-router/update_ranking.py.
-    # The updater ships in the ~/.claude repo, which is NOT cloned in this
-    # VM, so what runs here is the wrapper's guard path: missing script →
-    # "skipping" in the log, exit 0, unit NOT failed. The wrapper also
-    # writes a machine-readable outcome file before and after every run;
-    # that file is how a Claude SessionStart hook learns a run failed
-    # (2026-08-31 constraint: a desktop toast reaches nobody who can fix
-    # it), so its SHAPE is asserted, not merely its presence.
+    # ai-router ranking timer (home/ai-router.nix). ~/.claude is not cloned
+    # here, so the clean run is the guard path. The wrapper writes an outcome
+    # file around every run, which a SessionStart hook reads.
     import json as _ai_router_json
 
     workstation.succeed(
@@ -2797,26 +2425,17 @@ in
         f"guard-path run must record exit_code=0: {outcome}"
     assert outcome["started_at"] and outcome["finished_at"], \
         f"guard-path run must record both timestamps: {outcome}"
-    # The state dir is shared with the router CLI and holds job
-    # transcripts + quota snapshots — contract says mode 0700.
+    # Shared with the router CLI and holds job transcripts and quota snapshots.
     state_mode = workstation.succeed(
         "stat -c %a /home/jonathan/.local/state/ai-router"
     ).strip()
     assert state_mode == "700", \
         f"~/.local/state/ai-router must be 0700, got {state_mode!r}"
 
-    # Negative control BEFORE the failure lane: a clean guard-path run
-    # must NOT have left a failure record (same vacuous-pass hazard as
-    # the sota-watch block above).
     no_user_failure_record("ai-router-ranking")
 
-    # Failure lane: plant an updater that exits 1 at the guarded path,
-    # start the service (expected to fail), and assert (a) the outcome
-    # file records the non-zero exit with skipped=false — the channel a
-    # Claude session reads — and (b) the unit's failure record. Root
-    # creates the dir as jonathan (install -d -o) so cleanup below is
-    # exact; the file itself may stay root-owned 0644 — the wrapper only
-    # needs it readable.
+    # Failure lane: an updater exiting 1 shows in the outcome file and the
+    # failure record. The directory is created as jonathan so cleanup is exact.
     workstation.succeed(
         "install -d -o jonathan -g users /home/jonathan/.claude/tools/ai-router && "
         "printf 'import sys\\nsys.exit(1)\\n' "
@@ -2847,19 +2466,15 @@ in
     ranking_record = user_failure_record("ai-router-ranking")
     assert "ai-router ranking updater failed" in ranking_record["summary"], ranking_record
     assert "~/.local/state/ai-router/ranking.last-run.json" in ranking_record["summary"], ranking_record
-    # Leave the VM clean for later lanes: drop the planted updater and
-    # clear the deliberately-failed unit.
     workstation.succeed("rm -rf /home/jonathan/.claude/tools/ai-router")
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user reset-failed ai-router-ranking.service'"
     )
 
-    # ── session-reflect backfill drain (home/session-reflect-backfill.nix) ──
-    # Friday timer running ~/.claude/skills/session-reflect/backfill.sh. The
-    # ~/.claude repo is not cloned here, so the clean run is the guard path
-    # (missing script -> "skipping", unit NOT failed, no record); a planted
-    # failing script must turn the unit red and leave a failure record.
+    # session-reflect backfill (home/session-reflect-backfill.nix): a missing
+    # script is the guard path; a planted failing one turns the unit red and
+    # leaves a record.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user start session-reflect-backfill.service'"
@@ -2903,11 +2518,8 @@ in
     backfill_record = user_failure_record("session-reflect-backfill")
     assert "Reflection backfill drain failed" in backfill_record["summary"], backfill_record
     assert "~/.claude/reflections/backfill/last-run.json" in backfill_record["summary"], backfill_record
-    # Remove the PARENT too, not just the planted script's directory: the
-    # claude-runtime-mounts block far below asserts the projection takes
-    # ~/.claude/skills over, and an empty directory left here blocks it exactly
-    # as a full one would. `rmdir` rather than `rm -rf` so that anything else
-    # appearing under there fails loudly instead of being deleted silently.
+    # The claude-runtime-mounts check needs ~/.claude/skills gone, empty or not;
+    # rmdir fails loudly if anything else is there.
     workstation.succeed("rm -rf /home/jonathan/.claude/skills/session-reflect")
     workstation.succeed("rmdir /home/jonathan/.claude/skills")
     workstation.succeed(
@@ -2915,30 +2527,15 @@ in
         "systemctl --user reset-failed session-reflect-backfill.service'"
     )
 
-    # ── aggregator all-sources ingest (modules/nixos/aggregator-ingest-timer.nix) ──
-    # One user timer walks all nine aggregator sources every 30 min. The
-    # predecessor (aggregator-github-ingest) ran one source and had NO
-    # failure reporting at all: a broken run reached the journal and
-    # nowhere else. Both halves of the replacement are asserted here
-    # behaviourally, because presence-only checks on this module would
-    # pass with the notifier silently disabled — which is precisely the
-    # state it exists to prevent.
-    #
-    # Since 2026-08-16 the CLI itself IS in the VM closure (the unit execs
-    # a store path built by overlays/aggregator.nix, not a checkout), so
-    # `--help` and the Presidio-path assertion below run the real binary.
-    # The real all-sources command runs here despite the empty machine: source
-    # isolation lets it finish and report the expected GitHub auth failures.
-    # Synthetic exit-code cases still override ONLY ExecStart via a drop-in
-    # (the [Unit] section, and with it the OnFailure edge under test, stays
-    # the production one).
+    # aggregator-ingest (modules/nixos/aggregator-ingest-timer.nix): one user
+    # timer ingests every source and reports failures. The CLI is the real store
+    # binary from overlays/aggregator.nix; synthetic exit codes override only
+    # ExecStart, so the production [Unit] and its OnFailure edge stay.
     agg_timers = workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user list-timers --all'"
     )
-    # wantedBy = timers.target, proven by systemd rather than by a symlink
-    # stat: enabled (the install symlink resolved) AND active (the user
-    # manager actually armed it, so a tick will come).
+    # Enabled (the install symlink resolved) and active (the manager armed it).
     for prop, expected in [("is-enabled", "enabled"), ("is-active", "active")]:
         got = workstation.succeed(
             "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
@@ -2948,8 +2545,7 @@ in
             f"aggregator-ingest.timer {prop}={got!r}, expected {expected!r} "
             f"— the timer is not wanted by timers.target"
         )
-    # The github-only predecessor must be gone, not merely shadowed: a
-    # leftover unit file would keep ingesting one source on its own tick.
+    # aggregator-github-ingest must not exist, or it ingests on its own tick.
     workstation.fail("test -f /etc/systemd/user/aggregator-github-ingest.service")
     workstation.fail("test -f /etc/systemd/user/aggregator-github-ingest.timer")
 
@@ -2957,10 +2553,6 @@ in
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user cat aggregator-ingest.service'"
     )
-    # The timeout backstop that makes a wedged nine-source run fail
-    # (Type=oneshot disables TimeoutStartSec by default, which is how a hang
-    # becomes an unbounded "activating"). The OnFailure edge is exercised
-    # behaviourally further down.
     assert "GH_TOKEN=" not in agg_unit, (
         "aggregator unit must not inject a token: the App wrapper on its PATH "
         "loads the rotating host token at exec time, and an explicit GH_TOKEN "
@@ -2969,6 +2561,8 @@ in
     assert "github-readonly-pat" not in agg_unit, (
         f"aggregator unit still references the retired agenix copy:\n{agg_unit}"
     )
+    # TimeoutStartSec is the backstop that makes a wedged run fail: Type=oneshot
+    # disables it by default, so a hang stays "activating" forever.
     assert "TimeoutStartSec=" in agg_unit, (
         f"aggregator-ingest.service lost its TimeoutStartSec backstop:\n{agg_unit}"
     )
@@ -2980,12 +2574,8 @@ in
             f"spins the fans up every 30 minutes:\n{agg_unit}"
         )
 
-    # AGGREGATOR_NOTIFY_COMMAND: present, NON-EMPTY, and executable. All
-    # three matter. `Environment=AGGREGATOR_NOTIFY_COMMAND=` (the empty
-    # spelling) and a mistyped program are the two shapes the aggregator
-    # documents as historically silent-in-the-wrong-direction; a config
-    # that produced either would let this unit run for months believing
-    # notifications were on while they were off.
+    # AGGREGATOR_NOTIFY_COMMAND must be non-empty and executable: an empty value
+    # or a mistyped program leaves notifications silently off.
     import re as _re
     m = _re.search(r'Environment="AGGREGATOR_NOTIFY_COMMAND=([^"]*)"', agg_unit)
     assert m, (
@@ -3005,46 +2595,31 @@ in
         "| awk -F= '/^ExecStart=/{print $2}' | tr -d '\"'"
     ).strip()
     agg_script = workstation.succeed(f"cat {agg_exec}")
-    # ── The unit must run a DEPLOYED ARTIFACT, not a working tree ──
-    #
-    # Regression lock for the defect fixed on 2026-08-16. ExecStart had
-    # been a store path the whole time, and the timer still ran whatever
-    # was checked out in ~/Repos/aggregator, because the wrapper's last
-    # line was `exec uv run --directory /home/jonathan/Repos/aggregator`.
-    # Everything a reviewer would naturally glance at — the unit file, the
-    # ExecStart= line, `systemctl cat` — looked correct. Four PRs went by.
-    #
-    # So the assertion is on the wrapper's TEXT, not on ExecStart: no path
-    # under /home/ may appear in the program this unit runs, at all. The
-    # aggregator keeps its state under ~/.local/share and reads sources
-    # from ~/Dropbox etc, but it resolves those itself at runtime from
-    # $HOME — none of it belongs in the wrapper, so a blanket ban here has
-    # no legitimate casualty and no wording for a future edit to slip past.
+    # The unit must run a deployed artifact: a store-path wrapper can still exec
+    # uv run --directory on the checkout, so no /home/ path may appear in its
+    # text. The aggregator resolves its paths from $HOME at runtime.
     assert "/home/" not in agg_script, (
         "aggregator-ingest's wrapper references a home-directory path, so "
         "the unit is running (or reading) a developer working tree rather "
         "than a store path pinned in flake.lock. This is the exact defect "
         f"the 2026-08-16 packaging change closed:\n{agg_script}"
     )
-    # `uv run` by name, separately: it is the specific mechanism that both
-    # ran the tree AND wrote to it (venv resolve/sync, uv.lock) from an
-    # unattended systemd unit. `uv` is no longer even in runtimeInputs.
+    # `uv run` by name: it both runs the tree and writes to it (venv sync,
+    # uv.lock) from an unattended unit.
     assert "uv run" not in agg_script, (
         f"aggregator wrapper must not shell out to `uv run`:\n{agg_script}"
     )
-    # GitHub authentication belongs to the App-token gh wrapper on PATH
-    # (home/gh-host-token.nix), which loads the rotating host token at exec.
-    # A copied token in this wrapper would expire independently and shadow it.
+    # GitHub auth belongs to the App gh wrapper on PATH; a copied token would
+    # expire on its own and shadow it.
     assert "GH_TOKEN" not in agg_script, (
         f"aggregator wrapper must not export a copied GitHub token:\n{agg_script}"
     )
     assert "github-readonly-pat" not in agg_script, (
         f"aggregator wrapper still references the retired agenix copy:\n{agg_script}"
     )
-    # `exec`, so the CLI's exit status is the unit's exit status. Anything
-    # that captures and re-raises the status by hand can zero it (PR #67),
-    # and a zeroed 3 is a run that dropped data reported as success. The
-    # exec'd program must be a store path — parsed out and probed below.
+    # exec, so the CLI's exit status is the unit's: re-raising it by hand can
+    # zero a 3, a run that dropped data. The exec'd program must be a store
+    # path.
     agg_exec_lines = [
         ln.strip() for ln in agg_script.splitlines() if ln.strip().startswith("exec ")
     ]
@@ -3056,15 +2631,9 @@ in
         f"aggregator wrapper execs {agg_cli!r}, which is not a store path:\n{agg_script}"
     )
 
-    # The `gh` this unit resolves is the GitHub App wrapper
-    # (home/gh-host-token.nix), proven by behaviour rather than by naming a
-    # store path: run it from the unit's own PATH, as jonathan, in a HOME
-    # that holds no host token, and it must refuse with the wrapper's
-    # message — not fall through to pkgs.gh and whatever credential the
-    # keyring holds (the founder's PAT until it is revoked). Together with
-    # the GH_TOKEN bans above this is the "ingest can never reach GitHub as
-    # the founder" guarantee; a `runtimeInputs = [ pkgs.gh ... ]` regression
-    # passes every assertion before this one.
+    # The gh on the unit's PATH must be the App wrapper: in a HOME with no host
+    # token it refuses with its own message instead of falling through to
+    # pkgs.gh and the keyring's credential.
     m = _re.search(r'^export PATH="([^"]*?)(?::\$PATH)?"', agg_script, _re.M)
     assert m, f"aggregator wrapper has no runtimeInputs PATH line:\n{agg_script}"
     agg_path = m.group(1)
@@ -3079,17 +2648,15 @@ in
         f"from the ingest unit:\n{gh_no_token}"
     )
 
-    # Same ban on the unit body — narrower wording because a future
-    # ReadWritePaths=/home/... could be legitimate, whereas naming the
-    # checkout never is.
+    # Same ban on the unit body, narrower because a ReadWritePaths=/home/...
+    # could be legitimate, while naming the checkout never is.
     assert "Repos/aggregator" not in agg_unit, (
         f"aggregator-ingest.service still names the dev checkout:\n{agg_unit}"
     )
 
-    # Behavioural half: the packaged CLI runs to completion in a machine
-    # that has no aggregator checkout at all. A static path assertion
-    # cannot tell a complete deployed artifact from a store path whose
-    # dependencies live somewhere else.
+    # The packaged CLI must run with no checkout on the machine: a path check
+    # cannot tell a complete artifact from one whose dependencies live
+    # elsewhere.
     workstation.succeed("test ! -e /home/jonathan/Repos/aggregator")
     workstation.succeed(f"test -x {agg_cli}")
     agg_cli_out = workstation.succeed(f"su - jonathan -c '{agg_cli} --help' 2>&1")
@@ -3097,42 +2664,21 @@ in
         f"packaged aggregator CLI did not print its usage:\n{agg_cli_out}"
     )
 
-    # ── Presidio must be on the FULL path, not the regex fallback ──
-    #
-    # aggregator/core/scrub.py falls back to regex-only PII detection when
-    # the spaCy model Presidio is configured for (en_core_web_lg) is not
-    # installed. That fallback is silent in every way that would surface
-    # it: the run exits 0, the row is still stamped with the
-    # "presidio+gitleaks/v1" scrub fingerprint, and nothing rescrubs it.
-    # Packaging the app is exactly the change that could drop the model —
-    # it is not on PyPI and therefore not in uv.lock — so the assertion
-    # lives here rather than in a comment. See overlays/aggregator.nix.
-    #
-    # The warning goes to stderr at import time, so `--help` above already
-    # exercised it; assert on that output rather than paying a second
-    # model load on a CI VM.
+    # Presidio must be on the full path. Without its spaCy model
+    # (en_core_web_lg, not on PyPI; see overlays/aggregator.nix) scrub.py
+    # silently falls back to regex-only, exits 0 and keeps the presidio
+    # fingerprint. The warning goes to stderr at import, so the --help output
+    # holds it.
     assert "Presidio unavailable" not in agg_cli_out, (
         "the packaged aggregator degraded to regex-only PII scrubbing — "
         "en_core_web_lg is missing from the closure, and a degraded scrub "
         f"is indistinguishable from a healthy one downstream:\n{agg_cli_out}"
     )
 
-    # ── aggregator schema-skew detector (modules/nixos/aggregator-schema-health.nix) ──
-    #
-    # This unit exists because the ingest timer asserted above CANNOT detect
-    # its own most damaging failure. On 2026-08-27 the aggregator's MCP reader
-    # moved to cache schema 6 while the writer pinned in flake.lock stayed at
-    # 5. migrate() ends by stamping PRAGMA user_version with the writer's own
-    # constant, so every 30-minute tick re-stamped the cache back down to 5
-    # and EXITED 0 doing it. OnFailure cannot see a successful run; the
-    # in-process notifier had nothing to say. Recall was 100% dead for three
-    # days and no channel on this host said a word.
-    #
-    # The assertions below are behavioural for the same reason the ingest
-    # ones are: a presence-only check would pass against a detector that
-    # silently reported everything as healthy, which is precisely the state
-    # it exists to prevent. So the real generated script is RUN, against
-    # stub probes that produce each verdict, and its routing is asserted.
+    # Schema-skew detector (modules/nixos/aggregator-schema-health.nix). The
+    # ingest timer cannot see skew: migrate() stamps user_version with the
+    # writer's own constant, so a writer behind the MCP reader exits 0 every
+    # tick. The real script runs against stub probes for each verdict.
     for prop, expected in [("is-enabled", "enabled"), ("is-active", "active")]:
         got = workstation.succeed(
             "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
@@ -3143,10 +2689,8 @@ in
             f"{expected!r} — the detector is not armed, so nothing is "
             "watching whether recall works"
         )
-    # Later cases drive the service directly and inspect ExecMainStatus.
-    # Stop the wall-clock trigger after proving it is armed; otherwise an
-    # hour boundary can start a second run between those two operations and
-    # temporarily reset ExecMainStatus to 0 while the new run is activating.
+    # Later cases read ExecMainStatus; an armed timer could start a run in
+    # between and reset it to 0.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user stop aggregator-schema-health.timer'"
@@ -3170,23 +2714,10 @@ in
         f"[Install]); is-enabled={health_notify_enabled!r}"
     )
 
-    # ── The unit must NAME the writer; a PATH search can never find one ──
-    #
-    # Measured on dellan 2026-08-31 09:50, this check had NEVER been able to
-    # pass — not on that run, but on any run since it was deployed. Its
-    # Environment= carried only the NixOS default user-unit PATH (coreutils,
-    # findutils, gnugrep, gnused, systemd) and no `aggregator` has ever been
-    # on it, so the probe's PATH fallback found nothing and every single tick
-    # reported "the aggregator WRITER's schema version could not be determined
-    # (looked at no `aggregator` on PATH)" — while recording Result=success.
-    # A detector structurally incapable of a healthy verdict is worse than an
-    # absent one: it occupies the slot.
-    #
-    # Asserted EQUAL TO `agg_cli` — the store path aggregator-ingest.service
-    # actually execs, pulled out of its wrapper above — rather than merely
-    # "looks like a store path". The writer under test has to be THE writer
-    # that stamps the cache; comparing the reader against some other
-    # aggregator answers a question nobody asked, and does it confidently.
+    # The unit must name the writer: the user-unit PATH has no aggregator, so a
+    # search ends "could not be determined" while the unit succeeds. It must be
+    # agg_cli, the store path the ingest service execs and that stamps the
+    # cache.
     mw = _re.search(r'Environment="AGGREGATOR_WRITER_BIN=([^"]*)"', health_unit)
     health_writer = mw.group(1) if mw else ""
     assert health_writer == agg_cli, (
@@ -3198,13 +2729,8 @@ in
         f"{health_unit}"
     )
 
-    # And the name must RESOLVE, here, to something a schema version can be
-    # read out of. Asserting the variable alone would pass against a store
-    # path with no site-packages behind it — which reports UNVERIFIED in
-    # precisely the same way as no variable at all, i.e. the assertion would
-    # be green on the bug. The probe follows the Nix wrapper chain from the
-    # binary to lib/python3*/site-packages/aggregator/core/store.py; this
-    # walks the same hop and requires the constant to be there.
+    # The name must also lead to a readable schema version; a store path with
+    # no site-packages reports UNVERIFIED, like no variable.
     workstation.succeed(f"test -x {health_writer}")
     writer_schema = workstation.succeed(
         f"inner=$(grep -o '/nix/store/[^\" ]*/bin/aggregator' {health_writer} "
@@ -3226,44 +2752,23 @@ in
     ).strip()
     health_script = workstation.succeed(f"cat {health_exec}")
 
-    # Same blanket ban the ingest wrapper carries, and for a sharper reason
-    # here: this script's whole job is to compare a DEPLOYED writer against a
-    # developer checkout, which makes a literal home path a tempting and
-    # plausible edit. It resolves $HOME at runtime instead.
+    # The same /home/ ban as the ingest wrapper; it resolves $HOME at runtime.
     assert "/home/" not in health_script, (
         "the schema-health script names a home-directory path; it must "
         f"resolve $HOME at runtime instead:\n{health_script}"
     )
 
-    # ── The detector must never invoke the thing it is checking ──
-    #
-    # Regression lock, and the subtlest failure available here. The
-    # aggregator CLI calls store.migrate() on every subcommand except
-    # `embed`, and migrate() WRITES PRAGMA user_version. So a probe that
-    # shelled out to `aggregator status` would re-stamp the cache at the
-    # writer's old version — performing the exact damage it was asked to
-    # report on, every hour, while looking like a health check. The probe
-    # reads the cache read-only and reads two source files as text.
+    # The detector must never run the aggregator CLI: every subcommand but embed
+    # calls store.migrate(), which writes user_version and would cause the
+    # skew it reports.
     for forbidden in ["aggregator status", "aggregator query", "aggregator ingest"]:
         assert forbidden not in health_script, (
             f"the schema-health script invokes `{forbidden}`, which calls "
             f"migrate() and re-stamps the cache it is measuring:\n{health_script}"
         )
 
-    # ── The probe is the PACKAGED one, a sibling of the writer ──
-    #
-    # Until 2026-09-05 this script ran the probe out of a developer checkout
-    # (`python3 $HOME/Repos/aggregator/aggregator/health/schema_probe.py`) —
-    # the one place every other aggregator unit here is forbidden to touch,
-    # and a path that does not exist on this VM (asserted above), so the real
-    # probe could never run here and a healthy verdict was unreachable on any
-    # fresh machine. The aggregator now installs the probe as a console
-    # script, `aggregator-schema-probe`, in the same derivation as
-    # `aggregator` and `aggregator-mcp` (overlays/aggregator.nix wraps all
-    # three), and the script defaults to THAT. Parsed out of the script's own
-    # AGGREGATOR_SCHEMA_PROBE `:-` default and compared against
-    # `agg_cli`, the store path the ingest unit execs: same directory means
-    # the probe is built from the very rev it measures as the writer.
+    # The probe is parsed from the script's AGGREGATOR_SCHEMA_PROBE default and
+    # must share agg_cli's directory, so it is built from the rev it measures.
     mp = _re.search(
         r':-(/nix/store/[^}]*/bin/aggregator-schema-probe)\}', health_script
     )
@@ -3280,23 +2785,14 @@ in
     )
     workstation.succeed(f"test -x {health_probe}")
 
-    # Invariant: unprivileged user-namespace sandboxing works for jonathan.
-    # The git-broker MCP depends on it; catches e.g. hardening that
-    # disables user namespaces.
+    # The git-broker MCP needs unprivileged user namespaces for jonathan.
     workstation.succeed(
         "su - jonathan -c 'bwrap --ro-bind / / --dev /dev --proc /proc true'"
     )
 
-    # ── Behavioural: the REAL probe runs from the store, on a bare machine ──
-    #
-    # No checkout, no ~/.claude.json naming a reader, no cache: the only
-    # honest verdict is could-not-measure, exit 30. What the run proves is
-    # the half that was unprovable while the probe lived in a checkout — the
-    # packaged entry point imports, follows the WRITER's wrapper chain (the
-    # same hop the shell walk above took) and reads the constant out of it.
-    # The number it reports must equal the one grep found; a probe that could
-    # not follow the chain reports writer_version null and STILL exits 30,
-    # which is why the exit code alone is not the assertion.
+    # On a bare machine the real probe says could-not-measure, exit 30. Its
+    # writer version must equal grep's, since a probe that cannot follow the
+    # wrapper chain also exits 30.
     import json as _json
     rc, out = workstation.execute(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
@@ -3323,28 +2819,16 @@ in
         f"skew:\n{out}"
     )
 
-    # ── Behavioural: drive the REAL script with stub probes ──
-    #
-    # The real probe can only ever say 30 on this machine, so the routing of
-    # every OTHER verdict is driven with stubs: that the script announces
-    # each one under the right headline, that a healthy verdict is genuinely
-    # silent, and that a verdict it does not recognise is announced rather
-    # than assumed benign. The stubs are executables, because that is what
-    # the override names now — the script execs `$probe` directly instead of
-    # feeding a file to python3.
-    #
-    # notify-send has no daemon to talk to in this VM, so it fails and the
-    # script logs the fallback line. That is deliberate: the journal marker
-    # is emitted FIRST and unconditionally, which is exactly why it — and not
-    # the toast — is what a headless test asserts on.
+    # The real probe can only return 30 here, so other verdicts come from stubs.
+    # notify-send fails with no daemon; the journal marker is written first and
+    # is what this asserts on.
     workstation.succeed("mkdir -p /home/jonathan/probe-stubs")
     for code, needle in [
         (0, None),
         (20, "AGGREGATOR RECALL IS DEAD"),
         (10, "will break on the next ingest tick"),
         (30, "UNVERIFIED"),
-        # An exit code the script does not know about. A future probe state
-        # must surface as noise, never as silence.
+        # Unknown exit codes must surface as noise, never silence.
         (77, "unrecognised status 77"),
     ]:
         stub = f"/home/jonathan/probe-stubs/probe{code}.sh"
@@ -3353,18 +2837,13 @@ in
             f"exit {code}\\n' > {stub}"
         )
         workstation.succeed(f"chown jonathan {stub} && chmod +x {stub}")
-        # Clear the debounce stamp between cases: it is per-24h and would
-        # otherwise suppress every case after the first, turning four
-        # assertions into one.
+        # Clear the debounce stamp between cases: it lasts 24h and would
+        # suppress every case after the first.
         workstation.succeed(
             "rm -f /home/jonathan/.local/state/aggregator/schema-skew-notified"
         )
-        # `execute`, not `succeed` with `|| true`: the EXIT CODE is half the
-        # assertion now, and swallowing it is how the original defect passed
-        # review. Until 2026-08-31 every verdict — writer behind, cache dead,
-        # could-not-measure — fell through one `exit 0`, so OnFailure never
-        # fired and systemd recorded green while the check had never once been
-        # able to pass. The probe's code is now the unit's code, verbatim.
+        # `execute`, not `succeed` with `|| true`: the exit code is half the
+        # assertion, since the probe's code is the unit's code.
         rc, out = workstation.execute(
             "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
             f"AGGREGATOR_SCHEMA_PROBE={stub} {health_exec} 2>&1'"
@@ -3390,15 +2869,9 @@ in
                 f"announcement, leaving a headline with no diagnosis:\n{out}"
             )
 
-    # ── Daemon poke: the unit as systemd runs it, not the script by hand ──
-    #
-    # Everything above invoked the ExecStart script from a login shell. This
-    # starts the real unit — the one carrying Environment= and the OnFailure
-    # edge — and reads the verdict back the way an operator would, from
-    # ExecMainStatus and the journal. It must be the unit's OWN status (30,
-    # for the same reason as the direct run above: no cache to read) and not
-    # a 1 from a script that died before announcing; and the announcement
-    # must reach the journal without a notification daemon.
+    # The real unit as systemd runs it: ExecMainStatus must be the probe's 30
+    # (no cache), not a 1 from a script that died before announcing, and the
+    # announcement must reach the journal without a notification daemon.
     workstation.execute(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user start aggregator-schema-health.service'"
@@ -3422,45 +2895,34 @@ in
         "the unit's verdict did not reach the journal — the one channel that "
         f"works without a notification daemon:\n{health_log}"
     )
-    # ...and it must be the PROBE's verdict, not the script's own
-    # missing-probe branch, which announces the same headline with the same
-    # exit code. Only the real probe says this.
+    # It must be the probe's verdict, not the script's missing-probe branch,
+    # which has the same headline and exit code.
     assert "CANNOT BE VERIFIED" in health_log, (
         "exit 30 + UNVERIFIED reached the journal, but without the probe's "
         "own summary — i.e. the unit never ran the packaged probe and took "
         f"the missing-probe branch instead:\n{health_log}"
     )
-    # The run left the shared failure record a Claude session reads, carrying
-    # the probe's own code.
     health_record = user_failure_record("aggregator-schema-health")
     assert health_record["exit_status"] == "30", health_record
-    # The OnFailure edge fired, and its notifier recognised that the check
-    # had already announced this very run (the invocation-id marker), so it
-    # journals the suppression instead of raising a second toast. Async, so
-    # poll — the notifier is dispatched after the failing unit settles.
+    # The OnFailure notifier sees that the check already announced this run (the
+    # invocation-id marker) and journals the suppression instead of a second
+    # toast. It runs after the failing unit settles, so poll.
     workstation.wait_until_succeeds(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "journalctl --user -u aggregator-schema-health-failure-notify.service "
         "--no-pager' | grep -q 'not raising a second notification'",
         timeout=60,
     )
-    # Leave the unit clean for anything later in this lane.
     workstation.execute(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user reset-failed aggregator-schema-health.service'"
     )
 
-    # ── Silence must mean "verified", never "could not tell" ──
-    #
-    # The probe file absent is the state a tidying edit would most plausibly
-    # turn into an early `exit 0`. It must announce AND exit non-zero, so the
-    # OnFailure edge asserted above fires as a second backstop.
+    # Silence must mean verified, never could-not-tell: a missing probe file
+    # must announce and exit non-zero, so OnFailure fires as a second backstop.
     workstation.succeed(
         "rm -f /home/jonathan/.local/state/aggregator/schema-skew-notified"
     )
-    # `execute`, not `succeed`: a non-zero exit is the ASSERTION here, not a
-    # test failure, and `succeed` would reject the very behaviour being
-    # checked.
     missing_rc, missing_out = workstation.execute(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         f"AGGREGATOR_SCHEMA_PROBE=/nonexistent/probe.py {health_exec} 2>&1'"
@@ -3477,17 +2939,8 @@ in
         f"detector itself crashed'. Got rc={missing_rc}:\n{missing_out}"
     )
 
-    # ── The OnFailure notifier must not become an hourly siren ──
-    #
-    # Making an unhealthy verdict fail the unit has an obvious opposite
-    # failure: `notify-send -u critical` from OnFailure on every tick is a
-    # channel an operator mutes, and a muted channel is the silence we
-    # started from. Before this change the notifier had NO debounce at all,
-    # so exiting non-zero without fixing it would have made things worse.
-    #
-    # Two suppression grounds, and they are asserted separately because they
-    # cover different cases and a single "it stayed quiet" check would pass
-    # with either one broken.
+    # The OnFailure notifier must not toast every tick. Its two suppression
+    # grounds are tested apart, since one quiet check passes with either broken.
     health_notify_exec = workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user cat aggregator-schema-health-failure-notify.service' "
@@ -3496,11 +2949,8 @@ in
     marker = "/home/jonathan/.local/state/aggregator/last-announced-invocation"
     down_stamp = "/home/jonathan/.local/state/aggregator/detector-down-notified"
 
-    # (1) The check already announced THIS run. It stamps its own
-    # $INVOCATION_ID when it speaks; systemd hands the notifier the triggering
-    # unit's id in $MONITOR_INVOCATION_ID. Matching ids mean the verdict is
-    # already in the journal and already toasted under its own 24h debounce,
-    # so a second critical toast about one fault is pure nag.
+    # (1) The check already announced: it stamps $INVOCATION_ID, and systemd
+    # hands the notifier the triggering unit's id as $MONITOR_INVOCATION_ID.
     workstation.succeed(f"rm -f {down_stamp}")
     workstation.succeed("mkdir -p /home/jonathan/.local/state/aggregator")
     workstation.succeed(f"echo deadbeef > {marker} && chown jonathan {marker}")
@@ -3515,15 +2965,10 @@ in
     )
     workstation.fail(f"test -f {down_stamp}")
 
-    # (2) The check died WITHOUT announcing — killed, reaped by
-    # TimeoutStartSec, dead before it could speak. This is the only case the
-    # notifier's toast is for, and it must survive. A mismatched marker is
-    # the discriminator, so this run differs from the one above by one byte.
-    #
-    # Deliberately NOT branching on the exit status instead: a script that
-    # dies under `set -e` before announcing also exits non-zero with
-    # result=exit-code, and suppressing there would silence the
-    # detector-is-down report entirely — the one report with no other channel.
+    # (2) The check died without announcing (killed, or reaped by
+    # TimeoutStartSec), which is what the toast is for. Only the marker, one
+    # byte off from (1), tells them apart: a set -e death also exits non-zero,
+    # and suppressing it would silence the detector-down report.
     workstation.succeed(f"echo somethingelse > {marker}")
     down_out = workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
@@ -3537,13 +2982,9 @@ in
     assert "aggregator-schema-health FAILED" in down_out, (
         f"the detector-down journal marker is missing:\n{down_out}"
     )
-    # ARMED IF AND ONLY IF DELIVERED. An undelivered popup must not buy a day
-    # of silence — the next failing tick has to try again — and a delivered
-    # one must arm, or the debounce does nothing and the toast goes hourly.
-    # Asserted as an equivalence rather than a fixed expectation because
-    # whether this VM has a notification daemon on the session bus is not a
-    # property this test gets to assume: an earlier revision of these
-    # assertions did assume it, and was wrong.
+    # Armed if and only if delivered: an undelivered popup must not buy a day of
+    # silence, and a delivered one must arm. An equivalence, since the VM may or
+    # may not have a notification daemon.
     delivered = "notify-send failed" not in down_out
     stamp_armed = workstation.execute(f"test -f {down_stamp}")[0] == 0
     assert stamp_armed == delivered, (
@@ -3565,16 +3006,8 @@ in
         f"becomes an hourly critical toast — a channel that gets muted:\n{debounced}"
     )
 
-    # ── The 24h debounce, and its recovery path ──
-    #
-    # Two halves. The debounce keeps a standing fault (this one is
-    # persistent-until-a-human-acts) from becoming an hourly toast, because a
-    # nagged operator mutes the channel. The recovery half is the one with no
-    # precedent in this repo to copy: OnFailure notifiers never see the
-    # healthy case, so they never clear their stamp. This unit runs on a
-    # timer and does — without which a fault fixed and re-broken inside 24h
-    # would be silently suppressed the second time, and the second time is
-    # the one that proves the fix did not hold.
+    # A healthy run clears the stamp, or a fault fixed and broken again within
+    # 24h would be suppressed the second time.
     stamp = "/home/jonathan/.local/state/aggregator/schema-skew-notified"
     workstation.succeed(f"rm -f {stamp}")
     workstation.succeed("mkdir -p /home/jonathan/.local/state/aggregator")
@@ -3586,15 +3019,8 @@ in
     )
     workstation.fail(f"test -f {stamp}")
 
-    # BOTH stamps, and the second one is the whole reason recovery lives here.
-    # The detector-down stamp is armed by the OnFailure notifier, which by
-    # construction never sees a healthy run — OnFailure only fires on failure
-    # — so it can never clear its own debounce. That is the gap upstream's
-    # mkFailureNotify has and cannot close. This unit runs on a timer, sees
-    # the healthy case, and clears it; without that, a detector that failed,
-    # was fixed, and broke again inside 24h would be silently suppressed the
-    # second time — and the second time is the one that proves the fix did
-    # not hold.
+    # The detector-down stamp too: the OnFailure notifier arms it but never sees
+    # a healthy run, so only this timer-driven unit can clear it.
     workstation.succeed(f"touch {down_stamp} {marker} && chown jonathan {down_stamp} {marker}")
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
@@ -3603,38 +3029,17 @@ in
     workstation.fail(f"test -f {down_stamp}")
     workstation.fail(f"test -f {marker}")
 
-    # ── which aggregator units this host installs and arms ────────────────
-    #
-    # ENUMERATED, NOT SPOT-CHECKED. Every aggregator unit on this host is
-    # declared in this repo (the ingest and schema-health timers in
-    # modules/nixos, the MCP backend in home/aggregator-mcp-backend.nix); the
-    # aggregator's own home-manager module is deliberately not imported, so
-    # nothing upstream can add a unit here on a pin bump. These two sets pin
-    # that: a new name fails the lane until someone dispositions it, and the
-    # question to ask of it is "does it write to cache.db".
-    #
-    # The embedding pipeline (embed worker + timer, llama-server embed server,
-    # seed unit) was removed on 2026-10-12: its backfill pinned ~12 cores for
-    # weeks. Search answers from FTS5 alone without it — the query path
-    # degrades when the embed socket is absent. Its absence is asserted here so
-    # a later edit cannot bring the backfill back as a side effect.
-    #
-    # `list-unit-files` rather than `list-timers`: a unit file that exists but
-    # was never started would not appear in list-timers. It spans both search
-    # paths — /etc/systemd/user for the NixOS-level timers and
-    # ~/.config/systemd/user for home-manager units.
+    # The aggregator units this host installs, all declared here (the
+    # aggregator's HM module is not imported), so a new name fails until someone
+    # decides on it. The embedding pipeline stays out: its backfill pins many
+    # cores. list-unit-files, because list-timers omits a unit never started.
     agg_timer_files = sorted(set(workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user list-unit-files --no-legend \"aggregator-*.timer\"' "
         "| awk '{print $1}'"
     ).split()))
-    # `aggregator-schema-health.timer` never writes: it opens the cache
-    # `mode=ro` and reads two source files as text, and it never invokes the
-    # aggregator CLI at all — which matters because every CLI subcommand but
-    # `embed` calls migrate(), and migrate() stamps PRAGMA user_version.
-    # modules/nixos/aggregator-schema-health.nix carries the reasoning; the
-    # assertions further up in this file exercise the script and pin that it
-    # names no `aggregator status`.
+    # The schema-health timer never writes: it opens the cache mode=ro and never
+    # runs the CLI, whose subcommands call migrate().
     assert agg_timer_files == [
         "aggregator-ingest.timer",
         "aggregator-schema-health.timer",
@@ -3648,16 +3053,10 @@ in
         "back). Decide that deliberately, then add it to this list."
     )
 
-    # AND ASK THE SAME QUESTION WITHOUT ASSUMING THE UNIT TYPE: a service,
-    # path or socket unit carrying its own [Install] WantedBy is pulled in by
-    # a target directly and would never show up in a timer list. Pin WHICH
-    # aggregator units are ARMED, i.e. carry a WantedBy some target can
-    # follow. The shared MCP backend is armed on purpose so every stdio client
-    # can remain a tiny proxy. The health timer is armed on purpose — a
-    # detector that only runs when someone remembers to run it is not a
-    # detector — and its two services are deliberately NOT here: the check
-    # service is started by its timer and the failure-notify service is
-    # OnFailure-only, asserted `static` above.
+    # The same check without assuming the unit type: a unit with its own
+    # [Install] WantedBy never shows in a timer list. The MCP backend is armed
+    # so stdio clients stay tiny proxies; the health check and failure-notify
+    # services start from the timer and OnFailure, so neither is listed.
     agg_all_units = sorted(set(workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user list-unit-files --no-legend \"aggregator-*\"' "
@@ -3687,12 +3086,8 @@ in
         f"purpose (2026-10-12): {agg_embed_left}"
     )
 
-    # Stop the timer before driving the unit by hand. The timer carries
-    # OnBootSec=5min + Persistent=true, so on a slow lane it can fire the
-    # service underneath these assertions and make the marker counts
-    # nondeterministic. Everything below is expressed as a DELTA against a
-    # baseline captured after the stop, so an autonomous fire that already
-    # happened is harmless.
+    # OnBootSec plus Persistent can fire the timer under these assertions, so
+    # stop it. Everything below is a delta against a baseline taken after.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user stop aggregator-ingest.timer aggregator-ingest.service; true'"
@@ -3701,19 +3096,17 @@ in
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user reset-failed aggregator-ingest.service; true'"
     )
-    # The VM has no internet, so every unit start below would sit out the
-    # wrapper's full 120 s network wait. The unit does not set this
-    # variable, so the user manager's environment reaches it. Unset again
-    # where the timer is re-armed.
+    # The VM has no internet, so every unit start would sit out the wrapper's
+    # full network wait. The unit does not set this variable, so the user
+    # manager's environment reaches it; it is unset where the timer is re-armed.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user set-environment AGGREGATOR_NETWORK_WAIT_SEC=4'"
     )
 
-    # Each failing run rewrites the shared failure record for THAT run
-    # (lib/unit-failure.nix, the unit's own ExecStopPost — done before
-    # `systemctl --user start` returns), so "this run was recorded" is the
-    # record's invocation id equalling the unit's.
+    # Each failing run rewrites the failure record from its own ExecStopPost
+    # before start returns, so a recorded run is one whose invocation id
+    # matches.
     def agg_assert_recorded(what):
         invocation = workstation.succeed(
             "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
@@ -3731,13 +3124,9 @@ in
             "journalctl --user -u aggregator-ingest.service --no-pager' || true"
         )
 
-    # (1) The real generated wrapper, invoked directly with no GitHub App
-    # host token (the VM mints none) and no gh keyring either. Supply the
-    # same CA environment as the production unit so this probe reaches the
-    # GitHub source instead of stopping at the wrapper's TLS preflight. It
-    # must run the source-isolated all-sources pipeline, report GitHub as
-    # failed (the App wrapper refuses before gh runs), and exit non-zero
-    # rather than treating an empty API result as success.
+    # (1) The real wrapper with no App host token and no gh keyring. The
+    # production CA environment gets it past the TLS preflight; it must report
+    # GitHub failed and exit non-zero, not take an empty API result as success.
     workstation.succeed("install -d -m 0755 /run/aggregator-empty-gh-config")
     agg_auth_failure = workstation.fail(
         "su - jonathan -c 'env -u GH_TOKEN -u GITHUB_TOKEN "
@@ -3746,16 +3135,14 @@ in
         "AGGREGATOR_NETWORK_WAIT_SEC=4 "
         f"GH_CONFIG_DIR=/run/aggregator-empty-gh-config {agg_exec}' 2>&1"
     )
-    # The VM has no internet, so the wrapper's post-resume network wait must
-    # exhaust its (shortened) budget, say so, and still run the local
-    # sources rather than hanging or exiting early.
+    # No internet: the network wait must exhaust its shortened budget, say so,
+    # and still run the local sources.
     assert "aggregator-ingest: network not reachable after" in agg_auth_failure, (
         "wrapper's network wait did not report the offline path:\n"
         f"{agg_auth_failure}"
     )
-    # Every GitHub call fails and nothing is written. The error count is the
-    # aggregator's own query list, so it is matched, not hard-coded: a pin
-    # bump that adds or drops a query must not fail this lane.
+    # The error count comes from the aggregator's own query list, so it is
+    # matched, not hard-coded.
     m_gh = _re.search(
         r"github: added=0 updated=0 unchanged=0 skipped=0 errors=(\d+)",
         agg_auth_failure,
@@ -3788,10 +3175,9 @@ in
         "systemctl --user reset-failed aggregator-ingest.service'"
     )
 
-    # Offline gate (home/network-online-script.nix). The VM has no internet,
-    # so an offline run must not raise a desktop toast from either channel:
-    # the wrapper drops the in-process notifier, and the failure recorder
-    # writes its record but suppresses notify-send.
+    # Offline gate (home/network-online-script.nix): an offline run must not
+    # toast from either channel. The wrapper drops the in-process notifier, and
+    # the recorder suppresses notify-send.
     assert "offline run — in-process desktop notifier disabled" in agg_auth_failure, (
         "wrapper kept the in-process notifier on an offline run:\n"
         f"{agg_auth_failure}"
@@ -3806,9 +3192,8 @@ in
     TOAST_ATTEMPTS = ["unit-failure: toasted aggregator-ingest.service", "notify-send failed (no notification daemon"]
     assert not any(t in offline_journal for t in TOAST_ATTEMPTS), offline_journal
 
-    # (3) and (4) inject exact exit codes by overriding ONLY ExecStart. The
-    # rest of the unit — and with it the ExecStopPost recorder under test —
-    # stays exactly the production one.
+    # (3) and (4) override only ExecStart, so the ExecStopPost recorder under
+    # test stays the production one.
     def agg_dropin(exit_code):
         workstation.succeed(
             f"printf '#!/bin/sh\\nexit {exit_code}\\n' > /run/agg-exit && "
@@ -3832,9 +3217,8 @@ in
             "systemctl --user show -P ExecMainStatus aggregator-ingest.service'"
         ).strip()
 
-    # (3) Behavioural negative control: a CLEAN run (exit 0) must leave the
-    # unit healthy and must CLEAR the record. Without this, (2) and (4)
-    # would both pass on a recorder that wrote unconditionally.
+    # (3) Negative control: a clean run must leave the unit healthy and clear
+    # the record, or (2) and (4) pass on a recorder that writes unconditionally.
     agg_status = agg_dropin(0)
     assert agg_status == "0", f"exit-0 run reported ExecMainStatus={agg_status!r}"
     agg_state = workstation.succeed(
@@ -3846,10 +3230,8 @@ in
     )
     no_user_failure_record("aggregator-ingest")
 
-    # (4) The exit-3 contract. `aggregator ingest --all` exits 3 when the
-    # run COMPLETED but ended with a non-empty errors list — a partially
-    # successful run, which must still be loud. systemd has to treat 3 as a
-    # failure (no SuccessExitStatus= may creep in) and record it.
+    # (4) ingest --all exits 3 when the run completed with errors; systemd must
+    # treat 3 as a failure (no SuccessExitStatus=) and record it.
     agg_status = agg_dropin(3)
     assert agg_status == "3", (
         f"expected the injected exit 3 to reach systemd verbatim; "
@@ -3865,10 +3247,9 @@ in
     )
     agg_assert_recorded("an exit-3 run")
 
-    # Online branch: point the probe at a local listener. The next failing
-    # run must not add a suppression line and must go on to notify-send.
-    # Without this the gate could be stuck on "offline" and silence every
-    # real failure.
+    # Online branch: with the probe at a local listener, the next failing run
+    # must not log a suppression and must reach notify-send, or a gate stuck on
+    # offline would silence every failure.
     suppressed_before = agg_journal().count(SUPPRESSED)
     workstation.succeed(
         "systemd-run --unit=probe-listener "
@@ -3894,7 +3275,6 @@ in
     )
     workstation.succeed("systemctl stop probe-listener")
 
-    # Leave the VM clean for later assertions in this lane.
     workstation.succeed(
         "rm -rf /home/jonathan/.config/systemd/user/aggregator-ingest.service.d "
         "/run/agg-exit"
@@ -3908,24 +3288,9 @@ in
         "systemctl --user reset-failed aggregator-ingest.service'"
     )
 
-    # (5) TLS trust store. The unit must hand its process a CA bundle that
-    # OpenSSL can actually parse.
-    #
-    # Regression lock for 2026-08-15: the unit set neither SSL_CERT_FILE nor
-    # NIX_SSL_CERT_FILE, `uv run` supplies a python-build-standalone CPython
-    # whose compiled cafile (/etc/ssl/cert.pem) does not exist on NixOS, and
-    # the run therefore opened every HTTPS connection with ZERO trusted
-    # roots. ticktick — the only source that speaks HTTPS from python's
-    # stdlib — reported it as "self-signed certificate in certificate chain",
-    # which reads as a MITM and is not one. Nothing in this lane asserted the
-    # unit's trust store, which is why a config with no trusted CAs shipped
-    # green; that is the hole this block closes.
-    #
-    # Driven through systemd, ExecStart-only drop-in exactly like (3)/(4), so
-    # the [Service] Environment= block under test is the production one and
-    # the probe observes what the real ingest run would observe. The rest of
-    # the unit is untouched, so an exit-1 from the probe also re-proves the
-    # failure record — but this run must exit 0.
+    # (5) The unit gives its process a CA bundle OpenSSL can parse; without one
+    # uv's CPython has zero roots and ticktick reports a self-signed chain. An
+    # ExecStart-only drop-in, so the production Environment= is under test.
     workstation.succeed(
         "mkdir -p /home/jonathan/.config/systemd/user/aggregator-ingest.service.d && "
         "printf '[Service]\\nExecStart=\\nExecStart=%s %s\\n' "
@@ -3940,8 +3305,8 @@ in
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user start aggregator-ingest.service; true'"
     )
-    # Dump before asserting — once the assertion raises, the VM is torn down
-    # and the probe's own diagnosis is the only thing that explains why.
+    # Dump first: a failed assertion tears the VM down, and the probe's output
+    # is the only diagnosis.
     agg_ca_log = workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "journalctl --user -u aggregator-ingest.service -n 40 --no-pager' || true"
@@ -3984,20 +3349,16 @@ in
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user unset-environment AGGREGATOR_NETWORK_WAIT_SEC'"
     )
-    # Re-arm the timer stopped above. Separate call on purpose: a
-    # `VAR=x cmd1; cmd2` prefix scopes VAR to cmd1 only, so a second
-    # systemctl in the same `su -c` runs without XDG_RUNTIME_DIR and cannot
-    # reach the user bus.
+    # Separate call: VAR=x cmd1; cmd2 scopes VAR to cmd1, so a second systemctl
+    # in the same su -c would lack XDG_RUNTIME_DIR.
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user start aggregator-ingest.timer'"
     )
 
-    # ai-client-config-codex-sync — pull the latest renderer from
-    # claude-config before rendering Claude config into Codex. Exercise the
-    # real systemd unit against a local Git adapter shaped like claude-config
-    # (default branch master, renderer under codex/scripts/): no network, no
-    # test-only service path.
+    # ai-client-config-codex-sync pulls the latest renderer from claude-config
+    # before rendering, here through the real unit against a local repo shaped
+    # like claude-config (branch master, renderer under codex/scripts/).
     fixture = "/home/jonathan/.local/state/ai-client-config-sync/fixture"
     output = "/home/jonathan/.codex/claude-setup-mirror/test-output"
     network_output = "/home/jonathan/.codex/claude-setup-mirror/network-output"
@@ -4025,11 +3386,9 @@ in
         "/home/jonathan/Repos/sync-plugin-fixture/skills/external-plugin/SKILL.md && "
         "ln -s /home/jonathan/Repos/sync-plugin-fixture "
         "/home/jonathan/Repos/sync-plugin-link && "
-        # A collection shaped like the claude-config runtime projection:
-        # ~/.claude/agents is itself a symlink, and its entries are relative
-        # symlinks one hop further out, the way the skill farm is laid out.
-        # ~/Repos is hidden inside the renderer namespace (asserted below as
-        # repo-hidden), so any entry that survives as a symlink dangles.
+        # Shaped like the claude-config projection: ~/.claude/agents is a
+        # symlink, its entries relative symlinks one hop further out. ~/Repos is
+        # hidden in the renderer namespace, so any entry left a symlink dangles.
         "install -d -o jonathan -g users "
         "/home/jonathan/Repos/sync-projection-fixture/agents && "
         "install -d -o jonathan -g users "
@@ -4045,13 +3404,10 @@ in
         "printf 'credential-sentinel\\n' > /home/jonathan/.config/gh/leak-sentinel && "
         "ln -s /home/jonathan/.config/gh/leak-sentinel "
         "/home/jonathan/.claude/plugins/cache/leak-sentinel && "
-        # One level below the declared entry point, so the deliberate
-        # "nested symlinks stay symlinks" property is observable. The target is
-        # readable by the service (~/Repos is in BindReadOnlyPaths) but hidden
-        # inside the renderer namespace, so a cp -L regression shows up as
-        # nested-leak-visible rather than as an unrelated ENOENT failure —
-        # which is what a sentinel under ~/.config/gh would have produced,
-        # since ProtectHome=tmpfs keeps that directory from the service too.
+        # One level below the entry point, so nested symlinks staying symlinks
+        # is observable. ~/Repos is readable by the service but hidden from the
+        # renderer, so a cp -L regression shows as nested-leak-visible; a
+        # ~/.config/gh target would only give ENOENT under ProtectHome=tmpfs.
         "printf 'nested-secret\\n' > "
         "/home/jonathan/Repos/sync-source-fixture/nested-secret && "
         "ln -s /home/jonathan/Repos/sync-source-fixture/nested-secret "
@@ -4174,9 +3530,8 @@ in
     assert source_text == (
         "external-source\nmaterialized\nrepo-hidden\n"
         "external-plugin-source\nplugin-visible\nleak-hidden\n"
-        # A symlinked collection is walked, not copied wholesale: its entries
-        # arrive materialized, while a symlink one level deeper still stays a
-        # symlink and therefore dangles.
+        # A symlinked collection is walked, not copied: its entries arrive
+        # materialized, and a symlink one level deeper stays one and dangles.
         "projected-source\nprojected-materialized\nnested-leak-contained"
     ), source_text
     import json as _sync_json
@@ -4203,9 +3558,8 @@ in
             workstation.succeed(f"stat -c %i {output_root}").strip(),
             workstation.succeed(f"stat -c %i {pin}").strip(),
         )
-    # Mirror semantics: hand-made content where the mirror renders a file is
-    # blasted. A non-empty directory at ~/.codex/AGENTS.md must not make every
-    # hourly publish fail with rsync "cannot delete non-empty directory".
+    # Hand-made content where the mirror renders a file is replaced; a non-empty
+    # directory at ~/.codex/AGENTS.md must not fail every publish in rsync.
     workstation.succeed(
         "rm -f /home/jonathan/.codex/AGENTS.md && "
         "install -d -o jonathan -g users /home/jonathan/.codex/AGENTS.md/hand-made && "
@@ -4298,9 +3652,7 @@ in
     assert f"commit={expected_commit}" in success_text, success_text
     assert "ref=master" in success_text, success_text
 
-    # Renderer failure must surface its exact stage/status while preserving
-    # the last successful output. OnFailure may alert, but recovery data is
-    # durable and machine-readable for the next Claude/Codex session.
+    # A renderer failure records stage and status and keeps the last output.
     commit_renderer(
         "fail",
         "'import os, shutil' 'from pathlib import Path' 'home = Path.home()' "
@@ -4319,8 +3671,7 @@ in
     assert "stage=render" in failure_text, failure_text
     assert "status=7" in failure_text, failure_text
 
-    # A hung renderer cannot hold every later timer tick. Use the same
-    # environment seam to shrink only the test deadline.
+    # A hung renderer must not hold later ticks; the seam shortens the deadline.
     commit_renderer("hang", "'import time' 'time.sleep(30)'")
     workstation.succeed(
         user_systemctl
@@ -4366,12 +3717,10 @@ in
         f"{sync_script_text}"
     )
 
-    # Codex `--profile <name>` layers ~/.codex/<name>.config.toml over the
-    # mirrored config.toml. Those files sit outside the mirror, so the sync
-    # stages them as check input only: a loosening one blocks the whole
-    # publish, a harmless one passes, and neither is ever written or pruned.
-    # The stand-in renders first and then floors the staged profiles, the
-    # order and selection (glob + is_file) of claude-config's check.
+    # codex --profile <name> layers ~/.codex/<name>.config.toml over
+    # config.toml. Those files sit outside the mirror, so they are staged as
+    # check input only: a loosening one blocks the publish, and neither kind is
+    # written or pruned. The stand-in floors them as claude-config's check does.
     profile = "/home/jonathan/.codex/p.config.toml"
     profiles_seen = "/home/jonathan/.codex/claude-setup-mirror/profiles-seen"
     commit_renderer(
@@ -4408,7 +3757,6 @@ in
     failure_lines = workstation.succeed(f"cat {failure}").splitlines()
     assert "stage=render" in failure_lines, failure_lines
     assert "status=1" in failure_lines, failure_lines
-    # Nothing from the failed run reached the live home.
     assert workstation.succeed(f"cat {output}").strip() == "v2"
     assert workstation.succeed("cat /home/jonathan/.codex/AGENTS.md").strip() == "stable"
     workstation.fail(f"test -e {profiles_seen}")
@@ -4470,9 +3818,8 @@ in
         + "AI_CLIENT_CONFIG_CLAUDE_STATE_OUTPUT'"
     )
 
-    # The feature VM has no GitHub App host token. Production's default HTTPS
-    # remote must therefore fail closed before network access, name
-    # authentication as the stage, and give an actionable repair command.
+    # No App host token here, so the default HTTPS remote must fail closed
+    # before network access, name auth as the stage and give a repair command.
     workstation.succeed(
         user_systemctl + " reset-failed ai-client-config-codex-sync.service'"
     )
@@ -4489,9 +3836,8 @@ in
         "missing GitHub auth must name exact recovery command:\\n"
         f"{sync_journal}"
     )
-    # URL userinfo and an explicit default HTTPS port remain valid GitHub
-    # remotes. They must take the same App-token auth branch, not the generic
-    # no-helper branch.
+    # URL userinfo and an explicit default port are still GitHub remotes and
+    # must take the same App-token branch.
     for github_remote in [
         "https://git@github.com/private/repo.git",
         "https://github.com:443/private/repo.git",
@@ -4514,12 +3860,9 @@ in
         user_systemctl + " unset-environment AI_CLIENT_CONFIG_REMOTE'"
     )
 
-    # GitHub App private key (modules/nixos/github-app-broker): only the
-    # github-app system user can read it. jonathan — every agent on the
-    # laptop — gets installation tokens and the GitHub MCP from the broker's
-    # sockets, never the key. The key here is the fixture agenix opens in
-    # this VM (tests/lib/github-app-key-fixture.nix); the fake API on
-    # 127.0.0.1 accepts only JWTs that verify against it.
+    # The GitHub App key (modules/nixos/github-app-broker) is readable only by
+    # the github-app user; jonathan, and every agent, gets tokens and the MCP
+    # through the broker's sockets. The fake API accepts only the fixture key.
     gh_app_key = "/run/agenix/github-app-key"
     gh_tokens = "/home/jonathan/.cache/gh-tokens"
     host_dir = gh_tokens + "/host"
