@@ -85,10 +85,9 @@ let
 
 
       def counter_dir():
-          # Counters belong to the current boot: a count left behind by a hang
-          # the user power-cycled through must not let the next session's first
-          # failure skip the threshold. Reports go to disk instead, because
-          # they are read after a reboot.
+          # Counters belong to the current boot, so a hang the user
+          # power-cycled through cannot let the next session skip the
+          # threshold. Reports go to disk instead.
           explicit = os.environ.get("CINNAMON_RESCUE_COUNTER_DIR")
           if explicit:
               return explicit
@@ -111,8 +110,7 @@ let
               GDBUS, "call", "--session", "--timeout", str(PROBE_TIMEOUT),
               "--dest", dest, "--object-path", path, "--method", method,
           ] + list(args)
-          # Wall-clock bound of its own, in case gdbus ignores --timeout: a
-          # watchdog that can hang is not a watchdog.
+          # Own wall-clock bound, in case gdbus ignores --timeout.
           return _run(argv, PROBE_TIMEOUT + 5)
 
 
@@ -122,11 +120,9 @@ let
 
 
       def main_loop_responds():
-          # NOT Peer.Ping, and not Introspect: GDBus answers both from its own
-          # worker thread, so a Cinnamon whose main loop has stopped
-          # dispatching still replies to them instantly. Reading a property off
-          # Cinnamon's own interface is dispatched through the main context,
-          # which is the thing that stops when the session wedges.
+          # Not Peer.Ping or Introspect: GDBus answers those from its worker
+          # thread even when the main loop is stuck. A property read on
+          # Cinnamon's own interface goes through the main context.
           rc, _ = _gdbus(
               BUS_NAME, BUS_PATH, DBUS + ".Properties.Get", BUS_NAME, PROBE_PROP,
           )
@@ -244,12 +240,9 @@ let
 
       def capture(pid, fails):
           """Write a hang report, returning its path or a reason it is absent."""
-          # Bounds the Python-level work and the file write. It cannot
-          # interrupt a /proc read that is blocked in an uninterruptible
-          # kernel wait (a task wedged on its mmap lock) -- the handler does
-          # not run until the syscall returns, so TimeoutStartSec on the unit
-          # is the real backstop for that case. The report is worth less than
-          # the recovery either way.
+          # Bounds the Python work and the write, but cannot interrupt a /proc
+          # read stuck in an uninterruptible kernel wait; TimeoutStartSec is
+          # the backstop there. The report is worth less than the recovery.
           previous = signal.signal(signal.SIGALRM, _on_alarm)
           signal.alarm(CAPTURE_LIMIT)
           try:
@@ -315,10 +308,9 @@ let
 
 
       def _argv0_names_cinnamon(pid):
-          # The guard that keeps escalation from ever signalling a bystander:
-          # the pid comes from the broker, and a stale or recycled pid must
-          # not be killable. Cinnamon's comm is ".cinnamon-wrapp", so match
-          # argv[0] rather than the thread name.
+          # Keeps escalation from signalling a bystander: the pid comes from
+          # the broker and may be stale or recycled. Cinnamon's comm is
+          # ".cinnamon-wrapp", so argv[0] is matched instead.
           raw = _slurp("/proc/%d/cmdline" % pid, 4096)
           if not raw or raw.startswith("<unreadable"):
               return False
@@ -355,19 +347,16 @@ let
           if pid is None:
               print("cinnamon-rescue: no pid to escalate against", file=sys.stderr)
               return False
-          # Identity, not bus ownership. A stalled --replace has often taken
-          # the name already while the old process goes on blocking it, so
-          # re-reading the owner refuses exactly when escalation is needed;
-          # the start time pins the same process across pid recycling.
+          # Identity, not bus ownership: a stalled --replace often owns the
+          # name already while the old process still blocks it. The start time
+          # survives pid recycling.
           for sig, grace in ((signal.SIGTERM, TERM_GRACE), (signal.SIGKILL, KILL_GRACE)):
-              # SIGKILL is for a process that would not leave, not for one
-              # that already has.
+              # SIGKILL only for a process that has not left yet.
               if not _pid_alive(pid):
                   print("cinnamon-rescue: the wedged Cinnamon (pid %s) has exited" % pid)
                   break
-              # Re-checked before every signal, not once up front: tens of
-              # seconds of grace pass in between, and a pid that was reaped
-              # and reissued in that window must not be signalled.
+              # Re-checked before every signal: a pid reaped and reissued
+              # during the grace must not be signalled.
               if ident is None or _proc_starttime(pid) != ident:
                   print("cinnamon-rescue: pid %s is not the process diagnosed as hung; "
                         "not signalling" % pid, file=sys.stderr)
@@ -397,10 +386,9 @@ let
           # would aim the next --replace at a process that can never answer.
           if not unit:
               return
-          # --no-block: stopping waits for the process to die, and a process
-          # blocked in XWindowEvent does not answer SIGTERM, so a blocking
-          # stop burns the unit's whole start timeout. systemd escalates to
-          # SIGKILL on its own schedule.
+          # --no-block: a process blocked in XWindowEvent ignores SIGTERM, so
+          # a blocking stop would use up the unit's start timeout; systemd
+          # escalates to SIGKILL itself.
           rc, out = _run([SYSTEMCTL, "--user", "stop", "--no-block", unit], 15)
           if rc != 0:
               print("cinnamon-rescue: could not stop %s: %s" % (unit, out.strip()),
@@ -410,9 +398,8 @@ let
       def _drop_unless_recovered(unit):
           """Stop a replacement that is still not working. Returns False when
           it turned out to be working and was therefore left alone."""
-          # A handover can land just after the last grace expired. Stopping
-          # the unit then would kill the Cinnamon that had just rescued the
-          # session -- the rescue destroying its own result.
+          # A handover can land just after the last grace expired; stopping
+          # then would kill the Cinnamon that just rescued the session.
           if probe() == ALIVE:
               print("cinnamon-rescue: the replacement took over after the deadlines; "
                     "keeping it")
@@ -423,11 +410,9 @@ let
 
       def _recovered():
           """A Cinnamon we started is the session's window manager now."""
-          # cinnamon-launcher is not behind this one. It reads our kill as a
-          # crash, and both answers to the dialog that follows end it: No
-          # calls Gtk.main_quit, Yes execs a replacement launcher over it. So
-          # the fallback that used to restart a crashed Cinnamon is gone, and
-          # from here an unowned name is a crash only this can recover.
+          # No cinnamon-launcher is behind a Cinnamon we started: the launcher
+          # reads our kill as a crash, and both answers to its dialog end it.
+          # An unowned name is then a crash only this watchdog can recover.
           _write_int("ours", 1)
           return 0
 
@@ -437,10 +422,9 @@ let
           # Taken before the replacement is launched: this is the process the
           # probe found wedged, and the only one escalation may signal.
           ident = _proc_starttime(pid) if pid is not None else None
-          # Read once, here, for every launch below: the stranded start runs
-          # after escalation ended this pid, where /proc/<pid>/exe is gone --
-          # or, once the kernel has reissued the number, belongs to an
-          # unrelated process that must never be handed to --replace.
+          # Read once for every launch below: after escalation /proc/<pid>/exe
+          # is gone, or belongs to an unrelated process once the pid is
+          # reissued.
           exe = session_cinnamon(pid)
           report = capture(pid, fails)
           print("cinnamon-rescue: hung after %d failed probes; report %s" % (fails, report))
@@ -451,9 +435,8 @@ let
           _write_int("failures", 0)
           if not launched:
               return 1
-          # No pid means nothing owned the name, so this is a cold start
-          # rather than a replacement waiting on a wedged process, and a
-          # whole Cinnamon coming up needs the longer deadline.
+          # No pid means nothing owned the name: a cold start, which gets the
+          # longer deadline.
           deadline = TAKEOVER_DEADLINE if pid is not None else COLD_START_DEADLINE
           if _await_takeover(deadline):
               print("cinnamon-rescue: replacement took over; the session answers again")
@@ -465,21 +448,14 @@ let
               return _recovered()
           if not _drop_unless_recovered(unit):
               return _recovered()
-          # Ending the old Cinnamon and then dropping its replacement leaves
-          # nobody owning the name, which is a session with no window manager
-          # at all -- worse than the hang it replaced. One bounded start
-          # attempt beats stranding it there.
-          #
-          # Not gated on name_owned(): the stop above is --no-block, so a name
-          # the dropped replacement claimed can still read as owned for a
-          # moment, which would skip this start exactly when nothing is going
-          # to own it. The session is known not to answer, and --replace is
-          # built for the case where someone else holds the selection.
+          # With the old Cinnamon ended and its replacement dropped, nobody
+          # owns the name and the session has no window manager, so one
+          # bounded start is attempted. Not gated on name_owned(): after the
+          # --no-block stop, the dropped replacement can still own the name
+          # for a moment.
           print("cinnamon-rescue: starting a window manager for the stranded session",
                 file=sys.stderr)
           launched, retry_unit = restart(exe)
-          # A cold start is a whole Cinnamon coming up, not a replacement
-          # that only had to stop blocking, so it gets the longer deadline.
           if launched and _await_takeover(COLD_START_DEADLINE):
               print("cinnamon-rescue: a fresh Cinnamon took over")
               return _recovered()
@@ -501,25 +477,21 @@ let
               _write_int("failures", 0)
               _write_int("ended-cinnamon", 0)
               _write_int("absent-starts", 0)
-              # "ours" is deliberately not cleared here. It records that the
-              # session's window manager is one we started and has no
-              # launcher behind it, which a healthy tick does not change.
+              # "ours" stays set: a healthy tick does not change that no
+              # launcher is behind the Cinnamon we started.
               return 0
           if state == ABSENT:
-              # Normally a greeter or a non-Cinnamon session, where starting a
-              # window manager would be wrong. Two cases are ours, and reading
-              # either as healthy would leave the session without a window
-              # manager for good: we ended Cinnamon and nothing replaced it,
-              # or the Cinnamon that has just stopped owning the name is one
-              # we started, whose crash no launcher is left to catch.
+              # Normally a greeter or another session, where starting a window
+              # manager would be wrong. Two cases are ours: we ended Cinnamon
+              # and nothing replaced it, or the Cinnamon that stopped owning
+              # the name is one we started, whose crash no launcher catches.
               if not (_read_int("ended-cinnamon") or _read_int("ours")):
                   _write_int("failures", 0)
                   return 0
               attempts = _read_int("absent-starts")
               if attempts >= ABSENT_START_LIMIT:
-                  # The session is gone rather than broken -- a logout, most
-                  # likely, which leaves this timer running under linger.
-                  # Stop treating it as ours to repair.
+                  # The session is gone, most likely a logout with the timer
+                  # still running under linger.
                   print("cinnamon-rescue: no Cinnamon after %d starts; treating the "
                         "session as ended" % attempts)
                   _write_int("ended-cinnamon", 0)

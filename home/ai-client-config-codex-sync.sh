@@ -46,13 +46,10 @@ sync_filters+=( --exclude="*" )
 sync_tree() {
   local source_root="$1" target_root="$2"
   shift 2
-  # Copy payloads before the entry points that reference them, including
-  # on first installation. Then update those entry points and prune.
-  # Keep private directory permissions and file executable bits.
-  # The mirror owns every managed path: --force lets this pass replace a
-  # non-empty directory standing where a file belongs (the second pass
-  # already can, since --delete-after is active there). Without it each
-  # run fails with "cannot delete non-empty directory".
+  # Payloads first, then the entry points that reference them, then prune.
+  # Private directory permissions and executable bits are kept. --force lets
+  # this pass replace a non-empty directory standing where a file belongs;
+  # without it every run fails with "cannot delete non-empty directory".
   rsync -rltE --checksum --omit-dir-times --force \
     --exclude="/.codex/config.toml" \
     --exclude="/.codex/hooks.json" \
@@ -128,14 +125,11 @@ if [[ "$remote" == file://* ]]; then
     fi
     clone_args=(-c protocol.file.allow=always clone "${clone_args[@]}")
 elif [[ "$remote_normalized" =~ ^https://([^/@]+@)?github[.]com(:443)?(/|$) ]]; then
-    # This service deliberately cannot see the user's Git config under
-    # ProtectHome=tmpfs. Name the GitHub App host-token helper
-    # explicitly (home/gh-host-token.nix; only that token's directory
-    # is bound in), scoped to github.com so no other remote can receive
-    # it. It fails closed: no token, no clone, and no keyring fallback.
-    # useHttpPath hands the helper path=OWNER/NAME.git so it picks that
-    # owner's installation token (personal or org); the probe asks for
-    # exactly the path the clone will.
+    # ProtectHome=tmpfs hides the user's Git config, so the GitHub App
+    # host-token helper (home/gh-host-token.nix) is named explicitly, scoped
+    # to github.com. No token means no clone; there is no keyring fallback.
+    # useHttpPath passes path=OWNER/NAME.git so the helper picks that owner's
+    # installation token, and the probe asks for the same path as the clone.
     stage="authenticate"
     probe_path="${remote#*://}"
     probe_path="${probe_path#*/}"
@@ -222,14 +216,10 @@ snapshot_entry() {
   fi
 }
 
-# Resolve the collection itself, then enumerate its entries and
-# materialize each one through snapshot_entry. A collection that is a
-# symlink to a directory is still a collection: it must be walked, not
-# copied wholesale. `cp -a` implies `-d`, so a wholesale copy preserves
-# every entry that is a symlink as a symlink, and those targets are not
-# in the renderer's namespace — the farm would arrive dangling. Entries
-# are addressed by "$relative/<basename>" rather than by stripping
-# $HOME, because the resolved collection may sit outside $HOME.
+# A collection that is a symlink to a directory is walked, not copied: `cp -a`
+# keeps entry symlinks as symlinks, and their targets are outside the renderer's
+# namespace. Entries are addressed by "$relative/<basename>" because the
+# resolved collection may sit outside $HOME.
 snapshot_collection() {
   local relative="$1"
   local source="$HOME/$relative"
@@ -245,11 +235,9 @@ snapshot_collection() {
     snapshot_entry "$relative"
     return
   fi
-  # find's exit status is invisible through process substitution, so an
-  # unreadable collection would enumerate as empty, the snapshot would
-  # hold nothing for it, and the publish step would then prune every
-  # rendered entry under it — a silent wipe reported as success. Write
-  # the listing to a file so the failure is observable.
+  # find's exit status is invisible through process substitution, and an empty
+  # listing would make publish prune every rendered entry under it, so the
+  # listing goes to a file and a failure stops the run.
   local listing="$run_dir/collection-listing"
   if ! find -P "$resolved" -mindepth 1 -maxdepth 1 -print0 > "$listing"; then
     echo "ai-client-config sync: cannot enumerate $relative" >&2
@@ -324,12 +312,9 @@ if [ -f "$settings_file" ] && [ -f "$installed_file" ]; then
 fi
 chmod -R u+w -- "$source_home"
 
-# One publisher at a time on the live home. A direct
-# codex/scripts/sync_codex.py run locks ~/.codex too (sync_codex.LOCKS),
-# the one object both sides see as the same inode: "$HOME" here is a
-# directory on the ProtectHome tmpfs, while ~/.codex is bound in from
-# the live home. Held from the backup through the publish and any
-# restore in finish (the fd stays open until the script exits).
+# One publisher at a time: a direct sync_codex.py run locks ~/.codex too, the
+# one inode both sides share ($HOME here is on the ProtectHome tmpfs). The fd
+# stays open until exit, covering backup, publish and any restore in finish.
 stage="lock"
 exec {codex_lock}<"$HOME/.codex"
 if ! flock --wait 300 "$codex_lock"; then
@@ -357,12 +342,11 @@ mkdir -p \
   "$staged_home/.codex" \
   "$staged_home/.agents/plugins" \
   "$staged_home/plugins/claude-mirror"
-# `codex --profile <name>` layers ~/.codex/<name>.config.toml over
-# config.toml. Profiles are outside the mirror, but the check floors
-# them, so stage every one it would read (same glob; symlinks followed,
-# like Path.is_file) as check input only. managed_paths never names
-# them: publish neither writes nor prunes them. A profile that does not
-# resolve in this namespace may still resolve for Codex: fail closed.
+# `codex --profile <name>` layers ~/.codex/<name>.config.toml over config.toml.
+# Profiles are outside the mirror but the check reads them, so each is staged
+# (same glob, symlinks followed) as check input only; publish never writes or
+# prunes them. One that does not resolve here may still resolve for Codex, so
+# that fails closed.
 if [ -d "$HOME/.codex" ]; then
   profile_listing="$run_dir/profile-listing"
   if ! find -P "$HOME/.codex" -mindepth 1 -maxdepth 1 \

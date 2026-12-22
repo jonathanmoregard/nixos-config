@@ -5,11 +5,9 @@ SCRIPT="$HOME/.claude/tools/ai-router/update_ranking.py"
 RUNLOG="$LOG_DIR/ranking.log"
 OUTCOME="$STATE_DIR/ranking.last-run.json"
 
-# The state dir is shared with the router CLI (contract: create on
-# demand, mode 0700 — it holds quota snapshots and job transcripts).
-# NOTES_DIR is where the updater appends its pending_for_human
-# entry; creating it here means a fresh host's first run cannot
-# fail on a missing parent directory instead of on real evidence.
+# The state dir is shared with the router CLI: created on demand, mode 0700
+# (quota snapshots, job transcripts). NOTES_DIR is created here so a fresh
+# host's first run cannot fail on a missing parent directory.
 mkdir -p "$LOG_DIR" "$NOTES_DIR" "$STATE_DIR"
 chmod 0700 "$STATE_DIR"
 
@@ -17,9 +15,8 @@ chmod 0700 "$STATE_DIR"
 
 STARTED_AT="$(date -Iseconds)"
 
-# Atomic outcome write: tmp file + rename, so a SessionStart hook
-# reading concurrently never sees a torn document. Arguments are
-# JSON literals (null / "2026-…" / 0 / true), never free text.
+# tmp + rename, so a concurrently reading SessionStart hook never sees a torn
+# file. Arguments are JSON literals, never free text.
 write_outcome() {
   printf '{"unit":"ai-router-ranking","started_at":"%s","finished_at":%s,"exit_code":%s,"skipped":%s}\n' \
     "$STARTED_AT" "$1" "$2" "$3" > "$OUTCOME.tmp"
@@ -36,9 +33,7 @@ if [ ! -f "$SCRIPT" ]; then
   exit 0
 fi
 
-# `cmd || rc=$?` keeps the real exit status under `set -e`. NOT
-# `if ! cmd; then rc=$?` — bash zeroes $? after the negation (PR #67
-# incident: a hook lost timeout-vs-failure distinction that way).
+# `cmd || rc=$?` keeps the real status under set -e; inside `if ! cmd`, $? is 0.
 rc=0
 @python3@/bin/python3 "$SCRIPT" \
   --pending "$NOTES_DIR/pending_for_human.md" >> "$RUNLOG" 2>&1 || rc=$?

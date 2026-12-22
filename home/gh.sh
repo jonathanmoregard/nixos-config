@@ -1,13 +1,11 @@
-# An explicit token is the caller's deliberate choice (e.g. a unit that
-# loads its own credential); gh itself prefers GH_TOKEN over GITHUB_TOKEN.
+# An explicit token is the caller's choice (gh prefers GH_TOKEN).
 if [ -n "${GH_TOKEN:-}" ] || [ -n "${GITHUB_TOKEN:-}" ]; then
   exec @gh@/bin/gh "$@"
 fi
 @tokenLib@
 
-# Which repo will gh act on? The first source that is PRESENT decides,
-# even when it names no org with a token (then: personal): an explicit
-# -R elsewhere makes the cwd's origin irrelevant.
+# The first owner source present decides, even one whose owner has no org
+# token: then the personal token, not the cwd's origin.
 spec=""
 have_spec=""
 args=("$@")
@@ -34,10 +32,9 @@ fi
 # Owner-only sources, after -R and before GH_REPO.
 owner=""
 have_owner=""
-# `gh api [/]repos/OWNER/...` or `[/]orgs/OWNER...`: the first argument
-# of that shape (flag values such as `-X GET` or `-f k=v` never match).
-# A placeholder like repos/{owner}/{repo} is no owner: gh fills it from
-# GH_REPO or the cwd repo, so the selection falls through to those too.
+# `gh api [/]repos/OWNER/...` or `[/]orgs/OWNER...`: the first argument of
+# that shape. A placeholder like repos/{owner}/{repo} is no owner; gh fills it
+# from GH_REPO or the cwd repo, so this falls through to those too.
 if [ -z "$have_spec" ] && [ "${1:-}" = api ]; then
   for arg in "${@:2}"; do
     [ "$arg" = -- ] && break

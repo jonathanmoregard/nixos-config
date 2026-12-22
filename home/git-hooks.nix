@@ -20,10 +20,8 @@ let
 
   hookText = ''
     #!/usr/bin/env bash
-    # Global pre-push hook. Dispatches on repo toplevel. Never blocks
-    # the push — every body runs || true and the hook exits 0.
-    # $1 = remote name, $2 = remote URL; the ref list git sends on stdin
-    # is kept in $refs for the bodies.
+    # Global pre-push hook, dispatched on repo toplevel. Always exits 0.
+    # $1 = remote name, $2 = remote URL; $refs holds the ref lines from stdin.
     refs="$(cat)"
     toplevel="$(${pkgs.git}/bin/git rev-parse --show-toplevel 2>/dev/null)"
     ${lib.concatMapStringsSep "\n" entryBlock cfg.prePush}

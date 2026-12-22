@@ -8,14 +8,9 @@ dcgRemedy=@remedy@
 if @notDryRun@; then
 
   # What a PREVIOUS activation seeded, read before anything below
-  # rewrites or clears the marker. Empty when there is no marker —
-  # i.e. when the target is not the fallback, or never was.
-  #
-  # `|| dcgSeededSha=""` on every capture: home-manager inlines these
-  # entries into one `set -eu` script, so an unguarded failing command
-  # substitution here would abort the WHOLE activation — which is the
-  # exact collateral damage the two-entry split exists to prevent. A
-  # missing or garbled marker must cost the refresh, nothing else.
+  # rewrites or clears the marker; empty without one. Every capture has its
+  # `|| ...=""`: home-manager inlines activation entries into one `set -eu`
+  # script, so a failing substitution would abort the whole activation.
   dcgSeededSha=""
   if [ -f "$dcgMarker" ]; then
     dcgSeededSha=$(@jq@/bin/jq -r '.fallback_sha256 // empty' \
@@ -30,21 +25,12 @@ if @notDryRun@; then
       | @coreutils@/bin/cut -d' ' -f1) || dcgTargetSha=""
   fi
 
-  # ── Arm 1: absent → seed, loudly ────────────────────────────────
-  # -e is false for a dangling symlink, so -L is tested separately:
-  # a dangling link must NOT be seeded through (install would follow
-  # it and write wherever it points). It falls to arm 2 instead.
+  # Arm 1: absent, so seed. -L is tested too: -e is false for a dangling
+  # symlink, and install would write through it.
   if [ ! -e "$dcgTarget" ] && [ ! -L "$dcgTarget" ]; then
     @coreutils@/bin/mkdir -p "$(@coreutils@/bin/dirname "$dcgTarget")"
-    # Same-directory temp + rename, exactly as the marker write below.
-    # `install` straight onto the live path is a WINDOW: dcg reads this
-    # file on every bare-`dcg` hook invocation, i.e. once per Bash tool
-    # call, and a read landing mid-write sees partial TOML. dcg treats a
-    # parse error as "no user layer" and fail-opens SILENTLY on the
-    # override rules — the same shape as the outage this module exists
-    # to end, just narrowed to the width of one write. rename(2) is
-    # atomic within a filesystem, so a concurrent reader sees either the
-    # whole old file or the whole new one and never a torn one.
+    # Temp + rename: dcg reads this file on every Bash tool call, and a torn
+    # read of partial TOML makes it fail open silently on the override rules.
     @coreutils@/bin/install -m 0644 "$dcgFallbackSource" "$dcgTarget.tmp"
     @coreutils@/bin/mv -f "$dcgTarget.tmp" "$dcgTarget"
     @coreutils@/bin/printf '%s\n' \
@@ -68,26 +54,15 @@ if @notDryRun@; then
       "" \
       >&2
 
-  # ── Arm 1b: still the fallback we seeded, but a DIFFERENT one ───
-  #
-  # The seed arm above only fires on an absent target, so without this
-  # branch a host already running the seeded fallback never picks up an
-  # edit to home/dcg-fallback.toml — and, worse, goes QUIET about it:
-  # the `cmp` below would run against the new store path, fail, and
-  # take the "operator's own file is in force" branch, deleting the
-  # marker and stopping the notification while the bytes on disk stayed
-  # the OLD fallback. See "WHY A SEEDED TARGET IS REFRESHED" above.
-  #
-  # The equality with $dcgSeededSha is the whole licence to write: the
-  # target still hashes to exactly what a previous activation put
-  # there, so there is nothing of the operator's to lose. Anything else
-  # — their real list, or this seed with one line added — is theirs and
-  # falls through untouched.
+  # Arm 1b: the target still hashes to what an earlier activation seeded, but
+  # the fallback has changed: refresh it, or the cmp below would take the old
+  # seed for the operator's file and drop the marker. Other content is left
+  # alone.
   elif [ -n "$dcgTargetSha" ] \
     && [ -n "$dcgSeededSha" ] \
     && [ "$dcgTargetSha" = "$dcgSeededSha" ] \
     && [ "$dcgTargetSha" != "$dcgFallbackSha" ]; then
-    # Atomic for the same reason as the seed arm above.
+    # Temp + rename, as in arm 1.
     @coreutils@/bin/install -m 0644 "$dcgFallbackSource" "$dcgTarget.tmp"
     @coreutils@/bin/mv -f "$dcgTarget.tmp" "$dcgTarget"
     @coreutils@/bin/printf '%s\n' \
@@ -111,12 +86,8 @@ if @notDryRun@; then
       >&2
   fi
 
-  # ── The marker, and the desktop notification ────────────────────
-  #
-  # Keyed on the CURRENT state, not on whether this run did the
-  # seeding: a host that was seeded three rebuilds ago is just as
-  # degraded as one seeded a second ago, and the operator who has not
-  # fixed it yet is exactly the one who needs telling again.
+  # Marker and notification follow the current state, not whether this run
+  # seeded: a host seeded several rebuilds ago is just as degraded.
   @coreutils@/bin/mkdir -p "$(@coreutils@/bin/dirname "$dcgMarker")"
   if @diffutils@/bin/cmp -s "$dcgTarget" "$dcgFallbackSource"; then
     # Temp + rename, so a reader never sees a half-written object.
@@ -137,12 +108,8 @@ if @notDryRun@; then
       > "$dcgMarker.tmp"
     @coreutils@/bin/mv -f "$dcgMarker.tmp" "$dcgMarker"
 
-    # Best-effort, and deliberately so: activation must not fail
-    # because nobody is logged in. `|| true` covers a missing daemon,
-    # the socket test covers a pre-login activation where there is no
-    # bus at all, and `timeout` covers the remaining case — a bus that
-    # accepts the call and never answers. A notification channel that
-    # can wedge a rebuild is worse than no notification channel.
+    # Best effort: activation must not fail because nobody is logged in. The
+    # socket test covers a missing bus, `timeout` a bus that never answers.
     dcgBus="/run/user/$(@coreutils@/bin/id -u)/bus"
     if [ -S "$dcgBus" ]; then
       DBUS_SESSION_BUS_ADDRESS="unix:path=$dcgBus" \

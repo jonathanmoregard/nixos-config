@@ -82,9 +82,8 @@ let
         host_token_error="GitHub App host token $file is missing or empty; no fallback to a personal token. Fix: systemctl --user start gh-token.service"
         return 1
       fi
-      # Callers run this under `if !`, which switches errexit off inside the
-      # function, so every step checks its own result: a failed stat or date
-      # must refuse, never slip through as an empty number.
+      # Callers run this under `if !`, which turns errexit off here, so each
+      # step checks its own result: a failed stat or date must refuse.
       mtime=$(stat -c %Y -- "$file" 2>/dev/null) || mtime=""
       now=$(date +%s 2>/dev/null) || now=""
       if ! [[ "$mtime" =~ ^[0-9]+$ && "$now" =~ ^[0-9]+$ ]]; then

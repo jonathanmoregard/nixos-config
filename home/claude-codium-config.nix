@@ -25,6 +25,9 @@ let
   # so "a child of this path" means "declared now".
   declaredSkills = ./claude-codium/skills;
 
+  # Skill sources in precedence order: the shared ~/.claude/skills, then the
+  # Codium-only ones declared here, which shadow a same-named global skill.
+  # Both are scanned by the same loop at activation.
   skillSources = [ "${live}/skills" declaredSkills ];
 
   codiumClaudeMd = ./claude-codium/CLAUDE.md;

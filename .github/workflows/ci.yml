@@ -76,10 +76,8 @@ jobs:
             exit 0
           fi
           merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || echo "$BASE_SHA")
-          # Fail-closed: if `git diff` itself errors (bad SHAs / shallow
-          # clone), exit non-zero so the heavy steps run rather than
-          # silently treating the empty result as TRIVIAL and skipping
-          # required checks for an unverified PR.
+          # A failed diff leaves risk empty, so heavy steps run instead of an
+          # empty diff reading as TRIVIAL.
           if ! git diff --name-only "$merge_base" "$HEAD_SHA" > /tmp/diff-files.txt; then
             echo "preflight: git diff failed, leaving risk empty (heavy steps run)"
             cat /tmp/diff-files.txt 2>/dev/null || true
@@ -125,8 +123,7 @@ jobs:
         run: |
           shopt -s nullglob
           for dir in secrets/rekeyed/*/; do
-            # Strip trailing slash — `nix store add-path` derives the
-            # store-name from basename, and "dir/" yields an empty name.
+            # add-path names the store path after the basename, empty for "dir/".
             nix store add-path "${dir%/}"
           done
       # Fails on lib.warn/warnIf output not in the allowlist (see the script).

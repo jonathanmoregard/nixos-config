@@ -3,47 +3,15 @@ let
   # Shared Python: is this `kitty @ ls` window one of kitty's own rather than a
   # user pane? Requires `import os` in the consuming script.
   kittyInternalWindowPy = ''
-    # kitty stamps KITTEN_RUNNING_AS_UI=1 into the environment of every
-    # window it spawns AS ITS OWN UI. There are exactly two such places
-    # in 0.48.2 — run_kitten_with_metadata (boss.py:2359), which is how
-    # `ask`, `hints`, `unicode_input`, `command-palette`, `choose-files`
-    # and the rest of the wrapped kittens are opened, and
-    # create_special_window_for_show_error (boss.py:2487), the
-    # `__show_error__` config-error overlay. `kitty @ ls` reports the
-    # variable: measured 2026-09-04 against real kitty 0.48.2 under
-    # Xvfb, the hints / unicode_input / command-palette overlays each
-    # came back with env.KITTEN_RUNNING_AS_UI == "1" and the user's own
-    # shell pane with none. (`ls` strips env vars COMMON to every
-    # window, which this never is: an overlay always accompanies the
-    # real pane it covers.)
-    #
-    # This env marker, not a name list, is the rule — and the reason is
-    # that names do not carry the distinction. kitty's
-    # wrapped_kitten_names() is ['ask', 'choose-files', 'clipboard',
-    # 'command-palette', 'diff', 'hints', 'hyperlinked_grep', 'icat',
-    # 'query_terminal', 'show_key', 'ssh', 'themes', 'transfer',
-    # 'unicode_input'], so `diff`, `icat` and `ssh` — the ones the user
-    # runs on purpose — sit in the very same set as `hints`. What
-    # separates them is WHO SPAWNED IT, and the marker is kitty's own
-    # record of exactly that: a `kitten diff` the user typed carries no
-    # marker and stays a real pane, which is the mirror-image bug this
-    # has to keep avoiding.
-    #
-    # (An earlier version of this comment claimed `ask` was "the one
-    # public-named kitten kitty spawns on the user's behalf". It is
-    # not, and that premise is what let four more overlay kinds
-    # through.)
+    # kitty sets KITTEN_RUNNING_AS_UI=1 in every window it spawns as its own UI
+    # (kittens such as ask and hints, the __show_error__ overlay), and kitty @ ls
+    # reports it, since ls omits only env vars common to every window. The
+    # marker, not a kitten name list, is the rule: a kitten diff the user typed
+    # has no marker and stays a real pane.
     UI_KITTEN_ENV = "KITTEN_RUNNING_AS_UI"
 
-    # And this module's OWN chrome: the overlay kitty-panes-reflow opens
-    # to tell the user why it refused (its only other output goes to
-    # kitty's log, where nobody reads it). Same class as kitty's own
-    # overlays and treated the same way — it is not a pane the user
-    # works in, so it must not take a grid slot, must not be counted by
-    # the 2x2 dispatch, and must not come back as a pane after a
-    # restore. Marked with our own variable rather than by writing
-    # kitty's: KITTEN_RUNNING_AS_UI is kitty's record of what KITTY
-    # spawned, and setting it ourselves would make that record a lie.
+    # This module's own overlay (kitty-panes-reflow's refusal notice) is not a
+    # pane either. It has its own variable: KITTEN_RUNNING_AS_UI is kitty's.
     OWN_UI_ENV = "KITTY_SESSION_UI"
 
 
@@ -124,41 +92,11 @@ let
   # Shared Python: quote one value for a kitty session file. Requires
   # `import re` and `import shlex` in the consuming script.
   kittySessionTokenPy = ''
-    # A kitty session file is LINE-ORIENTED: kitty/session.py does
-    # `for line in raw.splitlines()` and then shlex-splits the rest of
-    # that ONE line. shlex.quote does NOT make a newline safe there --
-    # it keeps real newlines inside the quotes -- so a multi-line argv
-    # element turns one `launch` into as many directives as the value
-    # has lines. Recovery notes therefore travel as private files named
-    # by a single-line environment value, never as command argv.
-    #
-    # Measured 2026-09-04 against real kitty 0.48.2 under Xvfb: fed a
-    # 12-line session file, kitty opened `kitten __show_error__ --title
-    # 'The startup session was invalid'` and never started the user's
-    # claude. Fed the single-line one, it opened exactly one window.
-    #
-    # Line breaks are removed BEFORE quoting because quoting preserves
-    # them.
-    #
-    # The character class is DEFINED BY str.splitlines() -- it is not a
-    # judgement call about which breaks matter. kitty's session reader
-    # is literally `for line in raw.splitlines()`
-    # (kitty/session.py:249), so whatever CPython splits on is what
-    # kitty splits on, and anything CPython splits on that survives
-    # into a token turns one `launch` into several directives. The full
-    # set, enumerated from CPython (`len(("a"+c+"b").splitlines()) > 1`
-    # over every code point) rather than remembered:
-    #
-    #   \n LF  \v VT  \f FF  \r CR  \x1c FS  \x1d GS  \x1e RS
-    #   \x85 NEL    LINE SEPARATOR    PARAGRAPH SEPARATOR
-    #
-    # \x85 was missing until 2026-09-04. It is reachable: a directory
-    # name may hold any byte but '/' and NUL, so a cwd carrying a NEL
-    # produced a stub that `wc -l` called one line and kitty parsed as
-    # three -- and the emit_stub invariant below, sharing this same
-    # class, could not see it either. tests/kitty-scripts.nix phase A2
-    # re-derives the alphabet from CPython on every build so the two
-    # cannot drift apart again.
+    # A session file is parsed line by line and shlex.quote keeps newlines, so a
+    # multi-line value would split one launch into several directives: line
+    # breaks are replaced before quoting. The class is exactly what
+    # str.splitlines() splits on; tests/kitty-scripts.nix re-derives it from
+    # CPython on every build.
     LINEBREAKS = re.compile(
         "[\\r\\n\\v\\f\\x1c-\\x1e\\x85\\u2028\\u2029]"
     )
@@ -180,13 +118,10 @@ let
     PANE0_FLAG = "--exec-pane0"
     BOOTSTRAP_FLAG = "--bootstrap"
 
-    # Set to the exec'ing process's pid just before --exec-pane0 hands
-    # the pane over. execvp keeps the pid, so seeing our OWN pid here
-    # means this process has already been through --exec-pane0 once and
-    # something led it back: that is an exec loop, whatever argv shape
-    # produced it, and it is refused. The pid, not a bare "1", is what
-    # keeps a kitty the user starts FROM a restored pane (a different
-    # process, inheriting the variable) out of the guard.
+    # Set to the exec'ing pid just before --exec-pane0 hands the pane over.
+    # execvp keeps the pid, so finding our own pid here means an exec loop,
+    # which is refused. A pid rather than "1" keeps a kitty started from a
+    # restored pane out of the guard.
     PANE0_EXEC_ENV = "KITTY_PANE0_EXEC"
 
 
@@ -269,12 +204,9 @@ let
   # claude path is passed as `$0`, so a missing function still starts claude.
   # Requires `import os`, and kittyPane0LaunchPy interpolated before it.
   claudeSliceLaunchPy = ''
-    # The zsh that owns the definition, by store path rather than
-    # $SHELL: restore runs from a background process where $SHELL may
-    # be unset, and this is the same zsh home-manager writes ~/.zshrc
-    # for. `-c` runs the launcher and exits, so the pane's lifetime is
-    # still claude's; the rc is sourced explicitly rather than by way
-    # of `-i`, for the reason set out above this string.
+    # By store path, not $SHELL, which may be unset in the background restore
+    # process. `-c` exits after the launcher, so the pane lives as long as
+    # claude.
     SLICE_SHELL = "${pkgs.zsh}/bin/zsh"
     SLICE_MARK = "_claude_slice"
     SLICE_SCRIPT = (
@@ -309,11 +241,8 @@ let
         )
 
 
-    # Codex has both an interactive TUI and one-shot/service subcommands.
-    # Only the former is a pane that can safely be resumed. A positional
-    # prompt is also an interactive root invocation, so this is a deny-list
-    # of known non-TUI subcommands rather than an allow-list of arbitrary
-    # prompt text.
+    # Only Codex's interactive TUI can be resumed. A positional prompt is also
+    # an interactive root call, hence a deny-list of non-TUI subcommands.
     CODEX_NONINTERACTIVE = ${pythonStringSet codexNoninteractiveSubcommands}
     CODEX_OPTIONS_WITH_VALUE = ${pythonStringSet codexOptionsWithValue}
     CODEX_VARIADIC_OPTIONS = ${pythonStringSet codexVariadicOptions}
@@ -488,9 +417,8 @@ let
         """
         inner = unwrap_launchers(cmdline)
         if not _is_claude_exe(inner):
-            # Everything but the pane-0 launcher comes back exactly as
-            # recorded; that one never does, because handing a pane
-            # back the launcher AS its command is the exec loop.
+            # Returned as recorded, minus the pane-0 launcher: handing that
+            # back as the command is the exec loop.
             return unwrap_pane0(cmdline)
         return [SLICE_SHELL, "-c", SLICE_SCRIPT] + inner
   '';
@@ -568,26 +496,19 @@ let
             layout = tab.get("layout", "")
             if layout:
                 out.append(f"layout {layout}")
-            # Each `launch` creates a new window in the current tab. There
-            # is no `new_window` directive in kitty's session file format.
-            # cwd goes inline via `--cwd` rather than a separate `cd`
-            # directive — `cd` between launches can confuse kitty into
-            # opening extra OS windows under `--session`.
+            # Each `launch` opens a window in the current tab. cwd goes inline
+            # as --cwd: a `cd` directive between launches can make kitty open
+            # extra OS windows.
             for win in tab.get("windows", []):
-                # Skip kitty's own chrome (the `kitten ask` close
-                # confirmation, the `__show_error__` config-error
-                # overlay). Restoring one re-shows a dialog nobody
-                # asked for, and it inflates the pane count every
-                # other script derives its behaviour from.
+                # Skip kitty's own chrome: restoring it re-shows a dialog and
+                # inflates the pane count every other script relies on.
                 if window_is_internal(win):
                     continue
                 cwd = win.get("cwd")
                 wtitle = win.get("title", "")
-                # The session file has to be an honest rendering of what
-                # restore does, and what restore does with a claude pane
-                # is put it in claude-egress.slice. A last.session that
-                # launched a bare `claude` would hand anyone who fed it
-                # to `kitty --session` an unobserved session.
+                # Restore puts claude panes in claude-egress.slice, so
+                # last.session does too; a bare claude here would start an
+                # unobserved session.
                 cmdline = slice_launch(pane_cmd(win))
                 parts = ["launch"]
                 if cwd:
@@ -714,9 +635,8 @@ let
             print("no tab", file=sys.stderr)
             sys.exit(1)
 
-        # Inherit cwd from the focused window if --cwd wasn't given —
-        # but not from an overlay kitty focused on its own (its cwd is
-        # wherever kitty happened to be, not where the user is).
+        # Inherit cwd from the focused window, but not from an overlay kitty
+        # focused itself: its cwd is wherever kitty happened to be.
         if (
             cwd is None
             and focused_win is not None
@@ -724,14 +644,9 @@ let
         ):
             cwd = focused_win.get("cwd")
 
-        # Count REAL panes only. kitty's own overlay windows (config
-        # error, close confirmation) live in the same tab and are
-        # indistinguishable from panes in `kitty @ ls`; counting one
-        # shifts the whole vsplit/hsplit/new-tab sequence by a step and
-        # every added pane lands in a single column instead of the 2x2
-        # grid. Reproduced 2026-09-04: a mis-parsed session stub left an
-        # `__show_error__` window behind and the restored session came
-        # back stacked.
+        # Count real panes only: an overlay kitty opened in the same tab
+        # (config error, close confirmation) would shift the split sequence a
+        # step and stack every added pane in one column.
         windows = [
             w for w in active_tab.get("windows", [])
             if not window_is_internal(w)
@@ -756,20 +671,8 @@ let
                 # persists it as a cross-check for the in-pane bootstrap.
                 sys.stdout.write(result.stdout)
 
-        # Use insertion order via window ID (kitty auto-increments).
-        # Smallest id = original full-height "left" pane; second-smallest
-        # = result of vsplit, i.e. full-height "right" pane.
-        #
-        # Insertion order rather than geometry because CREATING the
-        # next pane only needs to know which existing pane to split.
-        # An earlier comment here claimed geometry was unavailable at
-        # all; that is wrong and it misled the reflow work. Pixel
-        # coordinates really are absent (window.py:2272 as_dict has no
-        # at_x/at_y), but the full split TREE is not: `kitty @ ls`
-        # carries `tabs[].layout_state.pairs` (tabs.py:1461 ->
-        # layout/splits.py:959) plus `tabs[].groups`. That is what
-        # kitty-panes-reflow below reads to decide whether an existing
-        # layout is already the canonical grid.
+        # Window ids auto-increment: the smallest is the full-height left
+        # pane, the second the vsplit right pane.
         sorted_ids = sorted(w["id"] for w in windows)
         if count == 0:
             run("launch", *common, *cmd)
@@ -941,21 +844,13 @@ let
 
     ${kittyInternalWindowPy}
 
-    # Panes per tab in the canonical grid. Not a tunable: it IS the
-    # 2x2 shape kitty-pane-add creates (pane 1 full, pane 2 vsplit,
-    # pane 3 hsplit on the left, pane 4 hsplit on the right, pane 5+
-    # a new tab), and canonical_pairs()/plan_chunk() below are written
-    # for exactly those four slots. Wanting a different grid means
-    # rewriting both of them, not editing this number.
+    # Not a tunable: canonical_pairs() and plan_chunk() are written for exactly
+    # these four slots.
     PANES_PER_TAB = 4
 
-    # What the notice overlay runs. sys.executable rather than a shell:
-    # the overlay is spawned BY KITTY, whose PATH is the desktop
-    # session's and not this script's, and this interpreter is already
-    # in the closure and already an absolute path. It prints the
-    # message and waits for one line, so Enter dismisses the window and
-    # nothing is left behind -- unlike `launch --hold`, which follows
-    # the command with a shell the user then has to close.
+    # sys.executable, not a shell: kitty spawns the overlay with the desktop
+    # session's PATH. It waits for one line, so Enter dismisses it (launch
+    # --hold would leave a shell behind).
     NOTICE_PY = (
         "import sys\n"
         "print(sys.argv[1])\n"
@@ -994,9 +889,8 @@ let
         return None
 
 
-    # The socket, once found, so a refusal raised deep in the plan can
-    # still be shown to the user. None on the --plan path, which never
-    # talks to a kitty at all.
+    # Set once found, so a refusal raised deep in the plan can still be shown.
+    # None on the --plan path.
     SOCK = None
 
     NOTICE_TITLE = "kitty-panes-reflow"
@@ -1154,9 +1048,7 @@ let
     def tab_is_canonical(tab, panes):
         """True when this tab already holds the canonical grid."""
         if tab.get("layout") != "splits":
-            # `stack` (and anything else) serializes no `pairs` at
-            # all, so there is nothing to compare and the tab has to
-            # be rebuilt into a splits one.
+            # Only `splits` serializes `pairs`; any other layout is rebuilt.
             return False
         pairs = (tab.get("layout_state") or {}).get("pairs")
         if not isinstance(pairs, dict):
@@ -1165,15 +1057,12 @@ let
         if None in gids:
             return False
         if sorted(tree_leaves(pairs)) != sorted(gids):
-            # A slot is held by something that is not one of this
-            # tab's panes -- e.g. a kitten kitty opened as a window of
-            # its own rather than as an overlay. Not the canonical
-            # grid; reflow rebuilds around it and leaves it put.
+            # A slot holds something that is not one of this tab's panes
+            # (a kitten opened as its own window): rebuild around it.
             return False
         if len(gids) == 1:
-            # A lone pane looks identical in either slot of the root
-            # pair, so `{"two": g}` counts as canonical too: detaching
-            # it into a fresh tab would be pure churn.
+            # A lone pane looks the same in either root slot, so `{"two": g}`
+            # counts too.
             return True
         return tree_shape(pairs) == tree_shape(canonical_pairs(gids))
 
@@ -1278,13 +1167,9 @@ let
         identifier that survives the whole sequence.
         """
         ul = chunk[0]["window"]
-        # Focus the anchor BEFORE detaching it. `--target-tab new`
-        # builds its tab in whatever OS window is current when it runs
-        # (boss.py:3325 -> current_os_window()), and focusing a window
-        # is what makes that window's OS window current
-        # (rc/focus_window.py -> set_active_window(
-        # switch_os_window_if_needed=True)). Without it the first
-        # detach of every chunk is a bet on ambient focus.
+        # Focus the anchor before detaching it: `--target-tab new` builds its
+        # tab in the current OS window, and focusing is what makes that window
+        # current.
         steps = [["focus", ul], ["detach-new", ul], ["layout-splits", ul]]
         if len(chunk) > 1:
             steps += [["focus", ul], ["detach-to", chunk[1]["window"], ul]]
@@ -1300,10 +1185,8 @@ let
                 ["focus", chunk[1]["window"]], ["detach-to", lr, ul],
                 ["focus", lr], ["rotate"],
             ]
-        # Leave the rebuilt tab level. kitty serializes a non-central
-        # `bias` and tree_shape() deliberately ignores it, so without
-        # this a rebuilt tab could come back visibly lopsided and no
-        # later run would ever notice.
+        # Level the rebuilt tab: tree_shape() ignores `bias`, so a lopsided tab
+        # would never be noticed by a later run.
         steps += [["focus", ul], ["equalize"]]
         return steps
 
@@ -1321,10 +1204,8 @@ let
             steps += plan_chunk(panes[i:i + PANES_PER_TAB])
         focused = focused_window(osw)
         if focused is not None:
-            # Every detach ends with target_tab.make_active()
-            # (boss.py:3352) and every anchor focus moves the cursor,
-            # so reflow finishes somewhere arbitrary unless it puts
-            # the user back.
+            # Detaches and anchor focuses move the cursor, so put the user
+            # back.
             steps.append(["focus", focused])
         return {"os_window": osw.get("id"), "noop": False, "steps": steps}
 
@@ -1463,13 +1344,8 @@ let
 
     def run():
         if "--plan" in sys.argv:
-            # Test-only seam, same role as kitty-restore-session's
-            # --dump-panes: render the plan from a `kitty @ ls`
-            # payload on stdin without talking to any kitty. It is how
-            # the grid arithmetic is asserted with no terminal at all,
-            # and it is why the fast check never has to go looking for
-            # a socket -- /tmp/kitty.sock-* belongs to the user's live
-            # session.
+            # Test-only seam: plan from kitty @ ls JSON on stdin without
+            # touching any kitty.
             try:
                 data = json.load(sys.stdin)
             except ValueError:
@@ -1484,11 +1360,9 @@ let
             json.dump(plan, sys.stdout)
             return
 
-        # Locating the kitty comes first only so that a refusal has
-        # somewhere to be SHOWN (surface() needs the socket, and the
-        # lock refusal is one of the refusals). It reaches the wire
-        # with `ls` and nothing else; the lock still precedes every
-        # command that MOVES anything, which is what it is for.
+        # Locate kitty first only so a refusal can be shown (surface() needs
+        # the socket). This sends only `ls`; the lock still precedes every
+        # command that moves anything.
         global SOCK
         SOCK = find_socket()
         if not SOCK:
@@ -1510,20 +1384,15 @@ let
                 "run it again."
             )
         if plan["noop"]:
-            # Nothing is issued: no detach, no focus change, no
-            # visible churn. This command is meant to be safe to fire
-            # on a hunch -- and for the same reason it is not
-            # surfaced: an overlay every time would make the hunch
-            # expensive.
+            # Issue nothing and show no overlay: this is meant to be safe to
+            # fire on a hunch.
             print("layout is already canonical")
             return
         try:
             execute(SOCK, plan["os_window"], plan["steps"])
         except subprocess.CalledProcessError as err:
-            # A pane closed between the plan and the step that moves
-            # it, or kitty refused the command. Say so instead of
-            # emitting a traceback: the layout is now part-rebuilt,
-            # and a second run converges on it from wherever it
+            # A pane closed between plan and step, or kitty refused. The layout
+            # is part rebuilt, and a second run converges from where it
             # stopped.
             raise SystemExit(
                 "kitty-panes-reflow: `%s` failed (rc %d); the layout is "
@@ -1632,30 +1501,11 @@ let
         return None
 
 
-    # ---- restore notice -----------------------------------------------
-    #
-    # A restored pane resumes a conversation whose PROCESSES are gone.
-    # Background subagents die with the parent; their file edits usually
-    # do not. On 2026-08-25 the same agent was lost twice this way, each
-    # time after it had already staged its work, and the resumed session
-    # went on believing it was still running.
-    #
-    # The notice fires on EVERY restore, unconditionally. The resumed
-    # session cannot tell from its own transcript that it was restarted,
-    # so the restore itself is the thing worth saying; orphans and dirty
-    # state are sections within the message, never conditions on it.
-    #
-    # Completion is decided by a recorded terminal value, never by a
-    # timestamp. Recovery keyed on mtime is defeated by clock movement in
-    # both directions -- a backward step hides in-flight work, a forward
-    # jump makes settled work look fresh -- which is why projects that
-    # started there (hardy #521, SeaweedFS #9944) removed it. A
-    # stop_reason already written to a transcript does not move.
-    #
-    # Measured across 196 agent transcripts on this host: 166 ended
-    # type=assistant with stop_reason end_turn, 19 ended type=assistant
-    # with stop_reason null, 10 ended type=user, 1 ended tool_use. Only
-    # the first shape is a finished agent.
+    # Restore notice: a restored pane resumes a conversation whose processes,
+    # background subagents included, are gone, and it cannot tell from its
+    # transcript, so the notice fires on every restore. An agent is finished
+    # only on a recorded type=assistant with stop_reason end_turn, never by
+    # mtime, which clock steps defeat.
 
     AGENT_TAIL_BYTES = 262144
     AGENT_SCAN_BYTES = 4194304
@@ -1780,9 +1630,8 @@ let
                     read += len(ln)
                     if read > AGENT_SCAN_BYTES or time.time() > deadline:
                         break
-                    # Most records are user/tool_result and cannot match.
-                    # Skipping their json.loads is the entire budget:
-                    # 0.05s against a real 800KB transcript.
+                    # Most records cannot match; skipping their json.loads is
+                    # the whole time budget.
                     if '"tool_use"' not in ln:
                         continue
                     try:
@@ -2055,26 +1904,12 @@ let
         return "\n".join(parts)
 
 
-    # ---- pane-0 transport ----------------------------------------------
-    #
-    # session_token() keeps every value in the stub on one line. Recovery
-    # context is deliberately not argv: emit_stub writes it to a private
-    # state file, sets KITTY_RESTORE_NOTE to that single-line path, and
-    # records the canonical agent argv in pane0_path(). SessionStart then
-    # proves its exact kitty window exists and types the constant unsent
-    # draft `Read $KITTY_RESTORE_NOTE.` once.
-    #
-    # The argv on the launch line is not redundant with the JSON. kitty
-    # reports a window's cmdline as what it SPAWNED, and that is what
-    # the next snapshot records as pane 0's command: with only the flag
-    # there, pane 0 was recorded as the launcher itself and the next
-    # restore exec'd it in a loop (kittyPane0LaunchPy). With the argv
-    # there, the record unwraps to the pane's real command, and the
-    # zombie arm of pane_cmd() below keeps working for pane 0 exactly as
-    # it does for panes 1..N.
-    #
-    # send-text is used only by SessionStart, after exact target preflight,
-    # and sends no newline. It cannot auto-submit recovery context.
+    # Pane-0 transport. Recovery context is not argv: emit_stub writes it to a
+    # private state file, sets KITTY_RESTORE_NOTE to that path and records the
+    # agent argv in pane0_path(). SessionStart checks that its kitty window
+    # exists and types the unsent draft "Read $KITTY_RESTORE_NOTE." once, with
+    # no newline. The argv stays on the launch line too, so kitty's record of
+    # pane 0's cmdline unwraps to the real command.
 
     def cache_dir():
         base = os.environ.get(
@@ -2240,13 +2075,8 @@ let
         for osw in snap:
             for tab in osw.get("tabs", []):
                 for win in tab.get("windows", []):
-                    # Skip kitty's own chrome — the `kitten ask`
-                    # close-confirmation dialog (saved if a snapshot
-                    # tick fires while it is open) and the
-                    # `__show_error__` config-error overlay. Same
-                    # predicate kitty-pane-add and
-                    # kitty-session-convert use, so the three cannot
-                    # disagree about how many panes there are.
+                    # Skip kitty's own chrome; a snapshot tick can catch
+                    # a close confirmation open.
                     if window_is_internal(win):
                         continue
                     cmd = pane_cmd(win)
@@ -2491,10 +2321,9 @@ let
             raise OSError("unsafe recovery root")
         token = "generation-" + secrets.token_hex(16)
         _write_restore_guard(root, token, "planned")
-        # A new durable primary guard supersedes the fixed clearing receipt
-        # pair left by the previous successful restore. Reconcile it only
-        # after publishing the new guard: any cleanup failure therefore
-        # remains saver-blocking, and the two fixed names cannot accumulate.
+        # The new durable guard supersedes the previous restore's
+        # clearing-receipt pair. Reconciled only after publishing it, so a
+        # cleanup failure still blocks the saver.
         for name in ("restore-complete", "restore-clearing"):
             path = os.path.join(root, name)
             if os.path.lexists(path):
@@ -2948,9 +2777,8 @@ let
         lost, so re-adding it would only open a second empty shell.
         """
         if pane.get("agent_kind") and prepare_note_dir() is None:
-            # emit_stub intentionally leaves a shell in pane 0 when it
-            # cannot provide the trusted recovery note. Do not re-add the
-            # agent later without the boundary.
+            # emit_stub leaves a shell in pane 0 when it cannot provide the
+            # trusted recovery note; do not re-add the agent without it.
             return True
         cmd = slice_launch(pane["cmd"])
         return not cmd or bool(line_argv(cmd))
@@ -2982,11 +2810,8 @@ let
         if generation_state is None:
             return False
         p = panes[0]
-        # slice_launch() here and at the kitty-pane-add loop in main(),
-        # NOT inside load_panes(): --dump-panes stays a readout of WHICH
-        # session each pane resolved to, which is what tests assert on,
-        # while the two places that actually start a process are the two
-        # that put it in the slice.
+        # slice_launch() here and in main(), not in load_panes(), so
+        # --dump-panes still reports which session each pane resolved to.
         cmd = slice_launch(p["cmd"])
         parts = ["launch"]
         if p["cwd"]:
@@ -3003,8 +2828,8 @@ let
                 file=sys.stderr,
             )
             cmd = []
-            # Deliberately plain: this is a safe fallback, not a partial
-            # reconstruction that might still carry unrepresentable data.
+            # A safe fallback, not a partial reconstruction that might still
+            # carry unrepresentable data.
             parts = ["launch"]
         elif note is not None:
             parts += ["--env", session_token("KITTY_RESTORE_NOTE=" + note)]
@@ -3039,14 +2864,10 @@ let
             parts += [session_token(_self_exe()), PANE0_FLAG]
             parts += [session_token(a) for a in carried]
         elif cmd:
-            # The launcher is NEVER emitted bare. `<self> --exec-pane0`
-            # with nothing after it is the pre-2026-09-04 shape: the
-            # exec-time guard turns it into a shell, so the user's
-            # command would vanish with only a line in kitty's log to
-            # say so. main() sees the same thing through
-            # stub_carries_pane0() and restores this pane over the
-            # remote-control path instead, where the argv travels as a
-            # list.
+            # The launcher is never emitted bare: the exec-time guard would
+            # turn it into a shell and the command would vanish. main() sees
+            # this through stub_carries_pane0() and restores the pane over
+            # remote control instead.
             print(
                 "kitty-restore-session: pane 0's command starts with a "
                 "line break (" + repr(cmd[0]) + "), which a session file "
@@ -3054,16 +2875,12 @@ let
                 "restoring the command as an extra pane instead.",
                 file=sys.stderr,
             )
-        # else: no command was recorded for this pane at all, so there
-        # is nothing for --exec-pane0 to become. A bare `launch` lets
-        # kitty open its default shell, which is the same outcome the
-        # exec-time fallback would reach by a longer route.
+        # else: no recorded command; a bare `launch` opens kitty's default
+        # shell.
         line = " ".join(parts)
-        # Invariant, not a cleanup. Every token above is line-break-free
-        # by construction, so this can only fire if a later edit adds an
-        # unsanitised one -- and then refusing to write beats handing
-        # kitty a stub it will mis-parse into extra windows. The wrapper
-        # treats a missing stub as "launch plain kitty".
+        # Invariant: every token is line-break-free by construction. Refusing
+        # beats a stub kitty mis-parses into extra windows; the wrapper treats
+        # a missing stub as plain kitty.
         if LINEBREAKS.search(line):
             raise ValueError("stub line is not single-line: " + repr(line))
         _write_atomic(stub_path(), line + "\n")
@@ -3110,11 +2927,9 @@ let
             )
             return None
         if not recorded:
-            # The stub always names pane 0's argv after the flag, and
-            # the wrapper rewrites the stub with THIS binary immediately
-            # before launching kitty, so nothing legitimate reaches here
-            # bare. What used to is a pane restored from a snapshot that
-            # recorded the launcher itself as its command.
+            # The stub always names pane 0's argv after the flag, so a bare
+            # arrival is a pane restored from a snapshot that recorded the
+            # launcher as its command.
             print(
                 "kitty-restore-session: " + PANE0_FLAG + " with no "
                 "command after it. Opening a shell rather than adopting "
@@ -3157,9 +2972,9 @@ let
             # Hand the user a shell rather than let kitty close an
             # empty pane out from under them.
             cmd = [os.environ.get("SHELL") or "/bin/sh"]
-        # Survives the exec, so a second arrival in this same process
-        # is refused above whatever route brought it back. The argv
-        # checks catch the shapes we know; this catches the rest.
+        # Survives the exec, so a second arrival in this process is refused
+        # above, whatever route brought it back. The argv checks catch known
+        # shapes; this catches the rest.
         os.environ[PANE0_EXEC_ENV] = str(os.getpid())
         try:
             os.execvp(cmd[0], cmd)
@@ -3393,12 +3208,10 @@ let
                     detail += f"; guard restoration: {restore_error}"
                 _stage_failure(generation, 0, "guard-removal", detail)
                 return False
-            # The clearing marker remains the authoritative barrier until the
-            # completion receipt is durable. _write_atomic replaces before it
-            # syncs the directory, so a post-replace fsync error may leave a
-            # visible receipt; the saver still refuses it while clearing is
-            # present. Receipt cleanup is only hygiene and cannot weaken that
-            # barrier even when cleanup itself fails.
+            # Clearing stays the barrier until the completion receipt is
+            # durable: a post-replace fsync error may leave a visible receipt,
+            # which the saver refuses while clearing exists. Receipt cleanup is
+            # hygiene only.
             try:
                 _write_atomic(complete, generation + "\n")
             except OSError as publish_error:
@@ -3647,11 +3460,8 @@ let
 
 
     def main():
-        # Dispatch on argv[1] POSITIONALLY, never `x in sys.argv`:
-        # everything after --exec-pane0 is pane 0's own argv, and a
-        # membership test would let arbitrary recorded argv that merely
-        # mentions --emit-stub re-enter the writer instead of starting
-        # the pane.
+        # Dispatch on argv[1] positionally: everything after --exec-pane0 is
+        # pane 0's own argv, which may mention --emit-stub.
         mode = sys.argv[1] if len(sys.argv) > 1 else None
 
         if mode == "--begin-restore":
@@ -3682,9 +3492,9 @@ let
 
         if mode == "--emit-stub":
             with restore_transaction_lock():
-                # An unrepresentable or symlinked state root cannot carry a
-                # private generation. Preserve the long-standing safe-shell
-                # fallback without consulting current or launching an agent.
+                # A state root that is unrepresentable or symlinked cannot
+                # carry a private generation: fall back to the safe shell
+                # without launching an agent.
                 root = prepare_note_dir()
                 if root is None:
                     return 0 if _emit_safe_stub() else 1
@@ -3710,10 +3520,8 @@ let
             return 0
 
         if mode == "--dump-panes":
-            # Test-only: emit resolved panes JSON so assertions can
-            # inspect maybe_resume_claude's per-pane outcome (including
-            # the same-cwd-collision-avoidance fallback) without having
-            # to spin up a real kitty.
+            # Test-only: resolved panes as JSON, so tests can inspect each
+            # pane's resume outcome without a kitty.
             json.dump(load_panes(), sys.stdout)
             return 0
 
@@ -3885,14 +3693,9 @@ let
         or one exact identity appears in multiple panes. The caller uses
         this to preserve the prior good snapshot rather than commit risk.
         """
-        # Audited 2026-09-04 against the internal-window class that
-        # broke kitty-pane-add (`kitten __show_error__`, `kitten ask`):
-        # this function needs no such filter and deliberately has none.
-        # `live` only decides which TSV rows to prune, and a TSV row
-        # exists only for a window whose claude ran the SessionStart
-        # hook, so an overlay's id can never be in it. The collision
-        # check keys off has_claude, which an overlay never satisfies.
-        # Adding a filter here would be dead code, not defence.
+        # No internal-window filter needed: `live` only selects TSV rows to
+        # prune, an overlay never ran SessionStart, and the collision check
+        # keys off has_claude.
         tsv = load_tsv()
         live = set()
         agent_panes_by_cwd = {}
@@ -4048,10 +3851,7 @@ let
 
     ${kittyInternalWindowPy}
 
-    # Retention inputs, injected from home/kitty.nix where each one is
-    # stated with its reason. Named here so the values a test asserts
-    # against are read out of the deployed script rather than
-    # transcribed into the test.
+    # Injected from home/kitty.nix, so tests read the deployed values.
     SAVE_INTERVAL_S = ${toString saveIntervalSeconds}
     FAILED_RELAUNCH_BURST = ${toString failedRelaunchBurst}
     COLLAPSE_GRACE_S = ${toString collapseGraceSeconds}
@@ -4093,11 +3893,8 @@ let
         return data if isinstance(data, list) else None
 
 
-    # These files record the user's cwds, window titles, argv and
-    # claude session ids. No secrets — a snapshot's per-pane env is
-    # KITTY_WINDOW_ID and PWD — but nobody else's business either, and
-    # the default 0644-in-0755 left them readable by anyone on the
-    # host, contained only by home-manager's homeMode 700.
+    # These files hold cwds, window titles, argv and claude session ids: no
+    # secrets, but private.
     STATE_FILE_MODE = 0o600
     STATE_DIR_MODE = 0o700
 
@@ -4301,9 +4098,8 @@ let
       cat > $out/bin/kitty <<EOF
       #!${pkgs.bash}/bin/bash
       set -euo pipefail
-      # Remote-control invocations (\`kitty @ <subcmd>\`) must pass through
-      # untouched — injecting '-1' or '--session' here would mangle the
-      # argv that kitty's @ parser expects.
+      # Remote-control calls (kitty @ subcmd) pass through untouched: -1 or
+      # --session would break the argv kitty's @ parser expects.
       if [ "\''${1:-}" = "@" ]; then
         exec ${pkgs.kitty}/bin/kitty "\$@"
       fi
@@ -4311,11 +4107,10 @@ let
       ${pkgs.coreutils}/bin/install -d -m 700 "\$session_dir"
       snap="\$session_dir/snapshot.json"
 
-      # Serialize the complete cold-start decision: socket probing, stale
-      # cleanup, TSV reset, note/stub materialization, and topology restore.
-      # A simultaneous wrapper first waits for the winner's socket so it can
-      # join promptly. If the socket is slow, it blocks for the lock and then
-      # makes a fresh decision from the post-restore state.
+      # Serialize the whole cold-start decision (socket probe, stale cleanup,
+      # TSV reset, stub, restore). A second wrapper first waits for the
+      # winner's socket to join it; if that is slow, it blocks on the lock and
+      # decides afresh.
       exec 8>"\$session_dir/restore.lock"
       if ! ${pkgs.util-linux}/bin/flock -n 8; then
         for _attempt in \$(${pkgs.coreutils}/bin/seq 1 50); do
@@ -4330,11 +4125,10 @@ let
         ${pkgs.util-linux}/bin/flock -x 8
       fi
 
-      # A non-empty snapshot means this wrapper may perform a cold restore.
-      # Publish its durable planned-generation guard immediately after taking
-      # restore.lock, before stale socket, TSV, or stub cleanup. The same token
-      # is passed into generation publication; no later process invents a
-      # replacement token or falls back through an older current pointer.
+      # A non-empty snapshot means a cold restore may follow: publish the
+      # planned-generation guard right after taking restore.lock, before any
+      # cleanup. That token is the only one; nothing later invents another or
+      # falls back to an older current pointer.
       restore_token=""
       if [ -s "\$snap" ]; then
         if ! restore_token="\$(
@@ -4355,10 +4149,8 @@ let
         fi
       fi
 
-      # Detect a running kitty by probing each socket — a kitty crash can
-      # leave stale /tmp/kitty.sock-PID files behind that would otherwise
-      # block restore on next launch. pgrep is unsafe here because the
-      # kernel sets comm to argv[0] which is "kitty" for this wrapper too.
+      # Probe each socket: a crash leaves stale /tmp/kitty.sock-PID files
+      # behind. Not pgrep: this wrapper's comm is kitty too.
       shopt -s nullglob
       live=0
       sockets_seen=0
@@ -4369,7 +4161,6 @@ let
           live=1
           break
         fi
-        # Stale socket from a crashed instance — clean it up.
         rm -f "\$f"
       done
       if [ "\$live" -eq 1 ] && [ -n "\$restore_token" ]; then
@@ -4380,45 +4171,23 @@ let
         unset KITTY_RESTORE_GENERATION
         restore_token=""
       fi
-      # Drop the TSV before the new kitty starts: kitty assigns window
-      # ids starting at 1 per instance, so the old kitty's wid→sid
-      # rows would otherwise alias onto fresh panes in the window
-      # between pane creation and SessionStart hook firing, and the
-      # next snapshot tick would bake a stale sid into the new
-      # snapshot. Guarded on sockets_seen=0 (no socket files existed
-      # at all) — not on live=0 — so a transiently-unresponsive live
-      # kitty whose @ ls call failed doesn't make us nuke its TSV
-      # underfoot. SessionStart re-populates correct rows within
-      # seconds; meanwhile the partial-snapshot guard in
-      # kitty-session-enrich keeps the prior good snapshot in place.
+      # Drop the TSV before the new kitty starts: window ids restart at 1 per
+      # instance, so old rows would alias onto fresh panes until SessionStart
+      # runs. Guarded on sockets_seen=0, not live=0, so a briefly unresponsive
+      # live kitty keeps its TSV.
       if [ "\$sockets_seen" -eq 0 ]; then
         rm -f "\''${XDG_CACHE_HOME:-\$HOME/.cache}/kitty-session/pane-sessions.tsv"
       fi
-      # Same variable, same default, as kitty-restore-session's
-      # stub_path(). The user's own cache dir, not a fixed name in
-      # world-writable /tmp: kitty EXECUTES the launch directives in
-      # this file. tests/kitty-scripts.nix phase H2 asserts writer and
-      # reader still agree.
+      # Same variable and default as stub_path() in kitty-restore-session. In
+      # the user's cache dir, not /tmp: kitty executes the launch directives in
+      # this file.
       stub="\''${KITTY_STUB_PATH:-\''${XDG_CACHE_HOME:-\$HOME/.cache}/kitty-session/stub-session}"
       if [ -s "\$snap" ] && [ "\$live" -eq 0 ]; then
-        # First-launch restore: spawn kitty-restore-session in the
-        # background to inject panes via kitty-pane-add (preserving the
-        # 2x2 grid pattern), then exec plain kitty. The restore script
-        # waits for kitty's socket to appear before issuing its commands.
-        # It inherits fd 8 and releases the lock only after every later pane
-        # has been added.
-        # Write a stub session file containing just pane 0; this makes
-        # kitty start directly into our restored topology with no extra
-        # default-startup window to clean up. Restore-session, running
-        # in the background, fills in panes 1..N once kitty's socket is up.
-        #
-        # emit-stub is NOT allowed to take kitty down with it. Under
-        # \`set -e\` a non-zero exit here (or a stale file left by an
-        # earlier run) used to mean either no terminal at all or kitty
-        # being handed a session file describing the wrong session.
-        # Remove the old file first, run the writer inside an \`if\` so
-        # errexit does not fire, and fall through to a plain kitty when
-        # it produced nothing.
+        # First launch: write a stub session holding pane 0 and exec kitty on it,
+        # while kitty-restore-session adds the other panes in the background; it
+        # inherits fd 8 and releases the lock after the last pane. The old stub is
+        # removed first and the writer runs inside an if, so a failure falls
+        # through to a plain kitty.
         rm -f "\$stub"
         if ${kittyRestoreSession}/bin/kitty-restore-session --emit-stub \
              && [ -s "\$stub" ]; then
@@ -4461,22 +4230,15 @@ in
   ];
 
   home.file.".config/kitty/kitty.conf".text = ''
-    # Scrolling — momentum-style kinetic scroll on Linux/X11 touchpad.
-    # Reason for switching from Ghostty: Ghostty 1.3.1 doesn't fire kinetic
-    # scroll for GDK_SOURCE_TOUCHPAD on X11 (GTK4 limitation, tracked at
-    # ghostty#11460). Kitty 0.46+ shipped first-class momentum_scroll.
-    # momentum_scroll = decay factor (0=stop instantly, 1=never stops). Default 0.96.
+    # Momentum-style kinetic scroll on the X11 touchpad. momentum_scroll is a
+    # decay factor: 0 stops at once, 1 never stops.
     momentum_scroll 0.96
     pixel_scroll yes
 
-    # Remote control — JSON-over-Unix-socket for scripts / future MCP server
-    # exposing pane management (`kitty @ ls`, launch, send-text, focus, ...).
-    # Kitty appends `-{pid}` to this path on EVERY launch, not only under
-    # `-1` (measured 2026-09-04: a plain `kitty --config` with
-    # `listen_on unix:/tmp/kreflow2-sock` created
-    # `/tmp/kreflow2-sock-2094322`). Nothing may assume the bare path
-    # exists; the save script globs `/tmp/kitty.sock-*` to find the live
-    # one, and kitty exports the resolved path as KITTY_LISTEN_ON.
+    # Remote control for the session scripts. kitty appends `-{pid}` to this
+    # path on every launch, so nothing may assume the bare path: the save
+    # script globs /tmp/kitty.sock-*, and kitty exports the resolved path as
+    # KITTY_LISTEN_ON.
     allow_remote_control yes
     listen_on unix:/tmp/kitty.sock
 
@@ -4487,43 +4249,25 @@ in
     # Splits layout enables hsplit/vsplit launch locations
     enabled_layouts splits,stack
 
-    # Suppress "are you sure you want to close this OS window?"
-    # confirmation when closing windows via UI/shortcut.
     confirm_os_window_close 0
 
-    # Watch kitty.conf for direct in-place edits. Empirically (vm-kitty
-    # auto-reload behavioral test) this directive does NOT fire on
-    # home-manager's symlink-target swap — kitty resolves the symlink
-    # at startup and watches the resolved inode in /nix/store, which
-    # is immutable. The HM activation path is handled separately by
-    # the `kittyReloadConfig` activation hook below. Keeping the
-    # directive anyway covers the direct-edit case (e.g. user fiddling
-    # with kitty.conf out-of-band for prototyping).
-    #
-    # NOT a boolean. kitty 0.48 retyped this option from bool to float:
-    # the value is the debounce delay in SECONDS before a changed config
-    # is re-read, and a NEGATIVE value disables auto-reload. The old
-    # `yes` spelling no longer parses, and kitty reports config errors
-    # by popping an `Errors parsing configuration` overlay window rather
-    # than by failing to start — so the breakage is invisible to every
-    # liveness check and just quietly adds a window. 0.1 is upstream's
-    # default; set explicitly so the intent survives future retypings.
+    # Catches direct edits only: kitty watches the resolved /nix/store inode, so
+    # home-manager's symlink swap is handled by the kittyReloadConfig activation.
+    # A float: the debounce delay in seconds; negative disables.
     auto_reload_config 0.1
 
-    # === Ghostty-default-dark theme port + matching aesthetics ===
-    # Source: ghostty-org/ghostty discussions #5390
-    # foreground is slightly off-white (#ebebeb) — pure #ffffff renders harsher
-    # in kitty than ghostty's freetype pipeline; this reduces glare without
-    # losing contrast.
+    # Ghostty default-dark theme port (ghostty-org/ghostty discussions #5390).
+    # Off-white foreground: pure #ffffff renders harsher in kitty than in
+    # ghostty.
     foreground            #ebebeb
     background            #292c33
-    # Dark text on white bg — both #ffffff was invisible.
+    # Dark text on the white selection; white on white is invisible.
     selection_foreground  #1d1f21
     selection_background  #ffffff
     cursor                #ffffff
     cursor_text_color     #363a43
 
-    # Window split dividers (kitty default = neon green, replaced)
+    # Window split dividers
     window_border_width   1.0
     active_border_color   #5c6370
     inactive_border_color #3a3d44
@@ -4548,35 +4292,28 @@ in
     color14 #83beb1
     color15 #eaeaea
 
-    # Font (JetBrains Mono Nerd Font installed via home/jonathan.nix).
-    # ghostty Linux default = 12pt freetype.
+    # Font from home/jonathan.nix; 12pt matches ghostty's Linux default.
     font_family      JetBrainsMono Nerd Font Mono
     font_size        12.0
     modify_font     underline_position 1
     modify_font     underline_thickness 200%
 
-    # Thicker glyph rendering — kitty default 1.7 renders thinner than
-    # ghostty's freetype output. Bump to 2.0 to bring weight closer; pairs
-    # with off-white foreground above for the "thicker but slightly duller"
-    # ghostty look (esp. visible on claude-code's renamed-session label).
+    # kitty's default 1.7 renders thinner than ghostty; 2.0 matches its weight.
     text_composition_strategy 2.0 0
 
     # Ghostty Linux default = 2px each side.
     window_padding_width 2
 
-    # Fade non-focused panes — ghostty overlays whole surface (fg+bg) at
-    # 0.7 opacity. kitty only fades text, so go lower (0.55) to land at
-    # roughly the same perceived dim.
+    # ghostty dims the whole surface at 0.7; kitty fades only text, so go
+    # lower.
     inactive_text_alpha 0.55
 
-    # Cursor
     cursor_shape block
     cursor_blink_interval 0.5
 
     enable_audio_bell no
     scrollback_lines 10000
 
-    # Tab bar — separator style, minimal chrome.
     tab_bar_min_tabs 2
     tab_bar_style separator
     tab_separator "  ┃  "
@@ -4599,35 +4336,20 @@ in
     # Literal `<`, not `less`: libxkbcommon fails to dlopen on this
     # build, so named-keysym binds parse-error and never fire.
     map ctrl+< launch --location=vsplit --cwd=current
-    # se only. `*` needs shift on every layout, so this matches via
-    # kitty's shifted fallback (keys.py:64) — which on us loses to the
-    # exact ctrl+shift+8, kitty's eighth_window.
+    # Swedish layout only: `*` needs shift, so this matches via kitty's shifted
+    # fallback, which on a US layout loses to ctrl+shift+8 (eighth_window).
     map ctrl+* launch --location=vsplit --cwd=current
     # Add new pane via the 2x2-grid pattern (kitty-pane-add).
     map ctrl+n launch --type=background --cwd=current /etc/profiles/per-user/jonathan/bin/kitty-pane-add
-    # Rearrange the panes this kitty ALREADY has into that same grid,
-    # re-parenting them rather than respawning them (kitty-panes-reflow).
-    # A no-op when the layout is already canonical, so it is safe to
-    # fire on a hunch.
-    #
-    # ctrl+shift+r, not a plain ctrl+<char>: every ctrl+<letter> worth
-    # having is a readline binding, and reflow is a rarely-used
-    # deliberate gesture rather than a per-minute one like ctrl+n. It
-    # is free in kitty 0.48.2 (no default binds it — kitty reloads its
-    # config on ctrl+shift+f5) and it does NOT shadow the shell's
-    # ctrl+r reverse-i-search, because kitty matches the exact modifier
-    # set and passes plain ctrl+r straight through. It also sits in the
-    # same ctrl+shift namespace as the copy binds below. `r` is a
-    # literal character, so the libxkbcommon problem noted on ctrl+<
-    # above does not apply.
+    # Rearrange existing panes into that grid without respawning them
+    # (kitty-panes-reflow). Plain ctrl+r stays the shell's reverse-i-search:
+    # kitty matches the exact modifier set.
     map ctrl+shift+r launch --type=background --cwd=current /etc/profiles/per-user/jonathan/bin/kitty-panes-reflow
-    # New tab inheriting cwd of current window.
     map ctrl+t new_tab_with_cwd
 
 
-    # Font zoom disabled: it applies instance-wide with no size
-    # indicator, so an accidental press is hard to notice and undo.
-    # Every Linux-reachable step, hence five lines for one intent.
+    # Font zoom off: it is instance-wide with no indicator, so a stray press is
+    # hard to notice. One line per Linux-reachable step.
     map kitty_mod+equal no_op
     map kitty_mod+plus no_op
     map kitty_mod+kp_add no_op
@@ -4636,69 +4358,27 @@ in
     # reset_font_size (kitty_mod+backspace) is left bound on purpose: the
     # recovery path for routes this list misses, e.g. kitty @ set-font-size.
 
-    # Copy: pipe selection through kitty-copy-unwrap (see let-binding
-    # above) to undo TUI hanging-indent line wraps before xclip.
-    # Recovers single-line shell commands that the source TUI
-    # (claude-code, less, man, etc.) hard-wrapped for display — pasting
-    # the result back into a shell runs the original single command
-    # instead of choking on `\n  ` mid-pipeline.
-    #
-    # Selection is passed as argv[0] (the $0 of `sh -c`). `printf %s`
-    # does NOT append a trailing newline. xclip writes to the X11
-    # CLIPBOARD selection without a controlling TTY (kitten clipboard /
-    # OSC 52 fails under pass_selection_to_program — see comment near
-    # `pkgs.xclip` above).
+    # Copy through kitty-copy-unwrap, which rejoins TUI hanging-indent wraps so a
+    # pasted command runs as one line. The selection is $0 of sh -c; printf %s
+    # adds no newline.
     map ctrl+shift+c pass_selection_to_program sh -c 'printf %s "$0" | kitty-copy-unwrap | xclip -selection clipboard -in'
-    # Same copy on ctrl+c. With nothing selected copy_or_noop returns True,
-    # which kitty's dispatch protocol reads as "unhandled" (dispatch_action:
-    # `if passthrough is not True: return True`), so the rest of the combine
-    # chain does not run, the real keypress goes to the application, and
-    # ctrl+c still interrupts. With a selection it copies the raw text and
-    # returns False, which drains the chain: the unwrap pipeline runs second
-    # and overwrites it, then clear_selection stops a stale selection from
-    # swallowing the next interrupt.
-    #
-    # So a copy that the filter rewrites performs TWO clipboard ownership
-    # changes, raw then unwrapped, and the raw text is briefly what a paste
-    # would get. A clipboard manager sees both: no dedup option is declared
-    # for CopyQ (nothing in ~/.config/copyq/copyq.conf), so expect a raw
-    # entry in its history beside the unwrapped one whenever the two differ.
-    # When the filter changes nothing the two writes are byte-identical.
-    # copy_or_noop is nonetheless the right action here -- it is the only one
-    # whose return value lets the interrupt through -- and the raw write is
-    # its side effect, not something this binding can suppress.
+    # Same copy on ctrl+c. With nothing selected copy_or_noop returns True, which
+    # kitty reads as unhandled, so the key reaches the application and still
+    # interrupts. With a selection, the unwrapped copy overwrites the raw one and
+    # clear_selection keeps a stale selection from swallowing the next interrupt.
     map ctrl+c combine : copy_or_noop : pass_selection_to_program sh -c 'printf %s "$0" | kitty-copy-unwrap | xclip -selection clipboard -in' : clear_selection
-    # Escape hatch: kitty's built-in copy_to_clipboard, no transform.
-    # Use for uniformly-indented multi-line shell bodies (for/do/done,
-    # if/then/fi) that the unwrap heuristic would collapse — kitty has
-    # no way to distinguish a soft-wrap continuation from a deliberate
-    # same-indent code line.
+    # Escape hatch, no transform: for uniformly indented multi-line bodies the
+    # unwrap heuristic would collapse.
     map ctrl+shift+alt+c copy_to_clipboard
 
-    # Paste: preserve newlines in the paste payload byte-for-byte.
-    # `replace-newline` was a destructive hack that rewrote every \n in
-    # the paste into a space — broke pasting multi-line shell commands,
-    # diffs, code, anything the user expected to land as the bytes they
-    # copied. `confirm` keeps kitty's safety prompt for paste payloads
-    # carrying control codes (the actual injection risk); `quote-urls-
-    # at-prompt` keeps the URL-quoting nicety. Modern shells (zsh+bash
-    # with vi/emacs mode) handle bracketed paste correctly — they hold
-    # the payload in the buffer without auto-executing, so the
-    # safety story is already covered by the shell side.
+    # Newlines paste byte-for-byte. `confirm` keeps kitty's prompt for payloads
+    # with control codes; shells hold a bracketed paste in the buffer without
+    # running it.
     paste_actions quote-urls-at-prompt,confirm
-    # Not `paste_from_clipboard` directly: that claims the chord for text
-    # and an image-only clipboard then pastes nothing, silently, because
-    # kitty's paste reads text/plain only. kitty-paste-smart pastes text
-    # when there is text and otherwise hands the real keypress to the
-    # application, which is the only thing that can paste an image —
-    # claude-code's chat:imagePaste reads the clipboard itself. See the
-    # script for why its channel is a per-launch fd and not a socket glob.
-    #
-    # --allow-remote-control is what creates that channel; without it the
-    # script has no way to reach the kitty that launched it. A launch whose
-    # target is missing or non-executable swallows the key with no error at
-    # all (measured) — tests/kitty.nix asserts the target is executable for
-    # exactly that reason.
+    # Not paste_from_clipboard, which reads text/plain only, so an image-only
+    # clipboard would paste nothing. --allow-remote-control gives
+    # kitty-paste-smart its channel back to kitty. A launch whose target is
+    # missing swallows the key silently; tests/kitty.nix checks it.
     map ctrl+v launch --type=background --allow-remote-control ${kittyPasteSmart}/bin/kitty-paste-smart
   '';
 

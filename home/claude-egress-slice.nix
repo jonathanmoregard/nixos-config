@@ -21,6 +21,9 @@ in
   # VSCodium in the VM.
   home.packages = [ claudeEgressLaunch ];
 
+  # Long-lived, not a per-invocation transient: nftables binds the cgroup's
+  # inode at parse time, so a recreated slice silently breaks the binding.
+  # Linger keeps user@<uid>.service, and with it the slice, alive.
   systemd.user.slices.claude-egress = {
     Unit = {
       Description = "Observed cgroup for interactive Claude Code sessions";
@@ -30,29 +33,13 @@ in
   };
 
   programs.zsh.initContent = lib.mkAfter ''
-    # ── claude-egress (home/claude-egress-slice.nix) ──────────────────
-    # Launches Claude Code inside claude-egress.slice so its egress (and
-    # that of every MCP server it spawns, which are stdio children and
-    # therefore inherit the cgroup) is observable. Redefines the
-    # claude()/claudee() pair from home/jonathan.nix; `clear` and the
-    # `--continue` policy are preserved verbatim — the policy itself
-    # lives in `_claude_selects_session`, defined once in
-    # home/jonathan.nix and called from both wrappers so the shadowing
-    # copy here cannot drift from the one it shadows.
-    # One line on purpose. The resolution, the no-op probe, the degrade
-    # paths and the systemd-run invocation all live in
-    # home/claude-egress-launch.nix, because the VSCodium extension
-    # spawns a process and cannot see a shell function — and two copies
-    # of this logic would drift silently toward "looks observed, isn't".
-    #
-    # Still not `exec`: that would replace this interactive login shell,
-    # so quitting Claude Code would close the terminal (the PR #184
-    # failure class). The script execs internally, in its own process,
-    # which is free.
-    #
-    # XDG_RUNTIME_DIR no longer needs zsh's `local -x` dance either: the
-    # default is applied inside the child, so it cannot leak into the
-    # calling terminal by construction rather than by care.
+    # claude-egress (home/claude-egress-slice.nix): Claude Code and its stdio
+    # MCP children run inside claude-egress.slice, so their egress is
+    # observable. This redefines home/jonathan.nix's claude()/claudee(); the
+    # --continue policy stays in its _claude_selects_session, so the two
+    # copies cannot drift. Not `exec`: that would replace this interactive
+    # login shell, so quitting Claude Code would close the terminal.
+    # tests/claude-egress.nix asserts the shell survives.
     _claude_slice() { "${claudeEgressLaunch}/bin/claude-egress-launch" "$@" }
 
     # Every branch goes through _claude_slice, so the slice confinement

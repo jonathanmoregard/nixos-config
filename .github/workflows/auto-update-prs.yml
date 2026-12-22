@@ -64,25 +64,16 @@ jobs:
           fi
 
           echo "evaluating auto-merge PRs:"
-          # Indent each line for log readability (bash param expansion;
-          # avoids `sed` per SC2001).
+          # Indent every line; parameter expansion instead of sed (SC2001).
           printf '  %s\n' "${prs//$'\n'/$'\n  '}"
 
-          # 2. For each, ask GitHub's compare API how many commits the
-          #    PR head is behind main, then check the rollup for any
-          #    hard-failure conclusion. Only PRs that are BOTH behind
-          #    AND not-red are update candidates.
           candidates=$(
             while read -r num head; do
               [ -z "$num" ] && continue
 
-              # Behind detection — compare API is computed on demand,
-              # immune to the mergeStateStatus lazy-recompute lag.
-              # `|| true` keeps the loop going on transient failure;
-              # stderr is intentionally NOT suppressed so a 403 from
-              # the App token (e.g. permission regression) surfaces in
-              # the workflow log instead of being silently classified
-              # as "compare API failed, skipped".
+              # `|| true` keeps the loop going; stderr stays visible so a 403
+              # from the App token shows in the log instead of passing as
+              # "compare API failed".
               by=$(gh api "repos/$GH_REPO/compare/main...$head" \
                 --jq '.behind_by' || true)
               case "$by" in
@@ -96,13 +87,10 @@ jobs:
                   ;;
               esac
 
-              # Red-check filter. Dedupe rollup entries by name so
-              # cancel-in-progress duplicates don't leak through
-              # (older=CANCELLED, newer=SUCCESS). Empty rollup → include.
-              # See cli/cli#12895 for the dedupe rationale.
-              # Fail closed: if gh cannot read the rollup (API error, token
-              # lacking checks/statuses read), skip the PR — an unknown
-              # CI state must not read as green. stderr stays visible.
+              # Dedupe by name, latest wins: a cancel-in-progress rerun leaves
+              # an older CANCELLED entry beside the newer one (cli/cli#12895).
+              # Pending and empty rollups are not red. An unreadable rollup
+              # skips the PR (fail closed).
               if ! is_red=$(gh pr view "$num" --json statusCheckRollup --jq '
                 [ .statusCheckRollup
                   | group_by(.name // .context)

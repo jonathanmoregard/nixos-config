@@ -2,17 +2,10 @@ dcgTarget="@claudeConfig@"
 
 if @notDryRun@; then
   # Ask dcg itself whether the user layer actually loaded.
-  #
-  # dcg's own loader is the oracle. Re-implementing a TOML parse or a
-  # readlink check here would be a second implementation to drift;
-  # `dcg config --format json` reports per-layer status straight out
-  # of the code path the hook uses (loaded / missing / invalid /
-  # rejected), with the parse error in `.detail`.
-  #
-  # cd / because dcg auto-discovers a project .dcg.toml from the cwd
-  # and would report a layer that has nothing to do with this check.
-  # env -u because DCG_CONFIG / DCG_FORMAT in the activation
-  # environment would silently redirect what gets validated.
+  # `dcg config --format json` reports each layer's status from the code path the
+  # hook uses, so nothing here parses TOML. cd / because dcg picks up a project
+  # .dcg.toml from the cwd; env -u because DCG_CONFIG / DCG_FORMAT would redirect
+  # what gets validated.
   dcgUser=$(
     cd / \
       && @coreutils@/bin/env -u DCG_CONFIG -u DCG_FORMAT \
