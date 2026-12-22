@@ -1,84 +1,27 @@
-"""local-stt: one OpenAI-compatible transcription endpoint over two whisper.cpp servers.
+"""local-stt: one OpenAI-compatible transcription endpoint over whisper.cpp servers.
 
-A client speaking the OpenAI audio API (Meetily, a dictation app) posts to
-POST /v1/audio/transcriptions. Each request is answered by the model that is
-best at its language, measured on this machine on 2026-10-01:
+POST /v1/audio/transcriptions goes to whisper-large-v3-turbo with language
+detection on. Turbo loops and invents sentences on Swedish, and kb-whisper-large
+renders English as Swedish, so audio turbo hears as Swedish is transcribed again
+by kb-whisper. A caller that names the language skips detection: "sv" goes to
+kb-whisper, anything else to turbo. With kb-whisper down turbo's text is
+returned; with turbo down the request fails with 502.
 
-  - whisper-large-v3-turbo transcribes English best and detects the language
-    reliably, but on real Swedish speech it loops and invents sentences;
-  - kb-whisper-large (National Library of Sweden) transcribes real Swedish
-    best, but renders English speech as Swedish, even when told the audio is
-    English.
+LOCAL_STT_LANGUAGES (e.g. "sv:no:nn:da:is:fo,en") narrows detection, which is
+unreliable on short clips. Codes after a colon are look-alikes whose probability
+counts toward the entry, so a Nordic guess is a vote for Swedish.
 
-So every request goes to turbo first with language detection on. If turbo
-heard Swedish, the same audio is transcribed again by kb-whisper and that
-text is returned. A caller that names the language skips detection: "sv"
-goes straight to kb-whisper, anything else to turbo.
+Whisper always encodes a padded 30-second window. Clips of at most
+LOCAL_STT_SHORT_SECONDS go to a second turbo server with a 15-second window
+(-ac 768) for half the encoder work; one server cannot switch windows per
+request without costing seconds. Longer clips, which a short window garbles,
+clips of unknown length, short-server failures and Swedish re-transcriptions
+use the full window.
 
-Detection can be narrowed to the languages actually spoken here
-(LOCAL_STT_LANGUAGES, e.g. "sv:no:nn:da:is:fo,en"). On a clip of a few
-seconds whisper's guess over all of its languages is unreliable: on
-2026-11-26, Meetily's 2-6 s chunks of Swedish speech came back as Portuguese,
-Korean, Norwegian (0.63, Swedish 0.28) and Icelandic (0.99, Swedish not even
-a candidate). Each listed language may name look-alikes after colons, whose
-probability counts toward it, so a Nordic guess is a vote for Swedish.
-Narrowed, the clip's language is the listed one with the most probability
-(the first listed when none of whisper's candidates is listed; a reply with
-no candidates at all keeps turbo's text); if turbo had transcribed
-it as another language, it transcribes it again in the chosen one.
-
-If kb-whisper is down, the Swedish request is answered with turbo's text
-rather than failing; if turbo is down, the request fails with 502.
-
-Whisper always encodes a padded 30-second window, so a 3-second dictation
-costs as much as a 30-second one. A second turbo server keeps a 15-second
-window (whisper-server -ac 768) and answers clips of at most
-LOCAL_STT_SHORT_SECONDS: half the encoder work, and on 12 real clips of up
-to 15 s the words were the same (punctuation varied on four, a 1-second
-"test" came back as "testing"; measured 2026-10-03). One server cannot do
-both, since changing its window between requests costs seconds. A longer
-clip, or audio whose length the router cannot read, goes to the full-window
-server, which a smaller window would chunk and garble; so does a short clip
-when the short-window server is down or has not answered within
-LOCAL_STT_SHORT_TIMEOUT seconds. The Swedish re-transcription always keeps
-the full window: Swedish accuracy first.
-
-The record-start boost: on battery this laptop idles at 1.6-2.2 GHz under the
-`balanced` power profile and a dictation is a one-second burst, too short for
-the governor to ramp for. GET or POST /v1/prepare (a dictation client pings it when a
-recording starts) answers 204 at once and boost() does two things for the
-seconds the transcription is about to need:
-
-  - holds the `performance` power profile: `powerprofilesctl launch -p
-    performance -- sleep 30` runs as a child and power-profiles-daemon keeps
-    the hold exactly as long as that child lives; one child at a time, so a
-    burst of pings cannot stack holds;
-  - touches the foreground hint file, so a reader of the hint can pause the
-    background work at once instead of after
-    the dictation's CPU time has shown up in cpu.stat.
-
-Every transcription takes the same boost inline, so the gain exists without
-any client ping. Without powerprofilesctl (a machine without
-power-profiles-daemon) the hint is still left and the request still served;
-the journal says so once.
-
-Settings come from the environment (the systemd unit sets them):
-  LOCAL_STT_PORT           port to listen on (127.0.0.1 only)
-  LOCAL_STT_GENERAL        base URL of the turbo whisper-server (full window)
-  LOCAL_STT_GENERAL_SHORT  base URL of the turbo whisper-server with the
-                           15-second window (default: LOCAL_STT_GENERAL)
-  LOCAL_STT_SWEDISH        base URL of the kb-whisper whisper-server
-  LOCAL_STT_LANGUAGES      comma-separated languages detection may choose
-                           from, most likely first, each optionally followed
-                           by :look-alike codes (default: any)
-  LOCAL_STT_SHORT_SECONDS  clips up to this length (s) go to the short-window
-                           server (14)
-  LOCAL_STT_SHORT_TIMEOUT  seconds to wait for the short-window server before
-                           using the full-window one (20)
-  LOCAL_STT_POWERPROFILESCTL  the powerprofilesctl binary (default: the one
-                           on PATH; none found = no performance hold)
-  LOCAL_STT_THROTTLE_HINT  the foreground hint file (default
-                           $XDG_RUNTIME_DIR/ai-throttle/foreground-hint)
+/v1/prepare, pinged when recording starts, and every transcription hold the
+`performance` power profile for HOLD_SECONDS, since the governor does not ramp
+up for a one-second burst, and touch the ai-throttle foreground hint so
+background work pauses at once.
 """
 
 import email.parser
@@ -111,16 +54,12 @@ SHORT_TIMEOUT = float(os.environ.get("LOCAL_STT_SHORT_TIMEOUT", "20"))
 POWERPROFILESCTL = os.environ.get("LOCAL_STT_POWERPROFILESCTL") or shutil.which("powerprofilesctl")
 THROTTLE_HINT = os.environ.get("LOCAL_STT_THROTTLE_HINT") or os.path.join(
     os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "ai-throttle", "foreground-hint")
-# How long one performance hold lasts: a dictation's transcription plus the
-# next one, which is likely close behind. Each prepare while a hold lives
-# changes nothing; the first one after it ends starts the next. An input so
-# the lane can pick a hold that outlives its whole run.
+# One hold covers a dictation's transcription and the likely next one; a
+# prepare while a hold lives changes nothing.
 HOLD_SECONDS = max(1, int(os.environ.get("LOCAL_STT_HOLD_SECONDS", "30")))
-# powerprofilesctl is a Python/GLib program whose start-up competes with the
-# transcription it serves (un-niced it cost ~35 ms on AC, 2026-10-03), so the
-# child is started through nice(1). An argv prefix, not preexec_fn: preexec_fn
-# runs Python between fork and exec, which CPython documents as unsafe with
-# threads, and a child stuck there would hold the single-flight slot forever.
+# powerprofilesctl's start-up competes with the transcription, so it runs under
+# nice(1). An argv prefix, not preexec_fn: that runs Python between fork and
+# exec, unsafe with threads, and a stuck child would hold the slot forever.
 NICE = os.environ.get("LOCAL_STT_NICE") or shutil.which("nice")
 
 
@@ -133,13 +72,11 @@ def log(message):
 
 
 class Boost:
-    """The record-start boost: one performance hold at a time, and the hint.
+    """One performance hold at a time, plus the hint.
 
-    The hold is a child process, `powerprofilesctl launch -p performance --
-    sleep HOLD_SECONDS`: power-profiles-daemon releases the hold when its
-    D-Bus client exits, so the hold lives exactly as long as the child and
-    nothing here has to remember to release it. Requests arrive on threads;
-    the lock keeps two of them from both seeing "no child" and spawning two.
+    The hold is a `powerprofilesctl launch` child: power-profiles-daemon
+    releases it when that D-Bus client exits, so nothing has to release it.
+    The lock keeps two request threads from both spawning a child.
     """
 
     def __init__(self):
@@ -208,8 +145,8 @@ def parse_form(content_type, body):
 def wav_seconds(audio):
     """Length of a WAV clip in seconds from its header, or None if it is not one.
 
-    Slices past the end are empty and read as 0, so a truncated header ends
-    in None, never an exception.
+    Slices past the end read as 0, so a truncated header gives None, never an
+    exception.
     """
     if audio[:4] != b"RIFF" or audio[8:12] != b"WAVE":
         return None
@@ -310,15 +247,14 @@ def route(audio, language, prompt):
         if chosen != "sv":
             heard = most_probable(probabilities)
             if chosen is not None and chosen != heard:
-                # Turbo wrote out a language nobody here speaks: again, in the
-                # chosen one, on the server that just answered (a short-window
-                # server that failed would be waited out a second time).
+                # Turbo wrote out another language: redo it in the chosen one on
+                # the server that just answered, so a failed short-window server
+                # is not waited out twice.
                 text, _, note, _ = general(audio, seconds, chosen, prompt, short=short)
                 note += f", heard as {heard}, redone as {chosen}"
             return text, "turbo", note
         if most_probable(probabilities) != "sv":
             text = None  # turbo's text is in another language; no use as the fallback
-    # Swedish accuracy first: kb-whisper always gets the full window.
     try:
         return transcribe(SWEDISH, audio, "sv", prompt)[0], "kb-whisper", f"{clip}, 30 s window"
     except BackendError as e:
@@ -331,13 +267,12 @@ def route(audio, language, prompt):
 
 
 def local_origin(origin):
-    """A caller that runs inside a browser on this machine.
+    """Whether the origin is a browser context on this machine.
 
-    A Tauri app's settings page (Voquill's did) tests a key from its webview (origin
-    tauri://localhost) with an Authorization header, so the browser asks with
-    OPTIONS first and reads nothing without a CORS grant. The grant covers
-    local origins only: a web page from elsewhere, open in some browser here,
-    gets none, so it cannot use the transcriber or learn it exists.
+    A Tauri app's webview (origin tauri://localhost) sends an Authorization
+    header, so the browser preflights and needs a CORS grant. Only local origins
+    get one, so a remote page open here cannot use the transcriber or learn it
+    exists.
     """
     if origin == "tauri://localhost":
         return True
@@ -354,10 +289,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_header("Access-Control-Allow-Origin", origin)
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        # The page lists the headers it wants to send: the settings page of
-        # a Tauri app runs the openai SDK, which adds its x-stainless-* telemetry
-        # next to the key, and the browser drops the request unless every one
-        # is allowed. The origin is local, so allow what it asks for.
+        # Allow whatever headers a local page asks for: the openai SDK adds
+        # x-stainless-* headers, and the browser drops the request unless every
+        # one is allowed.
         requested = self.headers.get("Access-Control-Request-Headers")
         self.send_header("Access-Control-Allow-Headers", requested or "Authorization, Content-Type")
         self.send_header("Vary", "Origin, Access-Control-Request-Headers")
@@ -378,7 +312,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_OPTIONS(self):
-        # The browser's preflight: no body, the grant (or none) in the headers.
         self.send_response(204)
         self.send_header("Content-Length", "0")
         self.send_header("Access-Control-Max-Age", "600")
@@ -386,7 +319,6 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def prepare(self):
-        """The record-start ping: boost now, answer at once, no body to wait for."""
         boost()
         self.no_content()
 
@@ -408,8 +340,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.rstrip("/") not in ("/v1/audio/transcriptions", "/audio/transcriptions"):
             self.reply(404, {"error": {"message": f"no route {self.path}"}})
             return
-        # The boost before the body is read: the hold and the hint are worth
-        # the most at the start of the second the transcription takes.
+        # Boost before reading the body: the hold and hint matter most at the start.
         boost()
         try:
             length = int(self.headers.get("Content-Length") or 0)

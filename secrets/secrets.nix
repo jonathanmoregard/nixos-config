@@ -4,6 +4,7 @@
 # not be listed: a rules entry would let `agenix -e` re-encrypt it under the
 # wrong scheme.
 #
+# Edit from this directory, since agenix resolves paths relative to this file:
 #   cd <checkout>/secrets
 #   sudo agenix -i /etc/ssh/ssh_host_ed25519_key -e github-app-key.age
 # `-i` goes before `-e`, which takes the next token as the file to edit.

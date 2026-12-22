@@ -1,27 +1,18 @@
 # shellcheck shell=bash
-# scripts/security-static.sh — fast, offline, free security scanners.
+# Fast, offline, free security scanners. Run as `nix run .#security-static`;
+# flake.nix wraps this file with pinned tools, so CI and a laptop run the same
+# scanners. No tool here uploads code or needs the network.
+# Slow or host-level scanners (vulnix, lynis, ssh-audit, scorecard) stay out.
 #
-# Run as `nix run .#security-static` (packages.security-static in
-# flake.nix wraps this file with pinned tool versions from flake.lock,
-# so CI and a laptop run identical scanners). CI runs it in the
-# `security-static` job of .github/workflows/ci.yml.
-#
-# Every tool here is free, never uploads code, needs no network, and
-# finishes in ~1 s on this repo (measured 2026-10-04). Slow or host-level
-# tools (vulnix/vulnxscan, lynis, ssh-audit, scorecard, flake-checker)
-# are deliberately absent; see the PR that added this file.
-#
-# Baselines are narrow and live next to the code they excuse:
+# Baselines live next to the code they excuse:
 #   zizmor   inline `# zizmor: ignore[<audit>]` comments with a reason
-#   poutine  .poutine.yml (one rule skipped, reason inline)
-#   actionlint / shellcheck   severity floor (`warning` / `error`)
+#   poutine  .poutine.yml
 #
 # Usage:
 #   security-static              scan the current git checkout
-#   security-static --self-test  mutation check: plant an unpinned
-#                                action, a fake credential and a
-#                                shell error in a scratch copy and
-#                                require every scanner to fail on it
+#   security-static --self-test  plant an unpinned action, a fake credential and
+#                                a shell error in a scratch copy and require
+#                                every scanner to fail on it
 
 root=$(git rev-parse --show-toplevel)
 

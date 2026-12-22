@@ -171,14 +171,13 @@ in
     workstation.succeed(f"grep -q 'ConnectTimeout=15' {fetch_script}")
     workstation.succeed(f"grep -q 'ServerAliveInterval=15' {fetch_script}")
     workstation.succeed(f"grep -q 'ServerAliveCountMax=4' {fetch_script}")
-    # POSITIVE bounds — the regex rejects `timeout 0`, which disables it.
+    # Positive bounds: the regex rejects `timeout 0`, which disables the bound.
     workstation.succeed(f"grep -qE 'timeout [1-9][0-9]* git .*fetch' {fetch_script}")
     workstation.succeed(f"grep -qE 'timeout [1-9][0-9]* git ls-remote' {script}")
 
-    # 3. Behavioural: run the REAL script against a missing origin. The
-    #    ref read fails fast; the script must exit non-zero, return
-    #    promptly, and NOT latch anything (a transient network failure is
-    #    not a bad commit).
+    # 3. The real script against a missing origin: the ref read fails fast, and
+    #    the script must exit non-zero, return promptly, and latch nothing (a
+    #    transient network failure is not a bad commit).
     workstation.succeed(f"git init -q {WD}")
     rc, out = workstation.execute(f"{script} 2>&1")
     print(f"[diag] deploy script rc={rc} out={out!r}")
@@ -194,9 +193,8 @@ in
         f"lock not released / didn't re-reach the ref-read branch (rc2={rc2}): {out2!r}"
     )
 
-    # 4. Success-path bookkeeping: a successful deploy records the
-    #    deployed SHA in last-good. Runs the REAL rendered script with
-    #    ONLY the `nixos-rebuild switch` invocation stubbed to `true`.
+    # 4. A successful deploy records its SHA in last-good. Only the
+    #    `nixos-rebuild switch` call of the real script is stubbed.
     workstation.succeed(
         f"git init -q --bare -b main {ORIGIN} "
         "&& git init -q -b main /root/origin-wt"
@@ -208,9 +206,8 @@ in
         "&& grep -q 'true --flake' /tmp/deploy-stub-ok "
         "&& chmod +x /tmp/deploy-stub-ok"
     )
-    # Memory admission is a clean deferral, not a failed target. Hold the
-    # production lock, run the real script with only rebuild stubbed, and
-    # require no success record and no poison latch entry.
+    # Memory admission is a clean deferral, not a failed target: no success
+    # record and no poison latch entry.
     holder = workstation.succeed(
         "sh -c 'exec 9>/home/jonathan/.nix-memory-pressure/lock; "
         "flock 9; "
@@ -225,8 +222,8 @@ in
     workstation.succeed(f"kill {holder}")
     workstation.wait_until_succeeds(f"test ! -e /proc/{holder}")
 
-    # Seed the pre-rename state file: the script must migrate it to
-    # last-good (mv), not leave a second, permanently-stale record.
+    # The old state file name: the script must move it to last-good, not leave
+    # a second, stale record.
     workstation.succeed("printf 'deadbeef\\n' > /var/lib/nixos-deploy/last-deployed-sha")
     rc, out = workstation.execute("/tmp/deploy-stub-ok 2>&1")
     print(f"[diag] success-path rc={rc} out={out!r}")
@@ -258,7 +255,7 @@ in
     assert last_good() == target, (last_good(), target)
     assert latch() == target2, (latch(), target2)
 
-    # 6. Failure path must NOT advance last-good.
+    # 6. A failure must not advance last-good.
     target3 = commit("next")
     workstation.succeed(
         f"sed 's|nixos-rebuild switch --flake|false --flake|' {script} "
@@ -289,7 +286,6 @@ in
     )
     assert last_good() == target, (last_good(), target)
     assert target4 not in latch(), latch()
-    # Everything the fetch half has ever written is the fetch user's.
     workstation.succeed(f"test -d {FETCH_STATE}/source.git/objects")
     not_fetch_owned = workstation.succeed(
         f"find {FETCH_STATE} ! -user nixos-fetch -print"
@@ -298,8 +294,8 @@ in
 
     # 7b. A hostile fetch stage cannot choose what root deploys. It runs
     #     inside the real fetch unit, as the fetch user, after the honest
-    #     fetch, and moves its branch tip to a commit that DESCENDS from
-    #     the real target (so an ancestry check alone would accept it).
+    #     fetch, and moves its branch tip to a commit that descends from
+    #     the real target, so an ancestry check alone would accept it.
     target5 = commit("real-target", "v5")
     workstation.succeed(
         "mkdir -p /run/systemd/system/nixos-deploy-fetch.service.d "
@@ -322,8 +318,8 @@ in
     # The poison entries were ancestors of the new target: auto-cleared.
     assert latch() == "", latch()
 
-    # 7c. The fetch user cannot write the tree root builds from — neither
-    #     from inside its unit (above) nor as a plain process.
+    # 7c. The fetch user cannot write the tree root builds from, neither from
+    #     inside its unit (7b) nor as a plain process.
     workstation.fail(f"test -e {FETCH_STATE}/wrote-working-dir")
     workstation.fail(f"test -e {WD}/pwned-by-fetch")
     workstation.fail(f"runuser -u nixos-fetch -- touch {WD}/x")

@@ -19,7 +19,6 @@
     # Unconditional exit 0 so any dispatch failure never blocks the push.
     workstation.succeed(f"grep -q '^exit 0$' {hook}")
 
-    # Syntax gate: bash must parse the composed hook.
     workstation.succeed(f"${pkgs.bash}/bin/bash -n {hook}")
   '';
 }

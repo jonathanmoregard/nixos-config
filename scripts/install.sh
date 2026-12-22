@@ -1,33 +1,17 @@
 #!/usr/bin/env bash
-# scripts/install.sh — guided, single-command installer for the CI/CD
-# workflow on dellan. Walks through:
-#   1. Generate deploy SSH key → pause for user to add to GH Deploy Keys
-#   2. Generate webhook secret
-#   3. Commit + push encrypted secrets
-#   4. VM gate + nixos-rebuild switch
-#   5. Bare-repo + deploy-target bootstraps
-#   6. Tailscale Funnel + GitHub Webhook UI
-#   7. Branch protection bootstrap (one-shot PAT, never stored; evaluate then active)
-#   8. Smoke test (no-op PR)
+# Guided installer for the CI/CD workflow on dellan. Run as your normal user;
+# it uses sudo for the privileged steps. Each phase skips itself when its work
+# is already done.
 #
-# CI itself runs on GitHub-hosted runners (ubuntu-latest); see
-# .github/workflows/. No self-hosted runner provisioning is needed.
-#
-# Run as your normal user; the script will sudo for the privileged steps.
-# Idempotent-ish: each phase checks if it's already done and skips.
-#
-# Test/debug knobs (env vars):
-#   CONFIG_PATH=/path        Override /etc/nixos target (default: /etc/nixos)
+# Env knobs:
+#   CONFIG_PATH=/path        Target checkout (default: /etc/nixos)
 #   DRY_RUN=1                Skip sudo, push, rebuild, bootstraps, funnel, rulesets
 #   SKIP_VM_GATE=1           Skip the VM gate before nixos-rebuild switch
-#   TEST_PAT=...             Skip the Phase 7 bootstrap PAT prompt; use this value
-#   INSTALL_SH_BOOTSTRAPPED  Internal: prevents nix-shell re-exec loop
+#   TEST_PAT=...             Use this instead of prompting for the bootstrap PAT
+#   INSTALL_SH_BOOTSTRAPPED  Internal: stops the nix-shell re-exec loop
 
 set -euo pipefail
 
-# ------------------------------------------------------------------------
-# Self-bootstrap: if any required tool is missing, re-exec inside nix shell.
-# ------------------------------------------------------------------------
 if [ -z "${INSTALL_SH_BOOTSTRAPPED:-}" ]; then
   REQUIRED=(openssl jq gh ssh-keygen shred)
   MISSING=()
@@ -52,10 +36,6 @@ GH_REPO=nixos-config
 GH_URL="https://github.com/$GH_OWNER/$GH_REPO"
 
 cd "$REPO_ROOT"
-
-# -------------------------------------------------------------------------
-# Helpers
-# -------------------------------------------------------------------------
 
 color() { local c="$1"; shift; printf "\033[%sm%s\033[0m\n" "$c" "$*"; }
 heading() { echo; color '1;34' "▸ $*"; }
@@ -94,18 +74,16 @@ require_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
 }
 
-# Treats a .age file as invalid if its ciphertext is at-or-below the
-# empty-plaintext baseline (~322 bytes for 2 recipients). Real plaintext
-# inflates it past 350.
+# An empty plaintext encrypts to ~322 bytes for 2 recipients; real content
+# makes it larger than 350.
 age_file_valid() {
   local f="$1"
   [ -f "$f" ] && [ "$(wc -c < "$f")" -gt 350 ]
 }
 
 agenix_encrypt() {
-  # Pipes stdin DIRECTLY to agenix; agenix detects non-interactive stdin
-  # and internally uses cp /dev/stdin. Earlier draft used cat>tmp which
-  # CONSUMED stdin before agenix → encrypted empty.
+  # Stdin goes straight to agenix, which copies /dev/stdin when it is not a
+  # tty. Reading stdin first would encrypt an empty file.
   local name="$1"
   (
     cd "$CONFIG_PATH/secrets"
@@ -118,10 +96,6 @@ agenix_encrypt() {
     fail "agenix_encrypt $name: ciphertext only $cipher_size bytes (<= 350; empty-plaintext baseline)."
   fi
 }
-
-# -------------------------------------------------------------------------
-# Pre-flight
-# -------------------------------------------------------------------------
 
 heading "Pre-flight checks"
 
@@ -151,10 +125,7 @@ if [ "$ETC_BRANCH" != "main" ]; then
   fail "$CONFIG_PATH is on branch '$ETC_BRANCH', not main."
 fi
 
-# Sanity: dellan host must declare the deploy-ssh-key secret (post
-# agenix-rekey migration this lives as `rekeyFile` in hosts/dellan/default.nix
-# rather than the old secrets.nix recipients map). Skipped in DRY_RUN since
-# the test fixture stubs these.
+# DRY_RUN skips this: the test fixture stubs these files.
 if [ "$DRY_RUN" != "1" ]; then
   if ! grep -q 'deploy-ssh-key\.age' "$CONFIG_PATH/hosts/dellan/default.nix" 2>/dev/null; then
     fail "$CONFIG_PATH/hosts/dellan/default.nix missing deploy-ssh-key.age declaration."
@@ -165,10 +136,6 @@ if [ "$DRY_RUN" != "1" ]; then
 fi
 
 ok "Pre-flight passed"
-
-# -------------------------------------------------------------------------
-# Phase 1: Deploy SSH key
-# -------------------------------------------------------------------------
 
 heading "Phase 1: Generate deploy SSH key"
 
@@ -197,10 +164,6 @@ else
   ok "Encrypted as secrets/deploy-ssh-key.age"
 fi
 
-# -------------------------------------------------------------------------
-# Phase 2: Webhook secret
-# -------------------------------------------------------------------------
-
 heading "Phase 2: Webhook secret"
 
 WEBHOOK_AGE="$CONFIG_PATH/secrets/github-webhook-secret.age"
@@ -214,15 +177,10 @@ else
   WEBHOOK_SECRET_DISPLAY="$WEBHOOK_SECRET"
 fi
 
-# -------------------------------------------------------------------------
-# Phase 3: Commit + push secrets
-# -------------------------------------------------------------------------
-
 heading "Phase 3: Commit + push secrets"
 
-# Commit + push the .age files before bare-repo bootstrap destroys
-# ~/Repos/nixos-config. The bootstrap reclones from origin/main, so
-# anything not pushed is lost.
+# Push the .age files first: the bare-repo bootstrap replaces
+# ~/Repos/nixos-config with a fresh clone of origin/main.
 _sudo git -C "$CONFIG_PATH" add -A
 if _sudo git -C "$CONFIG_PATH" diff --cached --quiet; then
   ok "No changes to commit (already done in a previous run)"
@@ -241,10 +199,6 @@ else
   ok "Committed + pushed secrets to origin/main"
 fi
 
-# -------------------------------------------------------------------------
-# Phase 4: VM gate + nixos-rebuild switch
-# -------------------------------------------------------------------------
-
 heading "Phase 4: VM gate + nixos-rebuild switch"
 
 if [ "$DRY_RUN" = "1" ]; then
@@ -254,9 +208,6 @@ else
     note "SKIP_VM_GATE=1 — skipping VM gate, going straight to switch"
   else
     note "Running VM gate (~2-3 min)..."
-    # `nix flake check` builds every check derivation in the flake,
-    # so new lanes added under `tests/<feature>.nix` get gated here
-    # automatically without editing this script.
     (cd "${CONFIG_PATH}" && nix flake check -L)
     ok "VM gate green"
   fi
@@ -265,10 +216,6 @@ else
   sudo nixos-rebuild switch --flake "${CONFIG_PATH}#dellan"
   ok "Rebuild applied"
 fi
-
-# -------------------------------------------------------------------------
-# Phase 5: Bare-repo + deploy-target bootstraps
-# -------------------------------------------------------------------------
 
 heading "Phase 5: Bare-repo + deploy-target bootstraps"
 
@@ -291,10 +238,6 @@ else
     ok "/etc/nixos already a real checkout; skipping"
   fi
 fi
-
-# -------------------------------------------------------------------------
-# Phase 6: Tailscale Funnel + GitHub Webhook UI
-# -------------------------------------------------------------------------
 
 heading "Phase 6: Tailscale Funnel + GitHub Webhook"
 
@@ -325,17 +268,13 @@ else
   pause "Done?"
 fi
 
-# -------------------------------------------------------------------------
-# Phase 7: Branch protection bootstrap
-# -------------------------------------------------------------------------
-
 heading "Phase 7: Branch protection bootstrap"
 
 if [ "$DRY_RUN" = "1" ]; then
   note "DRY_RUN: skipping Branch protection bootstrap"
 else
-  # One-shot credential: used for the two calls below, then unset. Never
-  # stored — not on disk, not in agenix. Revoke it on GitHub afterwards.
+  # One-shot credential for the two calls below: never stored, revoke it
+  # on GitHub afterwards.
   if [ -n "${TEST_PAT:-}" ]; then
     RULESETS_PAT="$TEST_PAT"
   else
@@ -361,10 +300,6 @@ else
   unset RULESETS_PAT
   prompt "Revoke the bootstrap PAT now: https://github.com/settings/tokens"
 fi
-
-# -------------------------------------------------------------------------
-# Phase 8: Smoke test
-# -------------------------------------------------------------------------
 
 heading "Phase 8: Smoke test"
 

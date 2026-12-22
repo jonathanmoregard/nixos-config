@@ -1,5 +1,5 @@
 #!@python@ -IS
-"""secret-redact: replace every secret in a list of texts, using a pinned gitleaks 8.30.
+"""secret-redact: replace every secret in a list of texts, using a pinned gitleaks.
 
     stdin   {"texts": ["...", ...], "timeout": <seconds>}
     stdout  {"texts": ["...", ...], "counts": [{"<rule id>": <markers>, ...}, ...]}  (one per text)
@@ -8,18 +8,12 @@ A secret becomes ``[REDACTED:<rule id>:<n>chars]``. ``--gitleaks`` and ``--rules
 exist for tests; callers never pass them.
 
 Invariants:
-- Exit 0 means every byte of every text was scanned and every finding redacted. Any
-  fault (bad input, gitleaks missing, failing, timing out, reading less than it was
-  given or writing an unreadable report, more than MAX_TARGETS distinct secrets, the
-  timeout passing while findings are applied) exits 1 with one line on stderr that
-  never quotes the input. Callers fail closed on any non-zero exit.
-- Each text is scanned and redacted alone: a rule's keywords never cross texts, and
-  batching never changes a text's result.
-- gitleaks reads everything: a header defeats its binary-type sniffing, every piece fits
-  one gitleaks read, and its own read count is checked. Nothing in or around the input
-  can silence a finding (no ignore files; gitleaks:allow is ignored).
-- An armored private key is found on the whole text: BEGIN to the END after it, or to
-  the end of the text when none follows.
+- Exit 0 means every byte of every text was scanned and every finding redacted.
+  Any fault exits 1 with one line on stderr that never quotes the input; callers
+  fail closed on any non-zero exit.
+- Each text is scanned and redacted alone, so batching never changes a result.
+- Nothing in or around the input can silence a finding (no ignore files;
+  gitleaks:allow is ignored).
 - Overlapping findings become one marker, and a marker is never redacted again.
 Stdlib only.
 """
@@ -46,7 +40,7 @@ PIECE_BYTES = 96_000
 OVERLAP_BYTES = 16_000
 # A Secret capture shorter than this is too generic to redact everywhere; use the full Match.
 MIN_SECRET_CHARS = 8
-# Each distinct secret costs one pass over the texts; 1,000 passes over 8 MB take ~1 s.
+# Each distinct secret costs one pass over the texts.
 MAX_TARGETS = 1000
 # A target containing a marker is a match on an earlier redaction: dropping it keeps reruns stable.
 MARKER = "[REDACTED:"
@@ -61,7 +55,7 @@ RAM_DIR = "/dev/shm" if os.access("/dev/shm", os.W_OK) else None
 
 
 class Failure(Exception):
-    """The texts are NOT known to be clean. The message never carries input text."""
+    """The texts are not known to be clean. The message never carries input text."""
 
 
 def main(argv: list[str]) -> int:
@@ -129,7 +123,7 @@ def _run(gitleaks: str, rules: str, files: list[bytes], timeout: float) -> list[
            "--no-banner", "--no-color", "--log-level", "info",
            "--ignore-gitleaks-allow", "--gitleaks-ignore-path", os.devnull]
     try:
-        # A fresh 0700 dir as cwd AND scan root: no .gitleaksignore can be found in either.
+        # A fresh 0700 dir as cwd and scan root: no .gitleaksignore can be found in either.
         with tempfile.TemporaryDirectory(prefix="secret-redact-", dir=RAM_DIR) as work:
             os.mkdir(os.path.join(work, "in"), 0o700)
             for n, data in enumerate(files):
@@ -212,8 +206,8 @@ def redact(text: str, targets: dict[str, str], counts: dict[str, int], deadline:
     """``text`` with each occurrence of each target replaced by a marker, counted per rule.
     Occurrences that share characters become one marker, named by the longest target at
     its start, so no fragment of either survives between them."""
-    # Hand-rolled on purpose: stdlib only (pyahocorasick is not in this interpreter), and an
-    # `re` alternation took 19 s for 1,000 targets over 8 MB; str.find per target took 0.7 s.
+    # Hand-rolled: stdlib only (no pyahocorasick in this interpreter), and an `re`
+    # alternation of many targets is far slower than str.find per target.
     spans = sorted(((start, end, rule) for t, rule in targets.items() if t
                     for start, end in _spans(text, t, deadline)),
                    key=lambda span: (span[0], -span[1]))
