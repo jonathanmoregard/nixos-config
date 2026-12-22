@@ -1,51 +1,16 @@
-# claude-egress-launch — the one way Claude Code gets launched into
-# claude-egress.slice.
+# claude-egress-launch: the one way Claude Code is launched into
+# claude-egress.slice, shared by the zsh `_claude_slice`
+# (home/claude-egress-slice.nix) and VSCodium's claudeCode.claudeProcessWrapper
+# (home/vscodium.nix), which the extension spawns instead of the claude binary.
+# A shell function is not inherited by an editor-spawned process, and two copies
+# of the launch would drift.
 #
-# Two call sites need identical launch behaviour:
-#
-#   1. home/claude-egress-slice.nix — the interactive zsh `_claude_slice`
-#   2. home/vscodium.nix — `claudeCode.claudeProcessWrapper`, which the
-#      extension spawns INSTEAD of the claude binary (verified in the
-#      extension bundle: when that setting is set, resolveClaudeBinary()
-#      returns it as `pathToClaudeCodeExecutable` with empty
-#      `executableArgs`, so the wrapper must exec the real CLI itself)
-#
-# The GUI call site is the reason this file exists. The zsh function
-# cannot cover it: a shell function is not inherited by a process the
-# editor spawns, so before this wrapper every extension-launched session
-# ran OUTSIDE the slice — unobserved by the nftables rule bound to that
-# cgroup, and unconstrained by whatever phase 2 enforces on it. Two
-# transcriptions of "the same" systemd-run invocation would drift, and
-# the drift would be silent in exactly the direction that matters. So
-# both sites call THIS script and neither one spells the logic out.
-#
-# Behaviour is carried over verbatim from the zsh function it replaces,
-# including the parts that look redundant:
-#
-#   - `claude` is resolved from PATH AT RUN TIME, never pinned to a store
-#     path: the native installer under ~/.local/bin self-updates, and
-#     pinning would mean phase 1 observed a different build than phase 2
-#     constrains. (No recursion: this script is not named `claude`.)
-#   - observation degrades, the tool never fails to start. Every path
-#     below still runs Claude Code and says so on stderr, because an
-#     unobserved session that looks observed is the failure this design
-#     exists to prevent.
-#   - the no-op probe runs before the real invocation, because once
-#     systemd-run owns the session there is no way back to a fallback.
-#
-# One deviation from the zsh original, stated rather than hidden:
-# systemd is in `runtimeInputs`, so `command -v systemd-run` cannot fail
-# here the way `whence -p systemd-run` could in a user's PATH. That
-# branch is kept as a guard but is unreachable by design; the degrade
-# path that actually fires is the missing user bus, which is the case a
-# GUI-spawned process really hits (no session bus in the environment the
-# editor hands down). Pinning the runner is deliberate: a security
-# control should not depend on what PATH a desktop launcher inherited.
-#
-# `exec` is correct here and was forbidden in the zsh function: there it
-# would have replaced the interactive login shell, so quitting Claude
-# Code would close the terminal. This is a child process, so exec only
-# saves a wasted shell in the middle of the tree.
+# `claude` is resolved from PATH at run time: the native installer under
+# ~/.local/bin self-updates. Observation degrades but the tool always starts,
+# saying so on stderr. The no-op probe runs first, because once systemd-run owns
+# the session there is no fallback. systemd-run is pinned in runtimeInputs, so
+# the degrade that fires is a missing user bus (GUI-spawned processes). `exec`
+# is safe: this is a child process, not the login shell.
 { pkgs }:
 pkgs.writeShellApplication {
   name = "claude-egress-launch";

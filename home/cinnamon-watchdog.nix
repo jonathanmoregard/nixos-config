@@ -1,19 +1,11 @@
 { pkgs, lib, config, ... }:
-# cinnamon-watchdog — restart Cinnamon when its main loop stops dispatching.
+# cinnamon-watchdog: restarts Cinnamon when its main loop stops dispatching. The
+# cursor still moves but nothing is clickable, so recovery cannot ask the user.
 #
-# A wedged main loop leaves Xorg running, so the cursor still tracks the
-# mouse while nothing is clickable and no notification can render. Recovery
-# therefore cannot ask the user anything; it has to act on its own.
-#
-# The replacement cannot be launched and trusted. `cinnamon --replace` blocks
-# in XWindowEvent until the outgoing window manager's selection window is
-# destroyed (muffin 6.6.3, take_manager_selection, whose own comment reads
-# "We sort of block infinitely here which is probably lame"). A wedged main
-# loop never processes the SelectionClear that would make it exit, so the
-# replacement waits forever on precisely the fault it was launched to repair.
-# Recovery is therefore verified, and escalates when takeover stalls.
-#
-# Asserted by tests/desktop.nix (vm-desktop).
+# `cinnamon --replace` blocks in XWindowEvent until the old window manager's
+# selection window is destroyed (muffin's take_manager_selection), and a wedged
+# main loop never handles that SelectionClear. So takeover is verified, and a
+# stall escalates to ending the old process. Asserted by tests/desktop.nix.
 let
   threshold = 3;
   cooldownSecs = 300;
@@ -26,34 +18,24 @@ let
   coldStartDeadlineSecs = 60;
   termGraceSecs = 5;
   killGraceSecs = 10;
-  # How many times the watchdog will start a Cinnamon into a session whose
-  # name is unowned after it ended or started one itself, before concluding
-  # the session is gone. The timer being PartOf graphical-session.target is the primary
-  # defence against retrying into a logged-out session; this bound is what
-  # holds if the timer outlives the session anyway, which linger makes
-  # possible.
+  # How many starts into a session whose name is unowned, after the watchdog
+  # ended or started Cinnamon, before it concludes the session is gone.
+  # PartOf graphical-session.target is the main defence; this bound holds if
+  # linger keeps the timer alive anyway.
   absentStartLimit = 3;
-  # Every deadline below is a floor, not a ceiling: each probe is TWO gdbus
-  # calls (GetNameOwner then the property read), so a wait can overshoot its
-  # deadline by 2*(probeTimeout+5) = 20s before the next check of the clock.
-  # Worst case, with every call hanging: pid lookup 10 + capture 20 + launch
-  # 30 + takeover 15+20 + SIGTERM 5+20 + SIGKILL 10+20 + the recovered-check
-  # probe 20 + stop 15 + the last-resort start (30 + 60+20 + 20 + 15) = 330s.
-  # This is the backstop for all of it, including a capture that SIGALRM
-  # cannot interrupt (see capture()).
+  # Deadlines are floors: each probe is two gdbus calls, so a wait can
+  # overshoot by 2*(probeTimeout+5). With every call hanging the worst case is
+  # about 330s; this is the backstop for it, including a capture SIGALRM
+  # cannot interrupt.
   startTimeoutSecs = 420;
 
   reportDir = "${config.home.homeDirectory}/.local/state/cinnamon-rescue";
 
-  # @unit@ is substituted per attempt: a recovered Cinnamon keeps running as
-  # this unit, so a fixed name would collide on the second hang of a session.
-  #
-  # @cinnamon@ is substituted with /proc/<wedged pid>/exe, which is the only
-  # path guaranteed to be the binary the session is actually running.
-  # /run/current-system/sw/bin/cinnamon is the NEWEST Cinnamon, which after a
-  # nixos-rebuild switch without a re-login is a different store path from the
-  # running one -- and a Cinnamon version bump is exactly when that differs.
-  # This path is the fallback for when /proc/<pid>/exe cannot be read.
+  # @unit@ is set per attempt: a recovered Cinnamon keeps running as this
+  # unit, so a fixed name would collide on the second hang of a session.
+  # @cinnamon@ becomes /proc/<wedged pid>/exe, the binary actually running;
+  # after a switch without a re-login, /run/current-system's Cinnamon
+  # (fallbackCinnamon, used when exe is unreadable) is a different store path.
   restartCmd = lib.concatStringsSep " " [
     "${pkgs.systemd}/bin/systemd-run"
     "--user"
@@ -599,12 +581,9 @@ in
   };
 
   systemd.user.timers.cinnamon-watchdog = {
-    # Bound to the graphical session, not timers.target: this user has linger
-    # enabled, so a timers.target timer keeps firing after logout with the
-    # runtime dir still in place, and the watchdog would try to recover a
-    # session that is not there. Verified active in a live Cinnamon session
-    # (systemctl --user is-active graphical-session.target) and asserted below
-    # by the lane, which would fail if the timer never started.
+    # Bound to the graphical session, not timers.target: with linger, a
+    # timers.target timer keeps firing after logout and would try to recover a
+    # session that is not there.
     Unit = {
       Description = "Poll Cinnamon's main loop for responsiveness";
       PartOf = [ "graphical-session.target" ];

@@ -1,33 +1,12 @@
 { config, pkgs, lib, ... }:
-# Calibre third-party plugins, installed declaratively.
-#
-# Calibre stores installed plugins in ~/.config/calibre/plugins/ (mutable
-# user state — not Nix-managed). For each plugin we pin a Nix-store zip,
-# then call `calibre-customize -a <zip>` from a Home-Manager activation
-# hook. Each plugin has its own marker file holding the source store
-# path; any rebuild that produces a new store path (plugin version bump
-# OR transitive dependency upgrade) triggers a re-install of just that
-# plugin.
+# Calibre plugins, installed with `calibre-customize -a <zip>` from an
+# activation hook. A per-plugin marker holds the source store path, so a new
+# store path (version or dependency bump) reinstalls just that plugin.
 let
-  # -------------------------------------------------------------------
-  # DeACSM — Adobe ACSM -> EPUB/PDF conversion.
-  #
-  # Upstream: https://github.com/Leseratte10/acsm-calibre-plugin
-  #
-  # Doesn't work out-of-the-box on NixOS: the plugin bundles oscrypto,
-  # which uses `ctypes.util.find_library('crypto')` to discover
-  # libcrypto. `find_library` on Linux relies on ldconfig + gcc, neither
-  # of which finds Nix-store openssl (no global ldconfig cache for it).
-  # Calibre import / runtime then dies with
-  # `oscrypto.errors.LibraryNotFoundError: The library libcrypto could
-  # not be found`.
-  #
-  # Fix: patch the plugin's __init__.py to call
-  # `oscrypto.use_openssl(<abs libcrypto>, <abs libssl>)` right after the
-  # asn1crypto sys.path insert and before the libadobe imports that pull
-  # oscrypto submodules. `use_openssl()` pins backend config so the
-  # ctypes loader skips its broken auto-discovery path.
-  # -------------------------------------------------------------------
+  # DeACSM: Adobe ACSM -> EPUB/PDF (github.com/Leseratte10/acsm-calibre-plugin).
+  # Its bundled oscrypto finds libcrypto via ctypes.util.find_library, which
+  # cannot see Nix-store openssl, so __init__.py is patched to call
+  # oscrypto.use_openssl(<libcrypto>, <libssl>) before the libadobe imports.
   deacsmVersion = "v0.0.16";
 
   deacsmUpstream = pkgs.fetchurl {
@@ -43,19 +22,9 @@ let
     deacsmUpstream = deacsmUpstream;
   });
 
-  # -------------------------------------------------------------------
-  # DeDRM — DRM removal for Adobe ADEPT (EPUB/PDF), Kindle, Nook, etc.
-  #
-  # Upstream: https://github.com/noDRM/DeDRM_tools (release bundle
-  # contains DeDRM_plugin.zip + Obok_plugin.zip; we install only the
-  # main DeDRM_plugin — Kobo support via Obok would be a separate
-  # opt-in).
-  #
-  # Crypto deps are pure-Python via PyCryptodome (`from Cryptodome…`),
-  # which calibre bundles. No libcrypto patching needed; the
-  # Windows-only CDLL paths in adobekey.py / kindlekey.py are gated
-  # behind `windll` (which doesn't exist on Linux ctypes).
-  # -------------------------------------------------------------------
+  # DeDRM: Adobe ADEPT, Kindle, Nook (github.com/noDRM/DeDRM_tools). Only
+  # DeDRM_plugin.zip from the bundle, not Obok. Its crypto is PyCryptodome,
+  # which calibre bundles, so it needs no patching.
   dedrmVersion = "v10.0.9";
 
   dedrmBundle = pkgs.fetchurl {
@@ -69,15 +38,8 @@ let
     unzip -p ${dedrmBundle} DeDRM_plugin.zip > $out
   '';
 
-  # -------------------------------------------------------------------
-  # KFX Input — read/convert Amazon KFX (the format Kindle for PC and
-  # newer Kindles store books in).
-  #
-  # Upstream "official" plugin is jhowell's, hosted on MobileRead
-  # (login-walled attachments). kluyg/calibre-kfx-input is a GitHub
-  # mirror of the same source. Pinned by commit SHA (the mirror has no
-  # tags/releases). Plain-Python plugin, no native crypto deps.
-  # -------------------------------------------------------------------
+  # KFX Input: Amazon KFX. kluyg/calibre-kfx-input mirrors jhowell's plugin from
+  # MobileRead (login-walled) and has no tags, so it is pinned by commit.
   kfxInputRev = "44db6b6ee8c0094a98c33770575a9070ddb90fda"; # 2025-07-29
 
   kfxInputSrc = pkgs.fetchFromGitHub {
@@ -94,8 +56,6 @@ let
     zip -qr $out . -x '.gitignore' -x '*/.git/*'
   '';
 
-  # Plugin name -> zip in nix store. Activation iterates, marker-compares
-  # per plugin, installs only when the source store path changed.
   plugins = {
     DeACSM   = deacsmPatched;
     DeDRM    = dedrmInner;
@@ -103,11 +63,8 @@ let
   };
 in
 {
-  # Activation: re-install a plugin whenever its source store path
-  # changes (plugin bump OR transitive dep bump). Adobe ACSM
-  # authorization (DeACSM) and DRM key import (DeDRM) are still
-  # one-time GUI steps inside calibre — the plugin install itself
-  # is fully declarative.
+  # DeACSM's Adobe authorization and DeDRM's key import stay one-time GUI steps
+  # in calibre.
   home.activation.installCalibrePlugins = lib.hm.dag.entryAfter ["writeBoundary"] ''
     mkdir -p "$HOME/.config/calibre/plugins"
     ${lib.concatStringsSep "\n" (lib.mapAttrsToList (name: src: ''

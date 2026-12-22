@@ -34,12 +34,10 @@ in
       Restart = "on-failure";
       RestartSec = "5s";
 
-      # Query backend is restartable and owns no ingest claim, so a hard kill
-      # cannot poison a row. It answers from SQLite FTS5 alone and loads no
-      # model, so its footprint is the Python process plus whatever cache.db
-      # pages it has mapped (reclaimable, but counted against the cgroup).
-      # Observed peak with the current build: ~230 MiB; 1G throttles and 2G
-      # kills only a runaway, several times above that.
+      # Restartable and owns no ingest claim, so a hard kill cannot poison a
+      # row. It loads no model: its footprint is the process plus mapped
+      # cache.db pages, which count against the cgroup. Peak is about 230 MiB;
+      # the limits stop only a runaway.
       MemoryAccounting = true;
       MemoryHigh = "1G";
       MemoryMax = "2G";

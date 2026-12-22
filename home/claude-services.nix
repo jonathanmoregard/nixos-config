@@ -1,11 +1,6 @@
 { config, lib, pkgs, osConfig ? { }, ... }:
-# Claude-related user services. Captured from live host on 2026-04-27 — these
-# units were installed imperatively (~/.config/systemd/user/) and would be
-# lost on a fresh rebuild without this declarative copy.
-#
-# Some depend on supporting state under ~/.claude (scripts, skills). On a
-# fresh install those units fail at first tick until that scaffolding is set
-# up separately.
+# Claude-related user services. Some run scripts from ~/.claude, so on a fresh
+# install they fail at first tick until that is in place.
 let
   mintGhToken = import ./github-app-mint.nix { inherit pkgs; };
   brokerSockets = import ../modules/nixos/github-app-broker/sockets.nix;
@@ -14,20 +9,14 @@ let
   brokerOnHost = osConfig.services.githubAppBroker.enable or false;
 in
 {
-  # ReadWritePaths below must exist or the unit dies at NAMESPACE (226).
-  # ~/.cache is not carried over to a fresh host, so create it here.
-  # 0755 matches dellan's long-lived dir.
-  #
-  # host/ + scope=installation switch on mint-gh-token's host mode: a
-  # whole-installation App token in host/token, read by the gh wrapper and
-  # git credential helper (home/gh-host-token.nix). 0700: the token is the
-  # laptop's only GitHub credential once the founder PAT is gone. `f+`
-  # rewrites the marker each boot so a hand edit cannot narrow or widen it.
-  #
-  # host/<owner>/ holds the org installation token for each ORG_INSTALLATIONS
-  # entry in ~/.config/github-app/config (multi-owner: the wrapper and helper
-  # pick it for that owner's repos, home/gh-host-token.nix). mint-gh-token
-  # (home/github-app-mint.nix) creates each owner's dir 0700 itself.
+  # ReadWritePaths must exist or the unit dies at NAMESPACE (226), and
+  # ~/.cache does not survive to a fresh host. host/ plus scope=installation
+  # switches mint-gh-token to host mode: a whole-installation App token in
+  # host/token for the gh wrapper and git credential helper
+  # (home/gh-host-token.nix), 0700 since it is the laptop's only GitHub
+  # credential. `f+` rewrites the marker each boot so a hand edit cannot
+  # change the scope. mint-gh-token creates the per-org host/<owner>/ dirs
+  # itself.
   systemd.user.tmpfiles.rules = [
     "d %h/.cache/gh-tokens 0755 - - -"
     "d %h/.cache/gh-tokens/host 0700 - - -"
@@ -65,38 +54,21 @@ in
     Unit.Description = "Rotate GitHub App tokens every 20 minutes";
     Timer = {
       OnBootSec = "1min";
-      # Realtime, not OnUnitActiveSec: the monotonic clock stops during
-      # suspend, so after a night asleep a monotonic timer would leave the
-      # (60-minute) host token expired for up to its whole interval, and the
-      # fail-closed gh wrapper would refuse every call meanwhile. A calendar
-      # elapse that passed during suspend fires on resume.
+      # Realtime, not monotonic: the monotonic clock stops in suspend, so after
+      # a night asleep the 60-minute host token would stay expired and the
+      # fail-closed gh wrapper would refuse every call. An elapse missed in
+      # suspend fires on resume.
       OnCalendar = "*:0/20";
-      # No Persistent: OnBootSec already covers boot. Persistent on the old
-      # monotonic timer restored last-trigger from the previous boot's stamp
-      # and, if the user manager started after OnBootSec had elapsed, the
-      # timer never elapsed: observed 2026-09-30, tokens went stale for 3h.
+      # No Persistent: OnBootSec covers boot.
     };
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # claude-idle-handoff — proactive mission.md writer + opus-5 autofork
-  # for idle Claude Code sessions. Scans every 5 min for sessions that
-  # have been silent long enough to be considered "walked away from"
-  # and drops a mission.md handoff so the next session can pick up
-  # without replaying the whole log.
-  #
-  # The SCRIPT itself lives at ~/.claude/scripts/idle-handoff.sh (with
-  # a helper at ~/.claude/skills/session-reflect/reflect.sh in `mission`
-  # mode). Both are tracked in the ~/.claude git repo separately, NOT
-  # pinned into the nix store — the script iterates hot on its own
-  # cadence and putting it under nix would force a rebuild for every
-  # tweak. Only the TIMER + SERVICE are declared here, so a fresh
-  # rebuild re-creates the schedule; the script is (like the rest of
-  # ~/.claude) provisioned by its own sync path.
-  #
-  # Captured from live imperative units at
-  # ~/.config/systemd/user/claude-idle-handoff.{service,timer} on
-  # 2026-08-08 — same rationale as the file-level comment above.
+  # claude-idle-handoff: every 5 minutes, drops a mission.md handoff for
+  # Claude Code sessions idle long enough to count as walked away from. The
+  # script (~/.claude/scripts/idle-handoff.sh, using session-reflect's
+  # reflect.sh) lives in the ~/.claude repo so it can change without a
+  # rebuild; only the schedule is declared here.
   systemd.user.services.claude-idle-handoff = {
     Unit = {
       Description = "Claude Code idle handoff — proactive mission.md write for idle sessions";
@@ -106,12 +78,10 @@ in
       Type = "oneshot";
       # %h expands to $HOME under home-manager's systemd --user.
       ExecStart = "%h/.claude/scripts/idle-handoff.sh";
-      # Scanner, not real work — stay out of interactive processes' way.
       Nice = 15;
       IOSchedulingClass = "idle";
-      # reflect.sh may spawn a real claude call in mission mode; 3 min
-      # is comfortably above p99 and well below the 5 min timer cadence
-      # so a stuck run cannot pile up two invocations.
+      # reflect.sh may make a real claude call; under the 5-minute cadence so
+      # runs cannot pile up.
       TimeoutStartSec = 180;
     };
   };
@@ -133,90 +103,16 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # claude-pull — the ONLY writer to ~/.claude, as of 2026-08-31.
-  #
-  # It began as the pull half of a push/pull pair: sync-agent.sh (cron,
-  # 13:47) auto-committed and pushed, but nothing brought origin's
-  # commits back down, so a PR merged in the GitHub UI never reached the
-  # checkout that actually runs the config — skills, hooks and settings
-  # sat at the last local commit until someone pulled by hand.
-  #
-  # The push half is now gone (see the scheduled-jobs block in
-  # home/jonathan-linux.nix for why). ~/.claude is read-only: work
-  # happens in worktrees under ~/worktrees/claude-<slug> and reaches
-  # master through a PR, and this timer is what brings it back down.
-  # That makes fast-forward-only a load-bearing property rather than a
-  # nicety — nothing local should ever diverge for it to reconcile.
-  #
-  # Same split as claude-idle-handoff above: the TIMER and SERVICE are
-  # declared here so a fresh rebuild re-creates the schedule, while the
-  # script lives in the ~/.claude repo (it iterates on that repo's own
-  # cadence and pinning it into the store would force a rebuild per
-  # tweak). The script is fast-forward-only by construction — unlike
-  # /etc/nixos, ~/.claude is a live working tree that sessions write to,
-  # so nixos-deploy's `git reset --hard` would destroy in-flight work.
-  # RETIRED 2026-10-27, and deliberately not replaced by a user unit.
-  #
-  # The service and timer that used to live here pulled claude-config into
-  # ~/Repos/claude-config, which was also the tree ~/.claude was SERVED from.
-  # That coupling is the thing Jonathan objected to: "Repos/claude-config is
-  # the dev version, and .claude is the deployed artefact. Real weird for
-  # production to depend on dev." The serving tree now lives at
-  # /var/lib/claude-runtime/checkout, written only by
-  # claude-runtime-deploy.service running as the claude-deploy system user —
-  # see modules/nixos/claude-runtime-deploy.nix, which carries the full
-  # reasoning, including why it is not root and why its ExecStart is
-  # store-pinned rather than %h-relative.
-  #
-  # Two consequences worth stating plainly, because neither is a regression:
-  #
-  #   * ~/Repos/claude-config no longer auto-updates. It is a DEV checkout:
-  #     branches, worktrees and rebases live there, and an unattended
-  #     fast-forward of a tree someone may be mid-rebase on is not a service.
-  #     Pull it by hand, or cut a worktree from origin/master as the policy
-  #     already requires.
-  #   * the whole "TEMPORARILY NOT ENABLED" hold that used to sit on this
-  #     timer is gone with it. That hold existed because a pull would relocate
-  #     files out from under ~50 registered hook paths in the LIVE ~/.claude
-  #     before any mount existed. The deploy unit cannot do that: it only ever
-  #     writes its own clone, which nothing reads until the cutover marker is
-  #     created, so it is enabled from the start — and in fact must run before
-  #     the marker, since the clone has to exist for the mounts to have a
-  #     source.
-  #
-  # The sibling puller below (claude-marketplace-pull) stays a user unit: it
-  # targets ANOTHER repository that is not served through the projection, and
-  # %h is correct for a unit whose service manager is the user's own.
+  # No puller for claude-config: the served tree is
+  # /var/lib/claude-runtime/checkout, written by claude-runtime-deploy.service
+  # (modules/nixos/claude-runtime-deploy.nix). ~/Repos/claude-config is a dev
+  # checkout and is pulled by hand.
 
-  # claude-marketplace-pull — the same puller, second target.
-  #
-  # ~/.claude/plugins/marketplaces/jonathanmoregard is an INDEPENDENT nested
-  # git checkout: `plugins/` is gitignored in ~/.claude, so claude-pull above
-  # never touched it however often it ran. It is also the tree the harness
-  # actually resolves plugins from, which makes it going stale worse than
-  # ~/.claude going stale — measured 2026-08-31 at 35 commits behind origin,
-  # meaning every session in that window served skills, commands and agents
-  # from an old tree while reporting success. Merged plugin work simply never
-  # reached the running harness.
-  #
-  # A SIBLING UNIT, not a loop inside claude-pull.sh. The script is
-  # `set -euo pipefail` and exits 1 on any state it will not resolve by force,
-  # so a single unit iterating over both repos would let one target's problem
-  # abort the other's pull — and systemd could no longer say which repo is red,
-  # nor could `journalctl --user -u <unit>` separate them. Two units, two
-  # failure domains, one implementation of the careful part: bounded fetch,
-  # fast-forward-only, the lock shared with sync-agent.sh, alert debounce.
-  # CLAUDE_PULL_REPO is the seam the script already exposes for exactly this.
-  #
-  # Fast-forward-only is load-bearing here for a reason ~/.claude does not
-  # have: this clone deliberately carries a local dev overlay (an untracked
-  # symlink to a live superpowers checkout). `git pull --ff-only` refuses when
-  # local work is in the way and changes nothing, which is the correct outcome
-  # — the overlay outranks an automated update. That refusal is REPORTED, never
-  # forced: never a reset, never a stash. The report reaches a Claude session
-  # through hooks/claude-pull-health.py in the ~/.claude repo, which reads the
-  # status records this script writes; a desktop toast alone would leave every
-  # session blind to it, which is the failure this whole pair of changes ends.
+  # claude-marketplace-pull: fast-forwards the plugin marketplace clone the
+  # harness resolves plugins from, an independent checkout (plugins/ is
+  # gitignored in ~/.claude). Fast-forward only: the clone carries an untracked
+  # dev overlay, so a refused pull is reported, never forced, reset or stashed;
+  # hooks/claude-pull-health.py in the ~/.claude repo reads the status records.
   systemd.user.services.claude-marketplace-pull = {
     Unit = {
       Description = "Fast-forward the Claude plugin marketplace clone to origin";
@@ -224,26 +120,13 @@ in
     };
     Service = {
       Type = "oneshot";
-      # %h expands to $HOME under home-manager's systemd --user.
       ExecStart = "%h/.claude/scripts/claude-pull.sh";
-      # ABSOLUTE path, interpolated at build time, NOT "%h/...". systemd
-      # expands specifiers in ExecStart= but NOT in Environment=. Measured on
-      # this host before writing this line:
-      #
-      #   $ systemd-run --user --wait --pipe -p 'Environment=PROBE=%h/marker' \
-      #         /bin/sh -c 'echo "EXPANDED: $PROBE"'
-      #   EXPANDED: %h/marker
-      #
-      # Copying the ExecStart spelling here would hand the script a relative
-      # path literally named "%h", it would pull a directory that does not
-      # exist, and the marketplace clone would keep silently rotting — the
-      # exact failure this unit exists to end, reintroduced by a specifier that
-      # looks right. tests/base.nix asserts the absolute path AND the absence
-      # of any surviving "%h" in this unit's environment block.
+      # Absolute, not %h: systemd expands specifiers in ExecStart= but not in
+      # Environment=, so "%h" would arrive literally. tests/base.nix asserts the
+      # absolute path and that no "%h" survives here.
       Environment = [
         "CLAUDE_PULL_REPO=${config.home.homeDirectory}/.claude/plugins/marketplaces/jonathanmoregard"
       ];
-      # Background maintenance — never compete with an interactive session.
       Nice = 10;
       IOSchedulingClass = "idle";
       # The script bounds its own fetch at 60s; this is the backstop for a
@@ -255,12 +138,9 @@ in
   systemd.user.timers.claude-marketplace-pull = {
     Unit.Description = "Poll origin for merged marketplace PRs every 10 minutes";
     Timer = {
-      # Same cadence as claude-pull and the same reason for OnCalendar over
-      # OnUnitActiveSec (Persistent= only applies to calendar timers, and this
-      # is a laptop that suspends). Offset five minutes so the two pullers do
-      # not fetch GitHub in the same breath on every tick — they share no lock,
-      # being different repos, so the stagger is about network and wakeups
-      # rather than correctness.
+      # OnCalendar, because Persistent= applies only to calendar timers and the
+      # laptop suspends. Offset from the other GitHub pollers so they do not
+      # fetch at once.
       OnCalendar = "*:5/10";
       Persistent = true;
       AccuracySec = "1min";
@@ -270,41 +150,15 @@ in
     Install.WantedBy = [ "timers.target" ];
   };
 
-  # claude-proposals-push — the same split as the puller above, pointed
-  # the other way.
+  # claude-proposals-push: commits and pushes the RSI proposals sink
+  # (~/.local/state/claude-proposals) to its private GitHub origin. The script
+  # runs gitleaks before every push and fails closed, since proposals can quote
+  # a credential seen in a transcript; it takes the intake gate's lock and never
+  # forces, rebases or resets (tests/test_claude_proposals_push.sh in ~/.claude).
   #
-  # ~/.local/state/claude-proposals is the RSI proposals sink. The nightly
-  # reviewer writes into it at 03:20 (rsiDailyReview in home/jonathan-linux.nix),
-  # the intake gate annotates every file in it, and /review-improvements edits
-  # it. Until 2026-09-03 it had no git remote at all, so every proposal this
-  # machine has ever generated lived on exactly one disk — the sink was moved
-  # OUT of ~/.claude precisely so it would stop dirtying the config repo, and
-  # the side effect was that it stopped being pushed anywhere with it.
-  #
-  # It now has a private GitHub origin, and nothing was pushing it unattended:
-  # rsi-daily-review only writes files, and push-proposals.sh only runs when a
-  # human runs /review-improvements. This timer is that missing half.
-  #
-  # WHY THE SCRIPT DOES THE CAREFUL PART. It commits whatever the sink holds —
-  # correct HERE and wrong for ~/.claude, whose auto-committer was deleted on
-  # purpose (see the scheduled-jobs block in home/jonathan-linux.nix): ~/.claude's
-  # working tree IS the running configuration, while the sink is a store nothing
-  # reads to decide behaviour. It runs gitleaks and fails CLOSED before every
-  # push, because proposals are generated by a model reading session transcripts
-  # and can quote a credential that was on screen. It takes the intake gate's
-  # own lock so a tick cannot commit a half-annotated proposal. And it never
-  # forces, rebases or resets — a diverged remote is reported and left alone.
-  # All of that is exercised by tests/test_claude_proposals_push.sh in the
-  # ~/.claude repo; tests/base.nix covers what belongs to the unit.
-  #
-  # GITLEAKS= IS NOT DECORATION. The script refuses to push when it cannot
-  # scan, so a unit that cannot find gitleaks is a unit that silently never
-  # pushes. A systemd user unit does not inherit the login shell's PATH, and
-  # gitleaks lives in the per-user nix profile rather than in
-  # /run/current-system/sw/bin, so the store path is pinned here at build time
-  # rather than left to `command -v`. It is an absolute path for the reason
-  # claude-marketplace-pull.service documents two units up: systemd expands
-  # specifiers in ExecStart= but NOT in Environment=.
+  # GITLEAKS is a pinned store path: the script refuses to push without a
+  # scanner, a user unit does not get the login PATH, and gitleaks lives in the
+  # per-user profile.
   systemd.user.services.claude-proposals-push = {
     Unit = {
       Description = "Commit, secret-scan and push the RSI proposals sink to its private remote";
@@ -312,16 +166,12 @@ in
     };
     Service = {
       Type = "oneshot";
-      # %h expands to $HOME under home-manager's systemd --user.
       ExecStart = "%h/.claude/scripts/claude-proposals-push.sh";
       Environment = [ "GITLEAKS=${pkgs.gitleaks}/bin/gitleaks" ];
-      # Background maintenance — never compete with an interactive session.
       Nice = 10;
       IOSchedulingClass = "idle";
-      # The script bounds each of its own steps (30s for the intake lock, 60s
-      # fetch, 120s push); this is the backstop for a hang anywhere else, and
-      # sits well under the 15-minute cadence so a wedged tick cannot overlap
-      # the next one.
+      # The script bounds its own steps; this is the backstop, under the
+      # 15-minute cadence so ticks cannot overlap.
       TimeoutStartSec = 300;
     };
   };
@@ -329,16 +179,10 @@ in
   systemd.user.timers.claude-proposals-push = {
     Unit.Description = "Push the RSI proposals sink to its private remote every 15 minutes";
     Timer = {
-      # Calendar rather than monotonic for the same reason as the pullers —
-      # Persistent= has no effect on OnUnitActiveSec= — and it matters more
-      # here: the reviewer writes at 03:20 and this is a laptop that is
-      # reliably asleep at 03:20. Without catch-up the night's proposals would
-      # wait for whenever the machine next happens to be awake on a boundary.
-      #
-      # :07/:22/:37/:52 — a third offset, distinct from claude-pull (:0/10) and
-      # claude-marketplace-pull (:5/10), so the three do not reach GitHub in
-      # the same breath. Fifteen minutes rather than ten because a backup does
-      # not need ten-minute freshness and each tick costs a network round trip.
+      # Calendar, not monotonic: Persistent= has no effect on
+      # OnUnitActiveSec=, and the laptop is usually asleep when the reviewer
+      # writes at 03:20. The :07 offset keeps it apart from
+      # claude-marketplace-pull (:5/10) on GitHub.
       OnCalendar = "*:7/15";
       Persistent = true;
       AccuracySec = "1min";

@@ -1,15 +1,11 @@
 { pkgs, ... }:
 let
-  # Shared with home/claude-codium-config.nix, which installs this same file
-  # as the initial local.md. The probe below decides "has anything been
-  # written here" by comparing against it, so a second copy of the text would
-  # read as drift on every host the moment one copy was edited.
+  # Shared with home/claude-codium-config.nix, which installs it as the initial
+  # local.md; the probe compares against it, so a second copy reads as drift.
   codiumLocalSeed = ./claude-codium/local-seed.md;
 
-  # Shared with home/vscodium.nix, which runs the same binary's `record`
-  # subcommand from its activation entry. One leaf-diff for both halves: a
-  # second copy would let this report call a key clean that the activation
-  # merge discarded an hour earlier.
+  # Shared with home/vscodium.nix, which runs its `record` subcommand on
+  # activation: a second copy could call a key clean that the merge discarded.
   vscodiumDriftTool = import ./vscodium-drift-tool.nix { inherit pkgs; };
 
   analyzerScript = pkgs.writeShellApplication {
