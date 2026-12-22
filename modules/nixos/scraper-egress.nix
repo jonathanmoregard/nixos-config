@@ -1,24 +1,13 @@
 { ... }:
-# Scraper guest egress: everything public, nothing local.
+# Scraper guest egress: everything public, nothing local. Chromium must reach
+# arbitrary public URLs, but behind SLIRP the gateway 10.0.2.2 is the host's
+# loopback, so new connections to local ranges are refused here.
+# research-agent's scraper/netguard.py refuses them too but cannot see redirect
+# hops, DNS rebinding, websockets or page JS; this chain is the hard boundary.
 #
-# The scraper's chromium must reach arbitrary public URLs, so its output is
-# open on purpose. But it sits behind QEMU SLIRP, where the gateway
-# 10.0.2.2 IS THE HOST'S LOOPBACK: before this table, any page the scraper
-# rendered (or a render_page URL pointing at 10.0.2.2:<port>) could talk to
-# every service listening on the host's 127.0.0.1. The URL gate in
-# research-agent scraper/netguard.py refuses those destinations too, but it
-# cannot see redirect hops reliably, DNS rebinding, websockets or page JS;
-# this chain can, so it is the hard boundary and the Python gate the
-# early, explained refusal.
-#
-# Only NEW connections are refused: replies on connections that came IN
-# (the host's hostfwd to :8000 and :22 arrives from 10.0.2.2) are
-# established and pass. SLIRP's DNS (10.0.2.3) and DHCP (on 10.0.2.2) stay
-# reachable. Output-only table with policy accept, so it cannot drop the
-# inbound :8000 SYNs the way the 2026-07-11 custom input chain did.
-#
-# Imported by the scraper guest (scraper-microvm.nix) and by the vm-microvm
-# test lane, which runs it on a node with SLIRP's addresses.
+# Replies on inbound connections (hostfwd to :8000 and :22 arrives from
+# 10.0.2.2) are established and pass; SLIRP's DNS and DHCP stay reachable.
+# Output only, with policy accept, so it cannot drop the inbound :8000 SYNs.
 {
   networking.nftables.enable = true;
   networking.nftables.tables.scraper-egress = {

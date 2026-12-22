@@ -22,9 +22,9 @@ let
 
   tool = pkgs.writeShellApplication {
     inherit name;
-    # `nix`, `ssh`/`scp` and `systemd-run`/`systemctl` deliberately come from the host
-    # PATH: the host's `nix` is the memory-coordinating wrapper, and the
-    # user systemd instance must match the host's systemd.
+    # `nix`, `ssh`/`scp` and `systemd-run`/`systemctl` come from the host PATH:
+    # the host's `nix` is the memory-coordinating wrapper, and the user systemd
+    # instance must match the host's systemd.
     runtimeInputs = with pkgs; [ coreutils git ];
     text = import ../lib/script.nix ./feature-vm-58.sh {
       memoryRunner = memoryRunner;

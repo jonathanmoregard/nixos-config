@@ -1,24 +1,10 @@
 { config, lib, pkgs, ... }:
-# research-agent microvm — replaces the docker-based
-# research-agent-container.service.
-#
-# Lifecycle: microvm.nix synthesizes microvm@research-agent.service
-# from this declaration. Boot order inside the guest:
-#   nftables.service → dnsmasq.service → sshd.service
-#
-# Egress is an nftables IP allowlist that the guest's own resolver
-# fills in as names are looked up (research-agent-egress.nix). sshd
-# waits for the firewall, not for DNS: a host that is offline at guest
-# boot gives a reachable VM whose outbound calls fail fast at name
-# resolution, and they work again the moment connectivity returns.
-# (History: until 2026-10 a retry-forever egress-init resolved the
-# allowlist at boot and held sshd back until it could — see the
-# 2026-07-07 offline-boot incident — and a 10-min refresh timer chased
-# rotating IPs. Neither could keep up with Akamai's sub-minute TTLs.)
-#
-# Host MCP server reaches the VM via ssh on 127.0.0.1:2223 (port
-# forward from SLIRP user-mode networking). Per-call isolation is
-# enforced by bwrap inside the VM, exactly as in the docker era.
+# research-agent microVM: microvm.nix turns this into
+# microvm@research-agent.service; in the guest, nftables → dnsmasq → sshd.
+# Egress is an IP allowlist the guest's resolver fills per lookup
+# (research-agent-egress.nix), so an offline host gives a reachable VM whose
+# outbound calls fail at name resolution. The host MCP server reaches the VM by
+# ssh on 127.0.0.1:2223; bwrap inside the VM isolates each call.
 let
   # Captured here: inside the guest module below, `config` is the guest's.
   hostJonathanUid = config.users.users.jonathan.uid;
@@ -32,16 +18,11 @@ in
   imports = [ ./microvm-store-disk.nix ];
 
   microvm.vms.research-agent = {
-    # Fully-declarative VM (`config` set inline below). The host's
-    # `microvm.nixosModules.host` already injects the guest microvm
-    # module for declarative VMs — importing it explicitly here would
-    # define `microvm.runner.qemu` twice. `flake = ...` is mutually
-    # exclusive with `config` and would fail assertion
-    # `Fully-declarative VMs cannot also set a flake!`.
+    # Fully declarative (`config` inline). The host module already injects the
+    # guest microvm module, so importing it again defines microvm.runner.qemu
+    # twice; `flake` cannot be set together with `config`.
     config = { config, pkgs, ... }: {
 
-      # Egress allowlist + the resolver that fills it (dnsmasq nftset).
-      # The allowlist itself lives there.
       imports = [ ./research-agent-egress.nix ];
 
       microvm = {
@@ -77,69 +58,51 @@ in
 
         shares = [
           {
-            # The source the host research-agent-mcp server is built
-            # from, so host and guest code never skew. microvm.nix keys
-            # a host tmpfiles rule by each share source, and an attribute
-            # name cannot carry store context; the restart trigger below
-            # keeps the path in the host closure.
+            # The source the host research-agent-mcp server is built from, so
+            # host and guest never skew. The string context is dropped because
+            # microvm.nix keys a host tmpfiles rule by share source, an
+            # attribute name; the restart trigger keeps the path in the host
+            # closure.
             source = builtins.unsafeDiscardStringContext "${researchAgentSrc}";
             mountPoint = "/workspace";
             tag = "workspace";
             proto = "virtiofs";
-            # RO so a prompt-injected agent cannot rewrite its own
-            # CLAUDE.md / shims / scripts on the host. microvm.nix's
-            # `shares` default is readOnly=false — the flag MUST be
-            # set explicitly. (Verified via:
-            # `nix eval .#nixosConfigurations.dellan.config.microvm.vms.research-agent.config.config.microvm.shares`.)
+            # Read-only so a prompt-injected agent cannot rewrite its own
+            # CLAUDE.md, shims or scripts on the host. microvm.nix shares
+            # default to readOnly = false.
             readOnly = true;
           }
           {
-            # /out is RW because the agent writes one report file per
-            # call here; the host MCP server reads the file from this
-            # virtiofs share after the agent exits.
+            # RW: the agent writes one report file per call, which the host MCP
+            # server reads after the agent exits.
             source = "/home/jonathan/Repos/research-agent/reports";
             mountPoint = "/out";
             tag = "out";
             proto = "virtiofs";
           }
           {
-            # Persisted VM SSH host keys across reboots — required for
-            # the host-side known_hosts pin (StrictHostKeyChecking=accept-new
-            # in the MCP server's ssh command, pinned on first connect)
-            # to remain valid across VM reboots. Without persistence
-            # every boot would regenerate keys and the host would hit
-            # REMOTE HOST IDENTIFICATION HAS CHANGED on the second call.
-            # Backed by /var/lib/research-agent/vm-ssh on the host
-            # (systemd.tmpfiles.rules in profiles/workstation/default.nix).
+            # Persists the VM's host keys, so the host's accept-new known_hosts
+            # pin stays valid across VM reboots. Host side:
+            # systemd.tmpfiles.rules in profiles/workstation/default.nix.
             source = "/var/lib/research-agent/vm-ssh";
             mountPoint = "/etc/ssh/keys";
             tag = "ssh-keys";
             proto = "virtiofs";
           }
           {
-            # Persistent tool cache (PRV + Bolagsverket SQLite indexes).
-            # RW: run-agent.sh binds this into the bwrap jail and points
-            # PRV_CACHE_DIR / BOLAGSVERKET_CACHE_DIR at it, so the
-            # ~888 MiB PRV index survives across calls instead of being
-            # rebuilt per-jail into a RAM-backed tmpfs (which failed
-            # with "database or disk is full"). Threat note: a
-            # prompt-injected agent can poison the cached indexes
-            # (false-negative trademark hits on later calls) but gains
-            # no host code execution — same exposure class as /out.
-            # Backed by /var/lib/research-agent/tool-cache on the host
-            # (systemd.tmpfiles.rules in profiles/workstation/default.nix).
+            # PRV and Bolagsverket SQLite indexes. RW: run-agent.sh points
+            # PRV_CACHE_DIR / BOLAGSVERKET_CACHE_DIR here, so the large PRV index
+            # survives across calls instead of filling a RAM tmpfs. An injected agent
+            # can poison the indexes but gains no host code execution, as with /out.
+            # Host side: profiles/workstation/default.nix.
             source = "/var/lib/research-agent/tool-cache";
             mountPoint = "/tool-cache";
             tag = "tool-cache";
             proto = "virtiofs";
           }
-          # No scraper-token share (egress broker): the guest neither
-          # talks to the scraper nor holds its bearer. The host's
-          # research-broker injects the bearer and is the guest's only
-          # path to the scraper (research-agent-egress.nix opens
-          # 10.0.2.2:8124, not :8123). Changing the share count changes
-          # the DSDT layout (see `mem` above), so the cutover includes a
-          # real boot of microvm@research-agent.
+          # No scraper-token share: research-broker holds the bearer. A change
+          # in share count changes the DSDT layout (see `mem`), so it needs a
+          # real boot of the VM.
         ];
 
         interfaces = [
@@ -157,10 +120,6 @@ in
         ];
       };
 
-      # System packages — replaces Dockerfile apt + pip layer.
-      # Note: `exa-py` and `tavily-python` from the old Dockerfile are
-      # dropped — both shims at agent/shims/{exa,tavily}_shim.py use
-      # `curl_cffi` directly (bypasses the SDKs entirely).
       environment.systemPackages = with pkgs; [
         bubblewrap
         claude-code
@@ -168,22 +127,17 @@ in
         (python3.withPackages (ps: with ps; [ curl-cffi ]))
       ];
 
-      # Agent uid = host jonathan's uid so virtiofs passthrough lines
-      # up. Without this, files written to /out by the guest agent land
-      # on the host with the wrong owner and the host MCP server can't
-      # unlink them.
+      # Same uid as host jonathan so virtiofs ownership lines up; otherwise the
+      # host MCP server cannot unlink what the agent writes to /out.
       users.users.agent = {
         isNormalUser = true;
         uid = hostJonathanUid;
         shell = pkgs.bashInteractive;
         openssh.authorizedKeys.keys = [
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJTpnxCppc/riWtTthEqc6FDX3tHoJvPkVjiKACOYZUl research-agent-host-key"
-          # jonathan@dellan operator key — debug ssh access only (the
-          # data path is host-MCP-over-ssh-stdin, not human ssh). Listed
-          # so feature-vm interactive smoke can reach the agent VM
-          # without needing the agenix-decrypted research-agent-host-key
-          # (which doesn't decrypt inside feature-vm because the
-          # host-ssh 9p mount's identity isn't a secrets.nix recipient).
+          # Operator keys, for debug ssh only. They let the feature-vm smoke
+          # reach the VM without research-agent-host-key, which feature-vm
+          # cannot decrypt.
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINT9HeHhu82OoNsAHe/QAh116pSEANuZUr1h5m8R8kpp jonathan@dellan"
           "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINy+08a1zu6ndn5RQ5TDV2uNrXJ+4lPmlcmmWXI8XH/8 jonathan@tuxedo"
         ];
@@ -201,14 +155,9 @@ in
         };
       };
 
-      # sshd (the host MCP's only way in) never serves without the
-      # firewall: Requires=/BindsTo= nftables, so a ruleset that failed
-      # to load means no agent runs at all rather than one running with
-      # an open output chain. It deliberately does NOT wait for DNS any
-      # more: the allowlist is filled per lookup by dnsmasq
-      # (research-agent-egress.nix), so there is nothing to pre-resolve,
-      # and an offline host now means calls fail fast at name
-      # resolution instead of sshd being held back.
+      # sshd, the host MCP's only way in, never serves without the firewall: a
+      # ruleset that failed to load means no agent runs, not one with an open
+      # output chain. It does not wait for DNS; there is nothing to pre-resolve.
       systemd.services.sshd = {
         after = [ "nftables.service" "dnsmasq.service" ];
         requires = [ "nftables.service" ];
@@ -216,11 +165,9 @@ in
         wants = [ "dnsmasq.service" ];
       };
 
-      # SLIRP uplink. Same DHCP the default 99-ethernet-default-dhcp
-      # network would do (this one sorts first, so networkd uses it),
-      # minus the DHCP-offered DNS server: resolved must ask dnsmasq
-      # and only dnsmasq, or its answers bypass the egress set (see
-      # research-agent-egress.nix). IPv4 only, matching enableIPv6 below.
+      # SLIRP uplink: the default DHCP network minus the offered DNS server
+      # (this one sorts first), because resolved must ask only dnsmasq or its
+      # answers never reach the egress set (research-agent-egress.nix).
       systemd.network.networks."10-uplink" = {
         matchConfig.Type = "ether";
         networkConfig.DHCP = "ipv4";
@@ -229,14 +176,9 @@ in
 
       networking.hostName = "research-agent";
 
-      # Disable IPv6 inside the guest. The egress allowlist set
-      # (research_allowed, type ipv4_addr) only covers v4, and
-      # dnsmasq only inserts A records into it (nftset `4#`). If SLIRP ever
-      # advertised a v6 resolver (some QEMU configs expose fec0::3),
-      # the agent's resolver would prefer AAAA per RFC 6724, wait for
-      # the v6 connect to time out against the chain's default drop,
-      # then fall back to A — adding 5-10 s to every first connect.
-      # Matches the docker-era behavior (containers were v4-only).
+      # The egress set and nftset cover IPv4 only. With a v6 resolver the agent
+      # would try AAAA first and wait for each first connect to time out against
+      # the drop policy.
       networking.enableIPv6 = false;
 
       system.stateVersion = "25.11";

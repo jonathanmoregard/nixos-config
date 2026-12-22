@@ -1,43 +1,28 @@
 { pkgs, ... }:
-# Desktop-grade libvirt/QEMU stack for running full-OS guests (Windows,
-# other Linux distros) with a real GUI. Distinct from microvm.nix, which
-# is for lightweight NixOS-only guests declared as flake modules — this
-# module handles the stateful, imperative-VM case (qcow2 disks under
-# /var/lib/libvirt/images/, ISO installs, per-VM virsh XML).
+# libvirt/QEMU for full-OS guests (Windows, other distros) with a real GUI:
+# stateful, imperative VMs (qcow2 under /var/lib/libvirt/images, ISO installs,
+# virsh XML), unlike microvm.nix's declared NixOS guests.
 #
-# What lands:
-#   - libvirtd + qemu_kvm + swtpm (TPM 2.0 — Win11 install requirement)
-#   - OVMFFull (UEFI firmware — required for Q35 + Secure Boot)
-#   - virt-manager (GUI), virt-viewer (SPICE client), virt-install (CLI)
-#   - jonathan in `kvm` but NOT `libvirtd`: libvirtd-group membership is
-#     root for anything running as jonathan (a guest can be handed any
-#     host path or disk), agents included. qemu:///system therefore asks
-#     for jonathan's password through polkit (virsh/virt-install in the
-#     terminal, virt-manager in a dialog).
-#   - `win-vm` on PATH — subcommands: fetch-iso, create, view, start, stop
+# jonathan is in `kvm` but not `libvirtd`: that group is root for anything
+# running as jonathan, agents included (a guest can be handed any host path or
+# disk), so qemu:///system asks for his password through polkit.
 #
-# The Win11 ISO is NOT baked into the closure. Microsoft's download page
-# uses per-session JS-generated URLs that expire; the wrapper takes a
-# fresh URL as an argument. See home/win-vm.nix.
+# The Win11 ISO is not in the closure: Microsoft's download URLs are per-session
+# and expire, so `win-vm fetch-iso` takes a fresh one (home/win-vm.nix).
 {
   virtualisation.libvirtd = {
     enable = true;
     qemu = {
       package = pkgs.qemu_kvm;
       runAsRoot = true;
-      # OVMF is auto-bundled by qemu in nixpkgs 25.11+; the
-      # `qemu.ovmf` submodule was removed. TPM 2.0 (Win11 requirement)
-      # is provided by swtpm — package added to systemPackages below.
+      # OVMF comes bundled with qemu; swtpm provides the TPM 2.0 that Win11
+      # requires.
       swtpm.enable = true;
     };
   };
 
-  # SPICE agent + USB redirection — makes the guest desktop feel
-  # responsive and lets USB devices pass through virt-viewer.
   virtualisation.spiceUSBRedirection.enable = true;
 
-  # virt-manager (GUI). jonathan is deliberately not in libvirtd, so it
-  # authenticates through the desktop's polkit agent.
   programs.virt-manager.enable = true;
 
   environment.systemPackages = [
