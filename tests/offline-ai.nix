@@ -342,6 +342,10 @@ let
     print("help reference ok")
   '';
 
+  # Swap accounting as a pure function of /proc/swaps, AnonPages and the zram
+  # mm_stat files: a disk swap area frees RAM one for one; a zram area is RAM
+  # itself and frees only what compression saves; free swap and swappable
+  # memory both bound it; zram fills first (priority).
   swapUnit = pkgs.writeText "offline-ai-swap-unit.py" ''
     import importlib.util, sys
 
@@ -387,7 +391,6 @@ let
     check("mixed", swappable(mixed, 12), 8)
     # how much must move to free 6 GiB with that mix: 8 GiB into zram frees 4, then 2 GiB into the file.
     check("to free 6 GiB, mixed", oai.swap_needed(6 * G, 12 * G, oai.swap_areas(mixed, mm_stat)), 10)
-    # no swap at all
     check("no swap", swappable(HEAD, 20), 0)
     print("swap accounting ok")
   '';

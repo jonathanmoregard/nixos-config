@@ -1,22 +1,16 @@
-"""vm-research-egress: one research call through the packaged MCP server.
+"""One research call through the packaged MCP server (vm-research-egress).
 
-Runs INSIDE the real wrapper's process (see sitecustomize.py), so
-`mcp_server.server` is the pin's packaged module and the environment is the
-one the wrapper and its bootstrap built. main() does what research() does
-for one call, minus the MCP stdio layer and the injection scanner (which
-needs external vendors):
+Runs inside the real wrapper's process (see sitecustomize.py), so
+`mcp_server.server` is the pin's packaged module in the environment the
+wrapper built. main() does what research() does for one call, minus the MCP
+stdio layer and the injection scanner (which needs external vendors):
 
     report.touch(); with _vm_lock(...): _run_agent(prompt, id, "normal")
 
-so the slot lock, broker registration, the ssh dial and the guest's run are
-the real code. The fake agent in the guest (fake_agent.py) ignores the
-prompt; its one URL is there so the broker pre-ledgers it.
-
-Configuration (environment, set by the testScript):
-  LANE_CALL   this call's name
-Result: /var/log/lane/<name>.json, closed fields plus a diagnostic tail of
-the dial's output when no report arrived. Test keys and fake upstreams only:
-never point this at real providers.
+The guest's fake_agent.py ignores the prompt; its one URL is there so the
+broker pre-ledgers it. LANE_CALL names the call. Writes
+/var/log/lane/<name>.json: closed fields, plus a tail of the dial's output
+when no report arrived. Test keys and fake upstreams only.
 """
 from __future__ import annotations
 
@@ -27,7 +21,7 @@ import time
 import uuid
 from pathlib import Path
 
-# The 8 third-party keys, by the variable names the wrapper once exported.
+# Third-party key variables the MCP process is checked for.
 KEY_VARS = ("EXA_API_KEY", "TAVILY_API_KEY", "EUIPO_CLIENT_ID", "EUIPO_CLIENT_SECRET",
             "EBAY_CLIENT_ID", "EBAY_CLIENT_SECRET", "TRADERA_APP_ID", "TRADERA_APP_KEY")
 RESULT_RE = re.compile(r"^RESULT (\S+) (\S+)(?: (\S+))?$", re.M)

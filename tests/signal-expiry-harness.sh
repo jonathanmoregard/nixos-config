@@ -2,21 +2,16 @@ export PATH="@checkScript@/bin:$PATH"
 mkdir -p fixtures state
 
 now=$(date +%s)
-# +12h of slack on top of the 45 whole days: days_left is computed
-# from `date +%s` INSIDE the script, seconds-to-minutes after this
-# line, and integer division would otherwise report 44 the moment
-# any time at all elapses. The slack is far below one day, so the
-# asserted day count is still exactly 45.
+# 12 h of slack on top of 45 whole days: days_left is computed from
+# `date +%s` later, inside the script, and integer division would report 44
+# once any time elapses. The slack is under a day, so 45 still holds.
 future_ms=$(( (now + 45 * 86400 + 43200) * 1000 ))   # 45 days of runway
 past_ms=$((   (now - 10 * 86400) * 1000 ))           # expired 10 days ago
 
-# Fixture shaped like the real asar: binary-ish blob with the config
-# JSON embedded, plus the decoy zero-defaults that appear in Signal's
-# own bundle alongside the real value. The decoys are written in the
-# SAME minified form the probe greps for (`"buildExpiration":0`) and
-# straddle the real value — before AND after. Before-only would let a
-# positional "take the last match" implementation pass without ever
-# comparing magnitudes; straddling means only a real max survives.
+# Like the real asar: a binary-ish blob embedding the config JSON, plus the
+# zero-default decoys Signal's bundle carries, in the minified form the probe
+# greps for. They straddle the real value, so only a real max passes, not
+# "take the last match".
 mk_asar() { # <file> <expiration-json-fragment>
   {
     printf 'binary\0blob\0padding'
@@ -63,7 +58,6 @@ got_epoch=$(grep '^expiry_epoch=' state/normal.out | cut -d= -f2)
   echo "FAIL(normal): expiry_epoch $got_epoch != $(( future_ms / 1000 ))"; exit 1; }
 
 # --- case: ALREADY EXPIRED → still exit 0, negative days_left ---
-# The 2026-08-08 state. Must measure, not error.
 rc=$(run expired --asar fixtures/expired.asar)
 [ "$rc" -eq 0 ] || {
   cat state/expired.err

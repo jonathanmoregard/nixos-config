@@ -2,15 +2,10 @@ set -eu
 PATH=/run/current-system/sw/bin:$PATH
 PNG=/tmp/paste-decision.png
 TOKEN=PASTEDECISIONTOKEN
-# The raw binary, never a bare `kitty`. On the deployed PATH that name is
-# the session-restoring wrapper from home/kitty.nix (see configParseProbe
-# below), and every path through it that opens a terminal ends in
-# `exec kitty -1`. Under single-instance a second invocation hands its
-# arguments to the first instance and exits, so --listen-on would never
-# open a socket and the case would fail as "never opened its socket" --
-# for reasons depending only on what else happened to be running. The
-# wrapper does pass `kitty @` through untouched, so those calls were
-# never at risk, but there is no reason to depend on that here.
+# The raw binary, never a bare `kitty`: on the deployed PATH that is the
+# session-restoring wrapper from home/kitty.nix, which ends in
+# `exec kitty -1`, and under single-instance a second invocation hands off
+# to the running instance, so --listen-on would never open a socket.
 KITTY=@kitty@/bin/kitty
 
 @waitForSh@
@@ -61,21 +56,12 @@ probe_case() {
   rm -f "$res" "$rdy"
 
   stop_owner
-  # Both halves of this line are load-bearing, and neither is obvious.
-  #
-  # The redirect: xclip as a clipboard owner never exits, so if it
-  # inherits a pipe it holds that pipe open forever -- the hang Phase A's
-  # comment above describes, and which this function reproduced when its
-  # result was read through a command substitution. The result therefore
-  # travels by file and the daemon gets no pipe.
-  #
-  # The `&` INSIDE the eval'd string: written `eval "$setup" &` instead,
-  # the `&` backgrounds the eval builtin, so $! is the pid of the subshell
-  # eval forks and xclip is its child. Killing that pid then leaves the
-  # real clipboard owner alive to fight the next case for the selection --
-  # measured, and strictly worse than the `pkill -f` this replaced. With
-  # the `&` inside, eval runs in this shell and $! is the pipeline's last
-  # element, which is xclip itself.
+  # The redirect: xclip as clipboard owner never exits, so it would hold an
+  # inherited pipe open forever; the result travels by file instead.
+  # The `&` inside the eval'd string: `eval "$setup" &` would background the
+  # eval builtin, making $! a subshell whose child is xclip, and killing it
+  # would leave the real owner alive to fight the next case. With the `&`
+  # inside, $! is xclip itself.
   eval "$setup >/dev/null 2>&1 &"
   owner=$!
   if ! wait_for 100 "$ready"; then
@@ -93,11 +79,9 @@ probe_case() {
     kill $kpid 2>/dev/null || true
     return 1
   fi
-  # The socket says kitty is up, NOT that the observer has started, left
-  # canonical mode and had its keyboard-protocol push processed. Asking
-  # for a decision before that loses an image case's keypress to VLNEXT
-  # (measured; see the observer's docstring). This is the handshake
-  # Phase A3 already had and this phase did not.
+  # The socket says kitty is up, not that the observer has left canonical
+  # mode and had its keyboard-protocol push processed; asking for a decision
+  # before that loses an image case's keypress to VLNEXT.
   if ! wait_for 300 "grep -qx READY $rdy"; then
     echo "FAIL: $name: the observer never confirmed the kitty keyboard" \
          "protocol, so a keypress could not have been observed reliably" >&2
@@ -111,17 +95,11 @@ probe_case() {
   $KITTY @ --to "$sock" launch --type=background \
     --allow-remote-control "$decider" >/dev/null
 
-  # The observer writes NOTHING before it reads anything and overwrites
-  # that with repr(buf) on the first byte, so "no longer NOTHING" is
-  # exactly "something arrived". A timeout here is NOT failed on: the
-  # per-case assertion below can tell "nothing arrived" from "the wrong
-  # thing arrived" and says which, which is the more useful message.
-  #
-  # The `-f` test is not redundant. grep exits 2 on a missing file, and
-  # `!` turns that into success, so without it this wait returns
-  # immediately on the first attempt whenever the file is not there yet
-  # and the case kills kitty before anything could arrive. READY already
-  # implies the file exists; this keeps the predicate true on its own.
+  # The observer writes NOTHING first and repr(buf) on the first byte, so "no
+  # longer NOTHING" means something arrived. A timeout is not failed on: the
+  # per-case assertion below says whether nothing or the wrong thing arrived.
+  # The `-f` test matters: grep exits 2 on a missing file and `!` makes that
+  # success, so the wait would end at once.
   wait_for 100 "[ -f $res ] && ! grep -qx NOTHING $res" || true
 
   kill $kpid 2>/dev/null || true

@@ -51,11 +51,9 @@ let
         echo "FAIL: expected exactly 1 kitty window to focus, found $count" >&2
         return 1
       fi
-      # windowactivate needs a window manager advertising _NET_ACTIVE_WINDOW.
-      # Measured on a bare X server it prints "claims not to support
-      # _NET_ACTIVE_WINDOW" and exits 1, which under `set -e` would abort the
-      # calling phase with no message of its own. windowfocus
-      # (XSetInputFocus) needs no WM, so fall back to it.
+      # windowactivate needs a WM advertising _NET_ACTIVE_WINDOW; on a bare X
+      # server it exits 1, which `set -e` turns into a silent abort.
+      # windowfocus (XSetInputFocus) needs no WM.
       $XDOTOOL windowactivate --sync "$wid" 2>/dev/null \
         || $XDOTOOL windowfocus --sync "$wid" 2>/dev/null \
         || true
@@ -73,15 +71,10 @@ let
   # not on config. A real X keypress, because `kitty @ send-key` does not
   # re-enter the keymap.
   interruptObserverPy = pkgs.writeText "vm-kitty-interrupt-observer.py" ''
-    """Records whether a real SIGINT arrived, the way any ordinary program
-    would see one.
+    """Records whether a SIGINT arrived.
 
-    Deliberately does NOT negotiate the kitty keyboard protocol and does not
-    leave canonical mode. ctrl+c has to arrive as the legacy 0x03 byte that
-    the pty's line discipline turns into SIGINT for the foreground process
-    group, because that is the path every shell and every ordinary program is
-    on. Phase A2's observer is raw mode for the mirror-image reason: there the
-    keypress must be readable as bytes rather than kill the reader.
+    Stays in canonical mode without the kitty keyboard protocol, so ctrl+c comes
+    as the 0x03 byte that the line discipline turns into SIGINT, as for a shell.
     """
     import signal
     import sys
@@ -124,11 +117,8 @@ let
   # selection` first, so a failed drag reads as an instrument failure. The
   # drag is window-relative because the VM session has a window manager.
   selectObserverPy = pkgs.writeText "vm-kitty-select-observer.py" ''
-    """Prints selectable text, then counts the SIGINTs that arrive.
-
-    A count rather than a flag, because the assertion is about WHICH press
-    interrupts: press 1 must not and press 2 must. Stays in canonical mode for
-    the reason given in the Phase A3 observer.
+    """Prints selectable text, then counts the SIGINTs that arrive: press 1 must
+    not interrupt, press 2 must. Canonical mode, as in interruptObserverPy.
     """
     import signal
     import sys
@@ -174,30 +164,14 @@ let
   # protocol: a delivered key arrives as \x1b[118;5u, a paste as the token.
   # Not `cat -v`: in canonical mode the line discipline eats ctrl+V as VLNEXT.
   pasteObserverPy = pkgs.writeText "vm-kitty-paste-observer.py" ''
-    """Raw-mode reader that records what the pane actually receives.
+    """Records the bytes the pane receives, in raw mode with the kitty keyboard
+    protocol's disambiguate flag pushed, as claude-code does.
 
-    Negotiates the kitty keyboard protocol with the disambiguate flag, the
-    way claude-code does, then records every byte for a bounded window. Raw
-    mode is essential and not incidental: in canonical mode the tty line
-    discipline claims ctrl+V as VLNEXT and the keypress never reaches the
-    program at all.
-
-    Writes a READY file once negotiation is CONFIRMED, which the harness waits
-    for before asking for a decision. The socket being open says only that
-    kitty is up, not that this program has started, left canonical mode and
-    had its push processed -- and `send-key` encodes for the window's LIVE
-    keyboard mode, so a push that has not landed yet means kitty emits legacy
-    0x16 and the still-canonical tty eats it as VLNEXT. Measured with a 1.5s
-    startup delay standing in for a loaded runner: waiting only for the socket
-    loses the keypress entirely (observed NOTHING), waiting for READY observes
-    b'\x1b[118;5u'.
-
-    Confirmed, not assumed: after pushing the flag this queries it back with
-    CSI ?u and waits for kitty's reply (measured on 0.49.2: b'\x1b[?1u'), so
-    READY means kitty has processed the push rather than that the write was
-    flushed. The reply is consumed here so it cannot be mistaken for the
-    keypress under test, and if it never arrives READY is never written and
-    the harness fails loudly instead of racing.
+    Writes READY only after kitty has answered a CSI ?u query, which proves it
+    processed the push. An open socket does not: `send-key` encodes for the
+    window's current mode, so an early key arrives as 0x16 and the canonical tty
+    eats it as VLNEXT. The reply is read here so that it is not taken for the key
+    under test. Without a reply there is no READY, and the harness fails.
     """
     import os
     import select
@@ -303,9 +277,8 @@ let
         sys.exit(1)
     print("config parses clean under the deployed kitty")
 
-    # Asserted against the keymap kitty builds, not by grepping
-    # kitty.conf: a `map` line can parse to "unknown key, ignoring" and
-    # never fire, which is how `ctrl+less` died on this build. Last entry
+    # Asserted against the keymap kitty builds, not by grepping kitty.conf: a
+    # `map` line can parse to "unknown key, ignoring" and never fire. Last entry
     # per key wins, since user binds append to kitty's defaults.
     keymap = opts.keyboard_modes[""].keymap
 
@@ -328,9 +301,8 @@ let
         "ctrl+shift+kp_subtract",
     )
     ZOOM_RESET = "ctrl+shift+backspace"
-    # Kitty's own defaults, not declared anywhere in home/kitty.nix.
-    # Asserted because ctrl+shift+left/right took pane focus, leaving
-    # these the only route to either action.
+    # Kitty's own defaults, not declared in home/kitty.nix: the only route to
+    # tab navigation, since ctrl+shift+left/right focus panes.
     TAB_NAV = {
         "ctrl+tab": "next_tab",
         "ctrl+shift+tab": "previous_tab",
@@ -422,11 +394,9 @@ let
             "exact ctrl+shift+' first"
         )
 
-    # Resolved into actions, not compared as a definition string: kitty
-    # accepts an unknown action name without complaining. The line parses,
-    # `bad` stays empty, and only at dispatch does getattr come up empty
-    # and the key get swallowed -- a typo inside the ctrl+c chain would
-    # cost the interrupt with nothing anywhere reporting it.
+    # Resolved into actions, not compared as strings: kitty loads an unknown
+    # action name silently and swallows the key at dispatch, so a typo in the
+    # ctrl+c chain would cost the interrupt unreported.
     CTRL_C_CHAIN = (
         "copy_or_noop",
         "pass_selection_to_program",
@@ -443,11 +413,8 @@ let
         try:
             acts = opts.alias_map.resolve_aliases(defs[-1].definition, "map")
         except Exception as exc:
-            # A bare unknown action name gets through kitty's own loader --
-            # `bad` stays empty and it prints that the config parses clean --
-            # and raises only here, when something actually resolves it.
-            # Caught rather than left to propagate: the lane fails either
-            # way, but a traceback does not say which key lost its binding.
+            # An unknown action name passes kitty's loader and raises only here.
+            # Caught so the error names the key that lost its binding.
             errors.append(
                 f"{spec}: definition {defs[-1].definition!r} does not "
                 f"resolve ({exc}), so the key is silently swallowed"
@@ -492,13 +459,9 @@ let
             "sees the key either"
         )
 
-    # The launch has to carry both flags and point at something runnable.
-    # None of this is cosmetic: a launch whose target is missing or merely
-    # not executable swallows the keypress and reports NOTHING anywhere --
-    # measured, by shipping exactly that mistake into this harness. And
-    # without --allow-remote-control the script gets no KITTY_LISTEN_ON, so
-    # it cannot reach the kitty that launched it and the paste silently
-    # does nothing.
+    # The launch must carry both flags and point at something runnable: a
+    # missing or non-executable target swallows the key silently, and without
+    # --allow-remote-control the script gets no KITTY_LISTEN_ON to reach kitty.
     v_args = []
     for a in resolved.get("ctrl+v") or ():
         if a.func == "launch":
@@ -627,23 +590,15 @@ in
     workstation.wait_for_unit("home-manager-jonathan.service")
     workstation.wait_for_unit("default.target", "jonathan")
 
-    # Copy + paste config: BOTH must preserve embedded newlines so a
-    # multi-line shell command or code block copied out of kitty
-    # round-trips byte-for-byte through the X11 clipboard. The earlier
-    # design (PR #70, `tr -d "\n"` on copy + `paste_actions
-    # replace-newline` on paste) had each half independently flattening
-    # newlines; the combined effect was that "any multi-line selection
-    # came out as a single line", which broke ordinary cmd-line use.
+    # Copy and paste both preserve embedded newlines, so a multi-line command
+    # round-trips byte for byte through the X11 clipboard.
     kitty_conf = "/home/jonathan/.config/kitty/kitty.conf"
-    # Regression guard: the `tr -d` step that mangled the copy is GONE
-    # from the BINDING (not the surrounding docstring — the new
-    # comment explicitly mentions `tr -d` to explain why it was
-    # removed, so a bare `grep tr -d` would false-positive on the
-    # comment line).
+    # No `tr -d` in the ctrl+shift+c binding. Anchored on `^map` so a comment
+    # mentioning `tr -d` does not match.
     workstation.fail(
         f"grep -qE '^map ctrl\\+shift\\+c.*tr -d' {kitty_conf}"
     )
-    # Regression guard: paste_actions no longer contains replace-newline.
+    # paste_actions has no replace-newline.
     workstation.fail(
         f"grep -qE '^paste_actions .*replace-newline' {kitty_conf}"
     )
@@ -653,25 +608,18 @@ in
         f"grep -qE '^paste_actions .*confirm' {kitty_conf}"
     )
 
-    # Whole-config parse guard. kitty does NOT fail to start on a bad
-    # directive — it starts fine and pops an `Errors parsing
-    # configuration` OVERLAY WINDOW instead. That is invisible to every
-    # liveness assertion above, and the only downstream symptom is an
-    # inflated window count, which surfaces three phases later as an
-    # inscrutable `length == 4` timeout. (Exactly how the 0.48
-    # auto_reload_config retyping presented: 4 real panes + 3 error
-    # windows = 7.) Ask kitty's own config loader instead, and name the
-    # offending line.
+    # Whole-config parse guard. kitty starts fine on a bad directive and opens
+    # an "Errors parsing configuration" overlay window, which surfaces only
+    # phases later as an inflated window count. Ask kitty's own loader, which
+    # names the offending line.
     workstation.succeed(
         f"su jonathan -c 'KITTY_CONF={kitty_conf} ${configParseProbe}'"
     )
 
-    # Persistence timer is enabled, active, and scheduled. Fresh-home VM boot
-    # has one test-only race: lingering can start the user manager and reach
-    # timers.target while HM is still linking user units; HM then observes no
-    # usable manager bus and skips its reload. Production activation runs
-    # against an established user manager. Converge those two test fixtures
-    # explicitly, after asserting the generated enablement link exists.
+    # On a fresh-home VM boot, lingering can start the user manager before HM
+    # links its user units, so HM skips its reload. Production activation always
+    # has a running manager, so converge that here after checking the
+    # enablement link exists.
     user_systemctl = "systemctl --machine=jonathan@.host --user"
     workstation.succeed(
         f"{user_systemctl} is-enabled --quiet kitty-session-save.timer"
@@ -695,49 +643,27 @@ in
     # === Positive-path e2e: full save → kill → restore cycle ===
     workstation.wait_for_x()
 
-    # === Multi-line copy round-trip (Phase A — shell pipeline) ===
-    # Drives the EXACT shell command that ctrl+shift+c invokes,
-    # passing a known multi-line string as $0 (the same way kitty's
-    # `pass_selection_to_program` does), and reads xclip back. Asserts
-    # byte-for-byte equality. Skips mouse-selection automation
-    # (would need pixel-accurate xdotool drag + font-metric awareness
-    # — brittle).
-    #
-    # If this fails: someone reintroduced a transform (e.g. `tr -d`,
-    # `awk`-strip, sed) into the ctrl+shift+c binding.
-    #
-    # The script body lives in `testCopyPipeline` (writeShellScript)
-    # outside this testScript string so its multi-line payload doesn't
-    # fight Nix's indent-strip on the surrounding raw-string block.
+    # === Multi-line copy round-trip (Phase A, shell pipeline) ===
+    # Passes a known multi-line string as $0, as kitty's
+    # pass_selection_to_program does, and compares the xclip readback byte for
+    # byte. A failure means a transform was added to the ctrl+shift+c binding.
     workstation.succeed(
         "su jonathan -c 'DISPLAY=:0 ${testCopyPipeline}'"
     )
 
-    # === ctrl+v decision (Phase A2 — which way the decider decides) ===
-    # The config probe proves ctrl+v launches a runnable decider. This proves
-    # it decides correctly: an image clipboard must hand the real keypress to
-    # the application (only the application can paste an image — claude-code's
-    # chat:imagePaste reads the clipboard itself), and a text clipboard must
-    # paste the text. Inverting those two would leave the config probe green.
+    # === ctrl+v decision (Phase A2) ===
+    # An image clipboard must hand the real keypress to the application (only
+    # claude-code can paste an image), a text clipboard must paste the text.
     print("[paste-decision]\n" + workstation.succeed(
         "su jonathan -c 'DISPLAY=:0 ${pasteDecisionTest}'"
     ))
 
-    # === ctrl+c interrupt (Phase A3 — the key still reaches the program) ===
-    # Claiming ctrl+c for copy is the riskiest half of this binding: a
-    # terminal that silently stops interrupting is worse than one that misses
-    # an image paste. The chain comparison in the config probe cannot see
-    # this, because whether the interrupt survives depends on copy_or_noop's
-    # return value and kitty's passthrough protocol, not on the config.
+    # === ctrl+c interrupt (Phase A3: the key still reaches the program) ===
     print("[interrupt]\n" + workstation.succeed(
         "su jonathan -c 'DISPLAY=:0 ${interruptTest}'"
     ))
 
-    # === ctrl+c after a copy (Phase A4 — clear_selection earns its place) ===
-    # The other half of the same guarantee: a selection makes ctrl+c copy, and
-    # the NEXT ctrl+c must interrupt again. Without clear_selection the second
-    # press is swallowed too (measured on the host as the control), and stays
-    # swallowed until something else clears the selection.
+    # === ctrl+c after a copy (Phase A4: clear_selection earns its place) ===
     print("[selection-interrupt]\n" + workstation.succeed(
         "su jonathan -c 'DISPLAY=:0 ${selectionTest}'"
     ))
@@ -749,41 +675,25 @@ in
         '[ -n "$sock" ] && kitty @ --to unix:$sock'
     )
 
-    # --- Phase 1: bring up kitty + 3 extra windows, each with a distinct
-    # cwd and a distinct long-running command. The default first window
-    # holds the user's shell. We end with 4 windows total. ---
+    # --- Phase 1: kitty + 3 extra windows (4 total), each with a distinct cwd
+    # and long-running command. ---
     workstation.succeed(
         "su jonathan -c 'DISPLAY=:0 nohup kitty -1 --detach "
         ">/tmp/kitty-launch.log 2>&1' &"
     )
-    # 30s was tight under host load (parallel VM builds, cold caches);
-    # 60s gives kitty time to spawn and start its remote-control socket.
+    # Under host load kitty needs up to a minute to start its socket.
     workstation.wait_until_succeeds(
         f"su jonathan -c '{sock_cmd} ls >/dev/null'", timeout=60
     )
 
-    # === kitty config-reload BEHAVIORAL test ===
-    # The failure mode being defended: home-manager activation
-    # rewrites the kitty.conf SYMLINK target to a new /nix/store path.
-    # A running kitty does NOT notice that swap on its own — kitty's
-    # `auto_reload_config` inotify watcher binds to the resolved
-    # store-path inode at launch, and that inode never mutates.
-    # Verified empirically (this exact test, see git history): with
-    # only `auto_reload_config` set, a symlink swap + 10s wait shows
-    # no foreground-color change in `kitty @ get-colors`.
-    #
-    # The actual fix is the `home.activation.kittyReloadConfig` hook
-    # in home/kitty.nix that runs `kitty @ load-config` on every live
-    # kitty socket after `linkGeneration`. This test reproduces that
-    # exact command sequence: swap the symlink, then invoke the same
-    # for-loop the hook uses, then assert the reload actually fired.
-    #
-    # Failure of this assertion = the fix is dead in production.
+    # home-manager activation repoints the kitty.conf symlink at a new store
+    # path, and `auto_reload_config` watches the old inode, so a running kitty
+    # never notices. This replays the `kitty @ load-config` loop of
+    # home.activation.kittyReloadConfig (home/kitty.nix) after a symlink swap.
     kitty_conf = "/home/jonathan/.config/kitty/kitty.conf"
     orig_target = workstation.succeed(f"readlink {kitty_conf}").strip()
-    # Build a mutated config that mirrors the original plus one
-    # observable change. Sentinel color #ff00ff (magenta) is unique
-    # vs the deployed palette so stale colors can't masquerade.
+    # A mutated copy of the config; magenta #ff00ff is not in the deployed
+    # palette.
     workstation.succeed(
         f"cp -L {kitty_conf} /tmp/kitty-mutated.conf && "
         "chmod u+w /tmp/kitty-mutated.conf && "
@@ -793,18 +703,14 @@ in
     workstation.succeed(
         f"su jonathan -c 'ln -sfT /tmp/kitty-mutated.conf {kitty_conf}'"
     )
-    # Sanity: kitty has not picked up the new color on its own
-    # (auto_reload_config does NOT fire on symlink-target swaps).
-    # Wait 3s to give any rogue watcher time to misbehave.
+    # auto_reload_config does not fire on a symlink-target swap; 3 s gives a
+    # rogue watcher time to misbehave.
     workstation.sleep(3)
     workstation.fail(
         f"su jonathan -c '{sock_cmd} get-colors' | "
         "grep -qE '^foreground[[:space:]]+#?ff00ff'"
     )
-    # Now run the activation-hook's exact command sequence. The hook
-    # body (see home/kitty.nix `home.activation.kittyReloadConfig`)
-    # iterates kitty sockets and runs `kitty @ load-config`. The
-    # reload must produce the magenta foreground.
+    # The loop home.activation.kittyReloadConfig (home/kitty.nix) runs.
     workstation.succeed(
         "su jonathan -c '"
         "for sock in /tmp/kitty.sock-*; do "
@@ -812,16 +718,15 @@ in
         "  kitty @ --to \"unix:$sock\" load-config 2>/dev/null || true; "
         "done'"
     )
-    # Reload is synchronous to the @ call; a short wait is just paranoia
-    # for the test runner's scheduling jitter.
+    # Reload is synchronous to the @ call; the wait only absorbs scheduling
+    # jitter.
     workstation.wait_until_succeeds(
         f"su jonathan -c '{sock_cmd} get-colors' | "
         "grep -qE '^foreground[[:space:]]+#?ff00ff'",
         timeout=5,
     )
-    # Restore original symlink + reload back to canonical colors so
-    # subsequent test phases (session save/restore) see the deployed
-    # palette. Bidirectional reload proof comes free.
+    # Restore the deployed config and palette for the save/restore phases; this
+    # also proves the reload works both ways.
     workstation.succeed(
         f"su jonathan -c 'ln -sfT {orig_target} {kitty_conf}'"
     )
@@ -837,29 +742,11 @@ in
         "grep -qE '^foreground[[:space:]]+#?ebebeb'",
         timeout=5,
     )
-    # === end kitty config-reload behavioral test ===
 
     # === Multi-line paste behaviour ===
-    # The paste half of the round-trip is fully governed by kitty's
-    # `paste_actions` config directive — kitty itself decides whether
-    # to transform the paste payload before delivering it to the
-    # running shell. We've already asserted (further up in this
-    # testScript) that the rendered kitty.conf:
-    #   - does NOT contain `paste_actions ... replace-newline`
-    #     (the destructive setting that would turn every embedded
-    #     \n into a space)
-    #   - DOES contain `paste_actions ... confirm`
-    #
-    # A live-paste round-trip test would add no signal beyond those
-    # config assertions: kitty's paste handler is upstream code with
-    # its own coverage. An earlier draft of this test exercised the
-    # full xclip → xdotool ctrl+shift+v → `kitten @ get-text` path,
-    # but xclip in the bare-xterm test VM has no clipboard manager
-    # to handshake with and daemonises waiting forever; the resulting
-    # X-auth + clipboard-ownership setup churn outweighed the marginal
-    # coverage. The deployed paste path is exercised every time the
-    # user does ctrl+shift+v on the real desktop — that's the manual
-    # verification step the PR description hands them.
+    # Paste is governed by kitty's `paste_actions`, checked in kitty.conf at the
+    # start of this script. No live-paste round trip: xclip in this VM has no
+    # clipboard manager to hand off to and daemonises forever.
     sleep_bin = "/run/current-system/sw/bin/sleep"
     claude_bin = "${testClaude}/bin/claude"
     codex_bin = "${testCodex}/bin/codex"
@@ -869,10 +756,8 @@ in
         ("/tmp", "11111"),
         ("/var", "22222"),
     ]
-    # Set up 4 panes via kitty-pane-add — two ordinary commands plus a real
-    # no-hook Codex root sharing its PTY with a headless Claude scorer.
-    # Default first window acts as pane 1; 3 additional pane-adds give us
-    # 4 total in 2x2.
+    # Two ordinary commands plus a no-hook Codex root sharing its PTY with a
+    # headless Claude scorer; with the default first window, 4 panes in a 2x2.
     for cwd, magic in panes:
         workstation.succeed(
             "su jonathan -c "
@@ -893,28 +778,19 @@ in
         "jq -e '[.[].tabs[].windows[]] | length == 4'",
         timeout=15,
     )
-    # Pane 0 gets a command of its OWN before the save. Left as the
-    # login shell it is byte-identical to what the exec-time refusal
-    # opens (`os.environ["SHELL"]`, also
-    # /run/current-system/sw/bin/zsh), so phase 5b below could not tell
-    # "pane 0 became its recorded command" from "--exec-pane0 refused
-    # and handed the user a shell" — and an assertion that cannot tell
-    # those apart is not asserting the thing it is named after.
-    # `exec` replaces the shell in place, so the window keeps its pid
-    # and phase 6's respawn comparison is unaffected.
+    # Pane 0 runs a command of its own: left as the login shell it would look
+    # exactly like the shell --exec-pane0 opens when it refuses, and phase 5b
+    # could not tell the two apart. `exec` keeps the pid, so phase 6's respawn
+    # comparison is unaffected.
     pane0_magic = "44444"
     workstation.succeed(
         "su jonathan -c '" + sock_cmd
         + ' send-text --match id:1 "exec ' + sleep_bin + " "
         + pane0_magic + '\\n"' + "'"
     )
-    # Sent ONCE: the pty buffers input, so text written before the shell
-    # starts reading is not lost. The wait is long because pane 0 holds
-    # the FIRST interactive zsh in a cold VM, which pays for compinit
-    # and the whole rc chain before it runs anything — measured at 77s
-    # on a green run in tests/claude-egress.nix, which warms it for the
-    # same reason. A 15s cap timed out here at 16.5s with the text still
-    # queued.
+    # Sent once: the pty buffers input until the shell reads it. The long wait
+    # covers the first interactive zsh in a cold VM, which runs compinit and the
+    # whole rc chain first and can take over a minute.
     workstation.wait_until_succeeds(
         "su jonathan -c '" + sock_cmd + " ls' | "
         "jq -e '[.[].tabs[].windows[].cmdline | join(\" \")] | "
@@ -928,10 +804,8 @@ in
     workstation.succeed(f"su jonathan -c '{sock_cmd} ls > /tmp/ls-before.json'")
     print("[diag] before save:\n" + workstation.succeed("cat /tmp/ls-before.json"))
 
-    # Empirical precondition: real Kitty discovery, not fixture JSON, must
-    # show both agents attached to one PTY and the headless Haiku first.
-    # Without this assertion the restore test could pass because the setup
-    # failed to reproduce the process order that caused the incident.
+    # Real Kitty discovery must show both agents on one PTY with the headless
+    # one first; otherwise the restore could pass without that process order.
     workstation.succeed(
         "jq -e --arg claude '" + claude_bin
         + "' --arg codex '" + codex_bin
@@ -986,10 +860,8 @@ in
         "[diag] saved session:\n"
         + workstation.succeed("cat /home/jonathan/.cache/kitty-session/last.session")
     )
-    # Session file must contain valid kitty directives only — every line
-    # has to start with one of the known keywords. Catches future bugs
-    # like emitting `new_window` (which kitty rejects with "unknown
-    # command new_window" and aborts session loading).
+    # Every session-file line must start with a known directive; kitty aborts
+    # loading on one it does not know (such as `new_window`).
     workstation.succeed(
         "awk 'NF && !/^(new_os_window|new_tab|launch|cd|layout|focus|"
         "enabled_layouts|tab_title|os_window_class|os_window_name|"
@@ -1009,9 +881,7 @@ in
             "/home/jonathan/.cache/kitty-session/last.session"
         )
 
-    # --- Phase 3: kill kitty. Try graceful close first; many kitty
-    # processes ignore SIGKILL when started via --detach, but respond
-    # to its own remote-control close-os-window protocol. ---
+    # --- Phase 3: kill kitty: close-os-window first, then SIGKILL stragglers. ---
     print("[diag] ps before kill:\n" + workstation.succeed(
         "ps -u jonathan -o pid,comm,args --no-headers || true"
     ))
@@ -1019,8 +889,8 @@ in
         f"su jonathan -c '{sock_cmd} close-os-window --match=all || true'"
     )
     workstation.sleep(2)
-    # Then SIGKILL any stragglers. Comm pattern matches `.kitty-wrapped`
-    # (nixpkgs wrap-program prefixes the binary with `.`) and `kitten`.
+    # `kit` matches `.kitty-wrapped` (wrapProgram prefixes the binary with
+    # `.`) and `kitten`.
     workstation.succeed(
         "for _ in 1 2 3 4 5; do "
         "  pids=$(ps -u jonathan -o pid,comm --no-headers | "
@@ -1042,8 +912,7 @@ in
         "su jonathan -c 'DISPLAY=:0 setsid kitty </dev/null "
         ">/tmp/kitty-relaunch.log 2>&1 &'"
     )
-    # Diagnostic dump before the wait — failures at the wait give us
-    # nothing to inspect otherwise.
+    # Diagnostics before the wait: a timeout there leaves nothing to inspect.
     workstation.sleep(3)
     print("[diag pre-wait] restore.log:\n" + workstation.succeed(
         "cat /tmp/kitty-restore.log 2>&1 || true"
@@ -1055,9 +924,7 @@ in
         f"su jonathan -c '{sock_cmd} ls >/dev/null'", timeout=30
     )
 
-    # --- Phase 5: capture restored state and assert the full topology
-    # (4 windows, expected cwds, expected sleep cmdlines). ---
-    # First make sure the socket answers; then capture state; then assert.
+    # --- Phase 5: capture the restored state and assert the topology. ---
     workstation.wait_until_succeeds(
         f"su jonathan -c '{sock_cmd} ls > /tmp/ls-after.json'", timeout=20
     )
@@ -1123,17 +990,11 @@ in
             "/tmp/ls-after.json"
         )
 
-    # 2x2 grid. `groups | length == 4` only says there are four splits,
-    # not that they form the 2x2 — four panes in a column pass it too,
-    # which is exactly the shape the 2026-09-04 bad restore produced.
-    # Pixel geometry really is absent from `kitty @ ls`
-    # (kitty/window.py:2272 as_dict has no at_x/at_y), but the split
-    # TREE is not: `tabs[].layout_state.pairs` (kitty/tabs.py:1461 ->
-    # layout/splits.py:959) is the exact Pair tree. `shp` below erases
-    # the leaf ids (which kitty reallocates constantly) and keeps the
-    # structure. Note `horizontal` is serialized only when FALSE
-    # (splits.py:42-45), hence the has()-test rather than `// true`,
-    # which jq would take for the false branch.
+    # 2x2 grid. `groups | length == 4` passes for four panes in one column too.
+    # `kitty @ ls` has no pixel geometry, but `layout_state.pairs` is the exact
+    # split tree; `shp` erases the leaf ids, which kitty reallocates, and keeps
+    # the structure. `horizontal` is serialized only when false, hence has()
+    # rather than `// true`, which jq would also apply to an explicit false.
     shp = (
         'def shp: if . == null then null '
         'elif type == "object" then '
@@ -1155,26 +1016,12 @@ in
         "/tmp/ls-after.json"
     )
 
-    # --- Phase 5b: what a LATER snapshot can record for pane 0.
-    #
-    # `window.cmdline` is `Child.cmdline` (kitty/child.py:593-598): the
-    # live /proc/<pid>/cmdline, falling back to the argv kitty SPAWNED
-    # when that process is gone. Pane 0 is spawned as
-    # `kitty-restore-session --exec-pane0 <argv...>`, so while it lives
-    # the readout is whatever --exec-pane0 became — asserted below — but
-    # the moment pane 0's own process dies with the pty still held open
-    # (the documented zombie case: claude gone, an orphaned stdio MCP
-    # server holding it), kitty answers with that spawn argv instead.
-    # While the launch line carried no argv, that fallback WAS the
-    # stub's own launch line, so the next snapshot recorded it as pane
-    # 0's command and the restore after that exec'd the launcher, which
-    # re-read the same record and exec'd it again: a tight loop at 100%
-    # CPU with the session gone.
-    #
-    # The stub is therefore the artifact to assert on — it is what
-    # decides the fallback. tests/kitty-scripts.nix phase J drives the
-    # dead-process half against the scripts; this is the real-kitty
-    # half.
+    # --- Phase 5b: what a later snapshot can record for pane 0.
+    # `window.cmdline` is the live /proc/<pid>/cmdline, falling back to the argv
+    # kitty spawned once that process is gone (the zombie case: claude gone, an
+    # orphaned stdio MCP server holding the pty). Pane 0 is spawned through
+    # `kitty-restore-session --exec-pane0 <argv...>`, so the stub decides that
+    # fallback. tests/kitty-scripts.nix phase J covers the dead-process half.
     stub = "/home/jonathan/.cache/kitty-session/stub-session"
     stub_line = workstation.succeed(f"cat {stub}").strip()
     print("[diag] stub:\n" + stub_line)
@@ -1195,19 +1042,10 @@ in
     ))
     print("[diag] pane-0 argv: " + json.dumps(pane0_argv))
     print("[diag] live cmdlines: " + json.dumps(cmdlines))
-    # The assertion this replaced was `[cmdline | select(index(
-    # "--exec-pane0")) | length] | all(. > 2)`, and it could not fail:
-    # execvp KEEPS the pid, so child.cmdline (kitty/child.py:593-596)
-    # reports the EXEC'D command and no live window's cmdline ever holds
-    # the flag. The select() yielded [] and all([]) is true. The green
-    # run's own diagnostic said so:
-    #   [["/run/current-system/sw/bin/zsh"],[".../sleep","11111"], ...]
-    #
-    # What is actually worth asserting is the positive: pane 0 IS running
-    # the argv the stub named. That fails if --exec-pane0 refused (the
-    # window would show $SHELL — distinguishable now that pane 0 carries
-    # a sleep of its own), if the exec never happened (the launcher argv
-    # would still be there), or if the argv was truncated in transit.
+    # execvp keeps the pid, so no live cmdline ever holds --exec-pane0 and a
+    # check for the flag passes vacuously. Assert the positive instead: pane 0
+    # runs the argv the stub named. That fails if --exec-pane0 refused (the
+    # window shows $SHELL), never exec'd, or truncated the argv.
     assert pane0_argv in cmdlines, (
         "no window is running pane 0's recorded command "
         f"{pane0_argv}; live cmdlines are {cmdlines}. --exec-pane0 either "
@@ -1220,28 +1058,16 @@ in
     )
 
     # === Phase 6: kitty-panes-reflow ===
-    #
-    # Reflow moves the panes a running kitty ALREADY has into that same
-    # grid. Every pane may be a long-lived `claude`, so the contract is
-    # re-parent, never respawn — which is why each assertion below
-    # carries a PID comparison rather than just a topology one. And
-    # because the user is invited to run it on a hunch, doing nothing at
-    # all when the layout is already right is a hard requirement, not an
-    # optimisation.
+    # Every pane may be a long-lived `claude`, so reflow must re-parent, never
+    # respawn: each assertion compares PIDs, not only topology. An already
+    # canonical layout must be left alone.
 
     def reflow_state(path):
         """(group ids per tab, focused window, window->pid) from ls.
 
-        `window.pid` — kitty's `child.pid`, the process it forked for
-        that window — is what answers "was this pane respawned": a
-        `detach-window` re-parent keeps it, a `launch` cannot. NOT
-        `foreground_processes`, which kitty derives live from the pty's
-        foreground process GROUP and which can come back empty between
-        two `ls` calls a second apart while the pane is perfectly
-        alive. Measured on this lane: window 1 reported pid 1678 in one
-        readout and [] in the next, same process still attached, same
-        tree that had passed the phase a run earlier. Comparing that
-        field failed the lane for a race rather than for a regression.
+        `window.pid` is the process kitty forked for the window, so it survives a
+        re-parent but not a respawn. `foreground_processes` cannot tell: it can be
+        empty between two calls while the pane is alive.
         """
         workstation.succeed(f"su jonathan -c '{sock_cmd} ls > {path}'")
         groups = workstation.succeed(
@@ -1257,10 +1083,8 @@ in
         ).strip()
         return groups, focus, pids
 
-    # --- 6a: a layout that is already canonical is left completely
-    # alone. Group ids are the tell: kitty reallocates them on every
-    # attach (observed 1 -> 7 -> 19 across runs), so an unchanged set
-    # proves no detach happened, not merely that the end state matched.
+    # --- 6a: an already-canonical layout is left alone. kitty reallocates group
+    # ids on every attach, so an unchanged set proves no detach happened.
     before = reflow_state("/tmp/reflow-noop-before.json")
     print("[diag] reflow no-op before: " + repr(before))
     workstation.succeed("su jonathan -c kitty-panes-reflow")
@@ -1372,10 +1196,8 @@ in
         "originally-focused window has to be re-focused at the end."
     )
 
-    # --- 6d: and the rebuilt two-tab layout is itself canonical, so a
-    # follow-up run does nothing. Without this, a reflow that converged
-    # on a shape it does not itself recognise would churn on every
-    # invocation forever.
+    # --- 6d: the rebuilt two-tab layout is itself canonical, so a second run
+    # does nothing; otherwise reflow would churn on every invocation.
     settled_before = reflow_state("/tmp/reflow-settle-before.json")
     workstation.succeed("su jonathan -c kitty-panes-reflow")
     workstation.sleep(1)
@@ -1385,12 +1207,9 @@ in
         f"before: {settled_before}\nafter:  {settled_after}"
     )
 
-    # --- 6e: a refusal has to reach the user. The only invocation the
-    # user makes is the ctrl+shift+r binding, which is `launch
-    # --type=background` — and kitty spawns such a process with its OWN
-    # stdout and stderr, so everything it prints goes to kitty's log and
-    # into no window at all. Driven here exactly the way the binding
-    # does it, with the reflow lock held so the refusal is a certainty.
+    # --- 6e: a refusal must reach the user. The ctrl+shift+r binding runs
+    # reflow with "launch --type=background", whose output goes to kitty's log,
+    # not a window. Driven the same way, with the reflow lock held.
     workstation.succeed(
         "su jonathan -c 'flock -x /home/jonathan/.cache/kitty-session/"
         "reflow.lock sleep 30 >/dev/null 2>&1 &'"
@@ -1432,15 +1251,10 @@ in
         "the notice does not say how to get rid of it."
     )
 
-    # And it takes no grid slot: it is an overlay in its base window's
-    # group, and window_is_internal() filters it, so a reflow run while
-    # it is up still sees the layout as canonical and does nothing.
-    # Wait the holder out rather than killing it: `flock` keeps the
-    # locked fd open in the child it execs, so killing the pid the
-    # shell reports leaves the lock held, and `pkill -f` matches the
-    # driver's own shell running the pattern and kills that instead
-    # (measured: exit 143). Probing the lock itself needs no pid and no
-    # guess at how long anything takes.
+    # It takes no grid slot: it is an overlay in its base window's group and
+    # window_is_internal() filters it, so reflow sees the layout as canonical.
+    # Wait the lock holder out instead of killing it: `flock` keeps the fd open
+    # in the child it execs, and `pkill -f` would match the driver's own shell.
     workstation.wait_until_succeeds(
         "flock -n -x /home/jonathan/.cache/kitty-session/reflow.lock "
         "true",

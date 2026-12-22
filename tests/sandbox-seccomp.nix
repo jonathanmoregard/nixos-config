@@ -103,9 +103,7 @@ in
     workstation.succeed("test -x ${applySeccomp}")
 
     # --- FILTER: the helper's filter is real -----------------------------
-    #
-    # Control. Without it the filtered arm proves nothing: a probe that
-    # cannot run at all also fails to open a socket.
+    # Control: a probe that cannot run at all also fails to open a socket.
     bare = workstation.succeed("${pkgs.python3}/bin/python3 ${probe}").strip()
     assert bare == "allowed", bare
 
@@ -121,10 +119,8 @@ in
     assert rc == 3, (rc, out)
 
     # --- WIRING: srt resolves that same helper ---------------------------
-    #
-    # Negative control FIRST, so a mistake that makes both arms vacuous shows
-    # up here. Un-overlaid nixpkgs srt must report the fail-open state, in the
-    # words the real incident was found by.
+    # Negative control first, so a mistake that makes both arms vacuous shows
+    # up here: un-overlaid nixpkgs srt must report the fail-open state.
     _, unpatched_log = workstation.execute(
         "${unpatched}/bin/srt -d -s ${srtSettings} -c true 2>&1"
     )
@@ -135,10 +131,9 @@ in
     )
     assert "unix socket blocking disabled" in unpatched_log, unpatched_log
 
-    # The assertion. Overlaid srt must resolve the helper at the path the
-    # overlay installs it to, and say it is applying the filter. An overlay
-    # that stops producing the binary, or installs it a directory over, lands
-    # back in the negative control's log above and fails here.
+    # Overlaid srt must resolve the helper at the path the overlay installs it
+    # to, and say it is applying the filter. An overlay that stops producing the
+    # binary, or installs it elsewhere, gets the negative control's log.
     _, log = workstation.execute(
         "${pkgs.sandbox-runtime}/bin/srt -d -s ${srtSettings} -c true 2>&1"
     )

@@ -21,9 +21,7 @@ if [ "$LINES" -ne 1 ]; then
   printf 'Phase A FAIL: unwrap produced %s lines, expected 1\n' "$LINES" >&2
   exit 2
 fi
-# Trailing-newline regression check. The kitten only writes what
-# split/join produced; result must not end with \n. Auto-execute-
-# on-paste safety.
+# The output must not end in \n, which would auto-execute on paste.
 if [ "$(tail -c1 /tmp/vm-kitty-copy-out | wc -c)" -ne 1 ] || \
    [ "$(tail -c1 /tmp/vm-kitty-copy-out)" = "" ]; then
   printf 'Phase A FAIL: output has trailing newline (would auto-execute on paste)\n' >&2

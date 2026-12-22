@@ -59,10 +59,8 @@ let
     with open(os.path.join(proj, sid + ".jsonl"), "w") as fh:
         fh.write(json.dumps({"type": "user"}) + "\n")
 
-    # A subagent cut off mid-run with six edit-tool calls. This is what
-    # makes restore_notice multi-line: the orphan block, one line per
-    # edited file. Without it the notice is a single paragraph and the
-    # bug hides.
+    # A subagent cut off mid-run with six edit-tool calls: its orphan block, one
+    # line per edited file, is what makes restore_notice multi-line.
     agent = os.path.join(proj, sid, "subagents", "agent-fixture.jsonl")
     with open(agent, "w") as fh:
         for i in range(6):
@@ -98,11 +96,9 @@ let
             "cmdline": ["/bin/sh"],
             "foreground_processes": [{"cmdline": ["/bin/sh"]}],
         },
-        # A second claude pane, so the restore path's panes-1..N loop
-        # has a claude in it and phase F can watch how it is launched.
-        # Its sid is already claimed by pane 0, so the collision guard
-        # leaves it a bare `claude` -- still a claude pane, and it must
-        # still land in claude-egress.slice.
+        # A second claude pane, for phase F's panes-1..N loop. Its sid is already
+        # claimed by pane 0, so the collision guard leaves it a bare `claude`, which
+        # must still land in claude-egress.slice.
         {
             "id": 3,
             "cwd": work,
@@ -159,9 +155,7 @@ let
             "stub line has no --exec-pane0 launcher: %r\n" % (toks,)
         )
         sys.exit(2)
-    # Model the part of kitty's session parser that installs `--env`
-    # assignments on the launched pane. The restore bootstrap treats these
-    # as untrusted claims and validates them against its private manifest.
+    # Model kitty installing the stub's `--env` assignments on the pane.
     for i, tok in enumerate(toks[:-1]):
         if tok == "--env":
             name, value = toks[i + 1].split("=", 1)
@@ -195,11 +189,8 @@ let
 
     out = sys.argv[1]
 
-    # kitty reads a session file with `for line in raw.splitlines()`
-    # (kitty/session.py:249), so str.splitlines() IS kitty's line-break
-    # definition. Ask CPython which characters those are rather than
-    # believing a list in a comment -- a transcribed list is exactly
-    # what left U+0085 out of the sanitiser in the first place.
+    # kitty splits session files with str.splitlines(), so ask CPython which
+    # characters break a line instead of transcribing a list.
     BREAKS = [
         c for c in map(chr, range(0x110000))
         if len(("a" + c + "b").splitlines()) > 1
@@ -235,12 +226,9 @@ let
 
 
     def win(wid, cmdline, ui=False):
-        # `ui` models the env marker kitty puts on every window it
-        # spawns as its OWN UI (boss.py:2359 and :2487). Measured
-        # against real kitty 0.48.2 under Xvfb on 2026-09-04: the
-        # hints / unicode_input / command-palette overlays each came
-        # back from `kitty @ ls` with env.KITTEN_RUNNING_AS_UI == "1",
-        # the user's shell pane with none.
+        # `ui` models KITTEN_RUNNING_AS_UI=1, which real kitty sets on the hints,
+        # unicode_input and command-palette overlays it spawns as its own UI, and
+        # not on the user's shell.
         env = {"PWD": "/tmp"}
         if ui:
             env["KITTEN_RUNNING_AS_UI"] = "1"
@@ -285,10 +273,9 @@ let
         "exec /usr/bin/codex 'touch /tmp/replayed-indirectly'",
     ]
 
-    # The real 2026-09-13 failure shape: a headless Haiku scorer inherited
-    # the root Codex pane's PTY and appeared first in Kitty's PID-ordered
-    # process list. Stable window argv and exact typed identity are the two
-    # independent owner signals exercised below.
+    # A headless scorer that inherited the root Codex pane's PTY and is listed
+    # first in Kitty's PID-ordered process list. Stable window argv and exact
+    # typed identity are the two independent owner signals tested below.
     mixed_root = win(41, ["/usr/bin/codex", "resume", CODEX_SID])
     mixed_root["codex_session_id"] = CODEX_SID
     mixed_root["foreground_processes"] = [
@@ -324,8 +311,7 @@ let
     }
 
     cases = {
-        # 1 real pane + kitty's config-error overlay. The overlay is
-        # what kitty opened when it choked on the 75-line stub.
+        # 1 real pane + kitty's config-error overlay.
         "error-overlay": tab([
             win(1, SHELL),
             win(5, [KITTEN, "__show_error__", "--title", "Errors"]),
@@ -336,13 +322,9 @@ let
             win(7, [KITTEN, "ask", "--type=yesno", "--message", "close?"],
                 ui=True),
         ]),
-        # The overlays kitty opens from its own default bindings:
-        # `hints` (boss.py:2649), `unicode_input` (:2424) and
-        # `command-palette` (:2432) all reach
-        # run_kitten_with_metadata (:2358) and come back as
-        # `kitten <name>`. None is dunder-named and none is `ask`, so
-        # a rule built on either misses all three, and a snapshot
-        # taken while one is open counts it as a pane.
+        # Overlays kitty opens from its own default bindings come back as
+        # `kitten <name>`, neither dunder-named nor `ask`, so a rule built on either
+        # misses them.
         "hints-overlay": tab([
             win(1, SHELL),
             win(8, [KITTEN, "hints"], ui=True),
@@ -355,11 +337,8 @@ let
             win(1, SHELL),
             win(10, [KITTEN, "command-palette"], ui=True),
         ]),
-        # `resize_window` (boss.py:1803) is NOT one of kitty's wrapped
-        # kittens, so it takes the OTHER branch of the same `if`
-        # (:2364): `kitty +runpy 'from kittens.runner import main;
-        # main()' <config-dir> <kitten> ...`, and kitty sets no env
-        # marker on it at all. Measured shape, verbatim.
+        # resize_window is not one of kitty's wrapped kittens: it runs as
+        # "kitty +runpy ... <kitten>" with no env marker. Shape as measured.
         "resize-window-overlay": tab([
             win(1, SHELL),
             win(11, [
@@ -371,8 +350,7 @@ let
         ]),
         # Control: two genuine panes, no internals.
         "two-real": tab([win(1, SHELL), win(2, SHELL)]),
-        # Control: a PUBLIC kitten the user ran themselves is a real
-        # pane and must still be counted. Over-filtering is its own bug.
+        # Control: a public kitten the user ran is a real pane and still counts.
         "user-kitten": tab([
             win(1, SHELL),
             win(2, [KITTEN, "diff", "a", "b"]),
@@ -566,8 +544,7 @@ let
 
     cases = {}
 
-    # Already canonical, in every remainder shape. Reflow must be a
-    # pure no-op on each: exit 0, no detach, no focus change.
+    # Already canonical, in every remainder shape.
     cases["canonical-4"] = [osw(1, [grid(4)])]
     cases["canonical-1"] = [osw(1, [grid(1)])]
     cases["canonical-2"] = [osw(1, [grid(2)])]
@@ -579,10 +556,8 @@ let
             grid(rest, first_win=5, first_grp=201, tid=2, focused=False),
         ])]
 
-    # Canonical, but the user has dragged a divider off centre. kitty
-    # serializes that as a `bias` key (splits.py:46-47). Rebuilding
-    # the tab would silently re-equalize it, so this must stay a
-    # no-op.
+    # Canonical, but with a divider dragged off centre (`bias`). Rebuilding
+    # would re-equalize it, so this must stay a no-op.
     biased = canon([101, 102, 103, 104])
     biased["bias"] = 0.3
     biased["one"]["bias"] = 0.7
@@ -592,9 +567,8 @@ let
         [win(1, focused=True), win(2), win(3), win(4)],
     )])]
 
-    # Canonical grid + kitty's own error overlay. boss.py:2485-2494
-    # builds it with overlay_for=<window id>, so it joins that
-    # window's GROUP rather than taking a grid slot of its own.
+    # Canonical grid + kitty's error overlay, which joins its window's group
+    # (overlay_for) instead of taking a grid slot.
     cases["canonical-4-overlay"] = [osw(1, [tab(
         1, canon([101, 102, 103, 104]),
         [grp(101, [1, 90]), grp(103, [3]), grp(102, [2]), grp(104, [4])],
@@ -610,9 +584,8 @@ let
         [win(1, focused=True), win(2), win(3), win(90, cmdline=OVERLAY)],
     )])]
 
-    # N panes stacked in one column — the shape a bad restore leaves
-    # behind. 5/6/7 cover the n%4 in {1,2,3} spill-to-a-second-tab
-    # forms.
+    # N panes stacked in one column, as a bad restore leaves them; 5/6/7 cover
+    # the n%4 spill-to-a-second-tab forms.
     for n in (5, 6, 7):
         cases["stacked-%d" % n] = [osw(1, [column(n)])]
 
@@ -620,27 +593,21 @@ let
     # canonical and reflow has to `goto-layout splits`.
     cases["stack-layout"] = [osw(1, [column(4, layout="stack")])]
 
-    # 2 + 2 across two tabs is four panes in the wrong PLACE: the
-    # canonical form for 4 is one tab.
     cases["split-tabs-2-2"] = [osw(1, [
         grid(2),
         grid(2, first_win=3, first_grp=201, tid=2, focused=False),
     ])]
 
-    # The same six stacked panes, but the user has alt-tabbed to a
-    # SECOND kitty OS window since the plan was built. Serving this
-    # from the middle of a reflow models exactly that race:
-    # `detach-window --target-tab new` creates its tab in whatever OS
-    # window is current WHEN IT RUNS (boss.py:3325 ->
-    # current_os_window()), so carrying on here scatters the panes
-    # into a window the plan never looked at.
+    # Six stacked panes, but the user has switched to a second OS window since
+    # the plan was built. Served mid-reflow: `detach-window --target-tab new`
+    # uses whichever OS window is current when it runs, so carrying on would
+    # scatter the panes.
     cases["race-after"] = [
         osw(1, [column(6)], focused=False),
         osw(2, [column(2, first_win=201, first_grp=401)], focused=True),
     ]
 
-    # `kitty @ ls` returns a LIST of OS windows. Reflow must scope to
-    # exactly one — here the focused one, whose panes are 201..203.
+    # Reflow must scope to the focused OS window, whose panes are 201..203.
     cases["two-os-windows"] = [
         osw(1, [column(6, first_win=11, first_grp=301, focused=False)],
             focused=False),

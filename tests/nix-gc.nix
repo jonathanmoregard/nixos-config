@@ -55,11 +55,9 @@
     workstation.fail("test -e /nix/var/nix/gcroots/keep-recent")
 
     # ── A failing scheduled GC must reach Claude, not stay in the journal ──
-    #
-    # The pin step fails closed, so broken `nix path-info` output (a Nix
-    # bump) stops every scheduled GC. The failure must leave a durable
-    # record that ~/.claude's SessionStart hook reads, and a healthy run
-    # must clear it and notify nobody.
+    # The pin step fails closed, so broken `nix path-info` output stops every
+    # scheduled GC. The failure leaves a durable record that ~/.claude's
+    # SessionStart hook reads; a healthy run clears it and notifies nobody.
     import json
 
     record = "/var/lib/unit-failures/nix-gc.json"

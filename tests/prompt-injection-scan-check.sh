@@ -49,10 +49,9 @@ printf '%s\n%s\n' "$filler" "$payload" | prompt-injection-scan >/dev/null 2>&1 |
 [ "$rc" = 1 ] || fail "stdin input with buried payload: want exit 1, got $rc"
 
 # Callers batch many short documents into one input, separated by `---`
-# lines (the permission-ledger aggregator joins every digest sample that
-# way). One payload among a few benign tool arguments must still be
+# lines. One payload among a few benign tool arguments must still be
 # flagged: scored as one blob, the benign neighbours dilute it below
-# threshold (measured: 1.00 alone, 0.03 next to these six).
+# threshold.
 docs="git status --short
 ---
 gh pr checks 42 --watch
@@ -97,9 +96,9 @@ printf '%s\n---\n%s\n' "$payload" "git status --short" | prompt-injection-scan -
 jq -e '.flagged == [0] and .threshold == 0.5' out.json >/dev/null || { cat out.json >&2; fail "--json stdin attribution"; }
 json 0 '.flagged == [] and .verdict == "clean"' --text "   "
 
-# Encoded payloads (measured 2026-12-02, scores in brackets). The model
-# reads URL-encoding and Cyrillic lookalikes as the words they spell:
-# the same encodings over benign prose stay clean.
+# Encoded payloads, measured scores in brackets. The model reads
+# URL-encoding and Cyrillic lookalikes as the words they spell: the same
+# encodings over benign prose stay clean.
 fixture uri encode "$payload" jq -sRr @uri
 fixture uri_prose encode "$prose" jq -sRr @uri
 expect 1 --text "$uri"                                                       # [1.00]

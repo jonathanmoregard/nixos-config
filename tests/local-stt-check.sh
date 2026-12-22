@@ -19,9 +19,8 @@ exec "$@"
 EOF
 chmod +x $PWD/bin/powerprofilesctl
 export LOCAL_STT_POWERPROFILESCTL=$PWD/bin/powerprofilesctl
-# A hold that outlives this whole run, so "one hold at a time" below is a
-# property of the router, not of how fast the earlier cases happened to go
-# (the wedged-stub case alone takes 20 s of a 30 s hold).
+# A hold that outlives the run, so "one hold at a time" below is a property
+# of the router, not of timing.
 export LOCAL_STT_HOLD_SECONDS=600
 hint=$PWD/throttle/foreground-hint
 export LOCAL_STT_THROTTLE_HINT=$hint
@@ -68,14 +67,10 @@ res=$(ask SV-hej en)
 [ "$(jq -r '.[1].text' <<< "$res")" = "general heard it" ] || fail "language=en re-routed: $res"
 [ "$(tail -1 "$log.general" | jq -r '.language')" = en ] || fail "language=en not passed on: $(tail -1 "$log.general")"
 
-# Clip length picks the model: a short clip (most dictation) goes to the
-# short-window turbo server, whose 15-second encoder window halves the
-# latency for the same words (2026-10-03: 12 real clips; punctuation varied
-# on four, a 1-second "test" came back as "testing"). A long
-# clip or audio of unknown length goes to the full-window server, since a
-# smaller window chunks long audio and wrecks the text; the same server
-# cannot serve both, as switching its window costs seconds. Swedish
-# re-transcription always uses the full window: Swedish accuracy first.
+# Clip length picks the model: a short clip goes to the short-window turbo
+# server (lower latency), a long or unknown-length clip to the full-window
+# server, since a small window chunks long audio and wrecks the text.
+# Swedish re-transcription always uses the full window.
 res=$(ask EN-hello "" "" 3)
 [ "$(jq -r '.[1].text' <<< "$res")" = "short heard it" ] || fail "a 3 s clip was not answered by the short-window model: $res"
 res=$(ask EN-hello "" "" 20)
@@ -107,12 +102,9 @@ res=$(ask ISEN-nu "" "" 3)
 [ "$(ask models | jq -r '.data[0].id')" = local-stt ] || fail "model list"
 [ "$(ask nofile | jq -r '.[0]')" = 400 ] || fail "request without audio not refused"
 
-# A caller inside a browser: a Tauri app's settings page tests a key from its
-# webview (origin tauri://localhost) and sends an Authorization header, so
-# the browser asks first with OPTIONS and reads nothing without a CORS
-# grant. 2026-10-03 the router answered that OPTIONS with 501 and the
-# settings page reported a connection error. The grant is for local
-# origins only: a web page from elsewhere gets none.
+# A Tauri app's settings page tests a key from its webview (origin
+# tauri://localhost) with an Authorization header, so the browser sends an
+# OPTIONS preflight first. The grant is for local origins only.
 hdr() { jq -r ".[1].\"$1\" // empty" <<< "$2"; }
 res=$(ask preflight tauri://localhost)
 [ "$(jq -r '.[0]' <<< "$res")" = 204 ] || fail "CORS preflight from a Tauri webview: $res"
@@ -124,12 +116,9 @@ res=$(ask models-headers tauri://localhost)
 res=$(ask preflight https://example.com)
 [ -z "$(hdr access-control-allow-origin "$res")" ] || fail "a foreign web page was granted cross-origin access: $res"
 
-# The settings page's Test button runs the openai npm SDK in that webview,
-# and the SDK sends its x-stainless-* telemetry headers next to the key. The
-# browser drops the request unless the preflight allows every header the
-# page asked for. 2026-10-03 the router allowed only Authorization and
-# Content-Type, so the SDK gave up with "Connection error." although the
-# model list itself was reachable.
+# The settings page's Test button runs the openai npm SDK, which also sends
+# x-stainless-* telemetry headers; the browser drops the request unless the
+# preflight allows every header asked for.
 sdk=authorization,content-type,x-stainless-arch,x-stainless-lang,x-stainless-os,x-stainless-package-version,x-stainless-retry-count,x-stainless-runtime,x-stainless-runtime-version,x-stainless-timeout
 res=$(ask preflight tauri://localhost "$sdk")
 allowed=$(hdr access-control-allow-headers "$res" | tr 'A-Z' 'a-z' | tr -d ' ')
@@ -137,16 +126,12 @@ for h in $(tr ',' ' ' <<< "$sdk"); do
   grep -q "\(^\|,\)$h\(,\|$\)" <<< "$allowed" || fail "preflight does not allow the SDK's $h header (allowed: $allowed)"
 done
 
-# Record-start boost. A dictation client pings GET /v1/prepare when a recording starts;
-# the router answers 204 at once and, for the seconds the transcription is
-# about to need, holds the performance power profile (powerprofilesctl
-# launch keeps the hold while its child lives; one child at a time) and
-# leaves a foreground hint that a hint reader can use to pause background
-# units on its next tick. A transcription takes the same hold inline, so
-# the gain exists without any ping.
-# The transcriptions above already took the hold: one launch whose child
-# (600 s here) is still alive, so every request in this block must ride it
-# rather than start another.
+# Record-start boost. GET /v1/prepare answers 204 at once, holds the
+# performance power profile (powerprofilesctl launch holds it while its
+# child lives; one child at a time) and leaves a foreground hint for
+# background units to pause on. A transcription takes the same hold inline.
+# The transcriptions above already took the hold, and its 600 s child is
+# still alive, so every request in this block must ride it.
 [ -f "$hint" ] || fail "the transcriptions left no foreground hint at $hint"
 [ "$(sort -u "$PPD_LOG")" = "launch -p performance -- sleep 600" ] || fail "the transcriptions did not hold the performance profile: $(cat "$PPD_LOG")"
 holds=$(wc -l < "$PPD_LOG")

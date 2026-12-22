@@ -1,6 +1,6 @@
 set -eu
 PATH=/run/current-system/sw/bin:$PATH
-# Raw binary, for the reason spelled out in pasteDecisionTest below.
+# The raw binary, not the PATH wrapper (see vm-kitty-paste-decision.sh).
 KITTY=@kitty@/bin/kitty
 # xdotool is the instrument, not the thing under test, so pin it instead
 # of resolving it from the session's PATH.

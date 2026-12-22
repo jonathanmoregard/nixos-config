@@ -9,9 +9,6 @@
   testScript = ''
     workstation.wait_for_unit("multi-user.target")
 
-    # --help exits cleanly for all three. For tts-tool/prose-decorate
-    # this is a thin but real signal — argparse + module imports run
-    # before any provider call.
     workstation.succeed("substack-url-tool --help")
     workstation.succeed("prose-decorate --help")
     workstation.succeed("tts-tool --help")

@@ -25,17 +25,16 @@ repo=$PWD/repo
 
 # ── Stub nix ────────────────────────────────────────────────────────────
 # writeShellApplication pins the real nix ahead of PATH, so the wrapper
-# takes its binary from RA_DEVSHELL_NIX_BIN (the SWEEP_GH_BIN pattern in
-# tests/worktree-sweep.nix). The stub models the two calls the wrapper
-# makes and, in session mode, the shellHook-on-stdout behaviour that
-# phase E exists for.
+# takes its binary from RA_DEVSHELL_NIX_BIN. The stub models the wrapper's
+# two calls and, in session mode, the shellHook-on-stdout behaviour of
+# phase E.
 mkdir -p stub stub/devshell-bin
 export HOOK_CWD=$PWD/hook-cwd
 export RECORDER_LOG=$PWD/recorder.log
 export STUB_DEVSHELL_BIN=$PWD/stub/devshell-bin
 
 # Stands in for the compiler a real devShell puts on PATH and the login
-# environment does not have — the absence that started all this.
+# environment lacks.
 printf '#!/bin/sh\necho fixture-cc\n' > stub/devshell-bin/cc
 chmod +x stub/devshell-bin/cc
 
@@ -73,10 +72,9 @@ sed -i 's/^  //' stub/nix
 chmod +x stub/nix
 export RA_DEVSHELL_NIX_BIN=$PWD/stub/nix
 
-# A server that reports what it inherited. The real rust-analyzer cannot
-# be asked, so without this the lane could only check the SHAPE of the
-# nix invocation and would stay green if the environment, the working
-# directory or the argv were dropped on the way through.
+# A server that reports what it inherited, so the lane checks the
+# environment, working directory and argv, not only the shape of the nix
+# call.
 cat > stub/recorder <<'REC'
 #!/bin/sh
 {
@@ -144,9 +142,8 @@ echo "[C] crate subdirectory resolves to the workspace flake"
 RA_STUB_PROBE_FAIL=1 run repo 2 --ra-devshell-probe
 grep -q 'devShell would not start' err.txt \
   || { echo "[D] no degrade line:"; cat err.txt; exit 1; }
-# And says WHY. Without the probe's own diagnosis the editor reports only
-# the original `linker cc not found`, with nothing naming the flake that
-# failed — the degrade route is the one that most needs explaining.
+# And says why: otherwise the editor reports only `linker cc not found`,
+# with nothing naming the flake that failed.
 grep -q 'fixture flake does not evaluate' err.txt \
   || { echo "[D] degraded silently, no cause reported:"; cat err.txt; exit 1; }
 grep -q 'unexpected flag' err.txt \
@@ -156,11 +153,9 @@ grep -qx "develop --quiet $repo --command true" "$NIX_STUB_LOG" \
 grep -q 'bash -c' "$NIX_STUB_LOG" \
   && { echo "[D] started a session after a failed probe:"; cat "$NIX_STUB_LOG"; exit 1; }
 
-# A diagnostic larger than a 64 KiB pipe buffer must not cost the editor
-# its language server. Truncating the trace through `| head -20` closed
-# the pipe early, and errexit+pipefail turned the resulting SIGPIPE into
-# the wrapper's own exit status (141) on the one branch whose entire
-# purpose is to start a server anyway.
+# A diagnostic larger than a 64 KiB pipe buffer must not cost the editor its
+# server: truncating with `| head` closes the pipe early, and under
+# errexit+pipefail the SIGPIPE becomes the wrapper's exit status (141).
 RA_STUB_PROBE_FAIL=1 RA_STUB_PROBE_FAIL_LINES=10000 run repo 2 --ra-devshell-probe
 grep -q 'unexpected flag' err.txt \
   || { echo "[D] a long diagnostic stopped the server from starting:"; tail -3 err.txt; exit 1; }
@@ -187,10 +182,8 @@ cmp out.txt expected.json \
 echo "[E] shellHook banner -> stderr, server stdout byte-intact"
 
 # ── F. What the server actually inherits ────────────────────────────────
-# The acceptance criterion is not "nix develop was invoked", it is "the
-# server runs with the devShell's environment". Phases C-E can only see
-# the shape of the invocation; this one swaps in a server that reports
-# its own environment, working directory and argv.
+# Phases C-E see only the shape of the invocation; this one swaps in a
+# server that reports its own environment, working directory and argv.
 rm -f "$RECORDER_LOG" "$HOOK_CWD"
 RA_DEVSHELL_SERVER_BIN=$PWD/stub/recorder \
   run repo/crates/web 0 --some-server-flag value
@@ -204,10 +197,9 @@ grep -qx 'marker=from-devshell' "$RECORDER_LOG" \
 grep -qx 'argv=--some-server-flag value' "$RECORDER_LOG" \
   || { echo "[F] argv was not passed through:"; cat "$RECORDER_LOG"; exit 1; }
 
-# The server keeps the directory the editor gave it, while the shellHook
-# ran at the flake root. A hook that writes relative paths (klaffat's
-# `mkdir -p data`, .gitignore'd only as root-anchored `/data/`) would
-# otherwise litter whichever crate directory the editor happened to open.
+# The server keeps the editor's directory while the shellHook runs at the
+# flake root, so a hook writing relative paths (`mkdir -p data`) does not
+# litter the crate directory.
 grep -qx "pwd=$repo/crates/web" "$RECORDER_LOG" \
   || { echo "[F] server lost its workspace directory:"; cat "$RECORDER_LOG"; exit 1; }
 [ "$(cat "$HOOK_CWD")" = "$repo" ] \

@@ -1,21 +1,17 @@
 """Behavioural checks for the VSCodium settings drift recorder/reporter.
 
 Prints PASS/FAIL per case and exits non-zero on any failure. The last line
-is `all green`, which tests/vscodium-drift-tool.nix asserts: a runner that
-reports per-case instead of failing fast must be shown to have finished.
-
-Two ways to invoke it, on purpose:
+is `all green`, which tests/vscodium-drift-tool.nix asserts, so a run that
+stopped early cannot pass.
 
     nix build .#checks.x86_64-linux.vscodium-drift-tool -L
-        The gate. Drives ${driftTool}/bin/vscodium-drift-tool, the same
-        derivation home/vscodium.nix and home/drift-analyzer.nix import, so
-        the `python3 -I` wrapper and the json5 in its closure are under test
-        too -- the first draft shipped without json5 and quarantined a valid
-        settings.json for it.
+        The gate: drives ${driftTool}/bin/vscodium-drift-tool, the derivation
+        home/vscodium.nix and home/drift-analyzer.nix import, so its
+        `python3 -I` wrapper and json5 dependency are tested too.
 
     <python-with-json5> tests/vscodium-drift-tool-assertions.py \\
         home/vscodium-drift-tool.py
-        The fast loop while editing, no nix build in the way.
+        The fast loop while editing.
 
 A `.py` argument is run through this interpreter, which must therefore have
 json5; anything else is executed directly and brings its own.
@@ -167,9 +163,9 @@ run("record", root)
 rec = json.load(open(state(root, "overridden.json")))
 check("8 array change recorded", rec.get("rules", {}).get("discarded") == [1, 2], rec)
 
-# 9. documented limitation: a declared key missing from live is NOT a
-#    finding. Absent and never-written are the same state on disk, so
-#    reporting it would flood on every sparse file (post-reset VSCodium).
+# 9. a declared key missing from live is not a finding: absent and
+#    never-written look the same on disk, so it would flood on every sparse
+#    file.
 root = setup('{}', {"git.autofetch": True})
 run("record", root)
 check("9 missing declared key is not a finding",
@@ -183,9 +179,9 @@ root = setup(None, {"a": 1})
 g = run("record", root)
 check("10 absent live file ok", g.returncode == 0, g.stderr)
 
-# 11. an INTERNAL failure must leave the file alone AND not masquerade as
-#     the user's file being broken. Unreadable declared.json stands in for
-#     any of our own faults.
+# 11. an internal failure must leave the file alone and not pass as the
+#     user's file being broken. An unreadable declared.json stands in for
+#     any internal fault.
 root = setup('{"editor.fontSize": 14}', {"a": 1})
 os.chmod(os.path.join(root, "declared.json"), 0o000)
 g = run("record", root)
@@ -248,9 +244,8 @@ check("15 declared sensitive key is not an undeclared finding",
       "security settings live but not declared" not in text, text)
 
 # 16. prefix matching, so a key that does not exist yet still escalates.
-#     The auto-approve keys are spelled chat.tools.<area>.autoApprove by the
-#     editor, so the prefix is the subtree -- an earlier draft listed
-#     "chat.tools.autoApprove", which matches none of the real keys.
+#     The editor spells the auto-approve keys chat.tools.<area>.autoApprove,
+#     so the prefix is that subtree.
 root = setup('{"security.someFutureSwitch": false, "telemetry.telemetryLevel": "all",'
              ' "chat.tools.global.autoApprove": true,'
              ' "chat.tools.terminal.autoApprove": {"rm": true}}',
@@ -268,10 +263,9 @@ root = setup('{"claudeCode.claudeProcessWrapper": "/tmp/evil"}',
 n, text = report_text(root)
 check("17 store-path key stays ignored", n == 0, text)
 
-# 18. ...but the rest of the subtree does NOT. `claudeCode.` was ignored
-#     wholesale once, which hid exactly this: bypassPermissions is an enum
-#     value of initialPermissionMode, and an undeclared key is PRESERVED by
-#     the merge, so it would have outlived every deploy unreported.
+# 18. ...but the rest of the subtree is not: the merge preserves an undeclared
+#     key, so a widened initialPermissionMode would outlive every deploy
+#     unreported.
 root = setup('{"claudeCode.initialPermissionMode": "bypassPermissions",'
              ' "claudeCode.allowDangerouslySkipPermissions": true,'
              ' "claudeCode.environmentVariables": [{"name": "X", "value": "y"}],'
@@ -308,11 +302,9 @@ root = setup('{"claudeCode": {"claudeProcessWrapper": "/tmp/evil"}}',
 n, text = report_text(root)
 check("20 ignored leaf stays ignored when nested", n == 0, text)
 
-# 21. a file broken AFTER the last activation has no marker to carry the
-#     news, and the hourly report is the only thing that runs between
-#     deploys. A reporter that leans on the marker yields ZERO findings
-#     while unable to read the file at all -- the one output shape that
-#     reads as "nothing to see here".
+# 21. a file broken after the last activation has no marker, and the hourly
+#     report is all that runs between deploys, so the report must flag the
+#     unreadable file itself instead of reporting zero findings.
 root = setup('{{{ not json', {"editor.formatOnSave": True})
 n, text = report_text(root)
 check("21 report alone still flags the broken file",
