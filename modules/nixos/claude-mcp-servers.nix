@@ -44,24 +44,31 @@ in
         writablePathArgs = [ "/home/jonathan/.tasker-mcp/78796591/tasker-mcp.js" ];
         timeout = 600000;
       };
-      git_broker = served "git-broker" 600000;
-      agent_e2e_broker = served "agent-e2e-broker" 3900000;
-      jobs_broker = served "jobs-broker" 600000;
+      git_broker = {
+        command = "${pkgs.git-broker-mcp}/bin/git-broker-mcp";
+        timeout = 600000;
+      };
+      # Covers maxQueueSec + SETUP_BOUND_SEC + the longest run (agent-e2e-broker/server.mts).
+      agent_e2e_broker = {
+        command = "${pkgs.agent-e2e-broker-mcp}/bin/agent-e2e-broker-mcp";
+        timeout = 7260000;
+      };
+      jobs_broker = {
+        command = "${pkgs.jobs-broker-mcp}/bin/jobs-broker-mcp";
+        timeout = 600000;
+      };
       # The ARTL close-out review: git read in a bwrap jail, then the advisor
       # claude run, outside the Bash sandbox (claude-config PR 153).
       artl_broker = served "artl-broker" 2700000;
       # Opens long text (commands, message drafts) in Xed as an unsaved
-      # document. TypeScript run directly: needs node >= 22.18.
-      xed_draft = {
-        command = "${pkgs.nodejs_22}/bin/node";
-        args = [ "${runtime}/mcps/xed-draft/server.mts" ];
-      };
+      # document.
+      xed_draft.command = "${pkgs.xed-draft-mcp}/bin/xed-draft-mcp";
       # Flashes the Corne keyboard from a hex the session compiled in its
       # sandbox, which has no /dev/ttyACM*. Starts a hardened systemd user
       # unit and returns at once; the user presses reset on each half.
       flash_broker = {
-        command = "${pkgs.nodejs_22}/bin/node";
-        args = [ "${runtime}/mcps/flash-broker/server.mts" ];
+        command = "${pkgs.flash-broker-mcp}/bin/flash-broker-mcp";
+        timeout = 120000;
       };
     };
 

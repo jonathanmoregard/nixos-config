@@ -60,10 +60,12 @@
       url = "github:jonathanmoregard/research-agent/6bd53594e05b78a491964ec58fda6a692aba6eb6";
       flake = false;
     };
-    # github-mux's server.py and its PEP 723 lock. The served checkout keeps
-    # deploying the rest of claude-config; this rev only decides github-mux.
+    # The claude-config MCP servers built as one Nix package (overlays/
+    # source-mcp-servers.nix) from runtime/mcps/package-lock.json. The served
+    # checkout keeps deploying the rest of claude-config; this rev decides only
+    # the packaged servers. Same bump rule: edit the rev, then `nix flake lock`.
     claude-config-src = {
-      url = "github:jonathanmoregard/claude-config/df5692f750c4c1b1e4c44bf64800e02379bb3179";
+      url = "github:jonathanmoregard/claude-config/6c779002c62c0ddb05b7bbec31498816f8dc6603";
       flake = false;
     };
 
@@ -265,6 +267,7 @@
         claude-mcp-policy = import ./tests/claude-mcp-policy {
           pkgs = pkgsLinux;
           hostConfig = primaryConfig;
+          inherit claude-config-src;
         };
         feature-vm-ctl = import ./tests/feature-vm-ctl.nix { pkgs = pkgsLinux; };
         feature-vm-research-source =
@@ -453,6 +456,14 @@
           pkgs = pkgsLinux;
         };
         secret-redact = import ./tests/secret-redact.nix {
+          pkgs = pkgsLinux;
+        };
+        # Not a VM lane: the packaged agent-e2e-broker scrub finds its
+        # redaction client and keeps a harmless run file. Seconds.
+        agent-e2e-broker-scrub = import ./tests/agent-e2e-broker-scrub.nix {
+          pkgs = pkgsLinux;
+        };
+        mcp-wrappers-start = import ./tests/mcp-wrappers-start.nix {
           pkgs = pkgsLinux;
         };
         # Not a VM lane: the research-agent security sweep's verdict logic

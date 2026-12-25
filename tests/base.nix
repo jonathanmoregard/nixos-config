@@ -3981,6 +3981,20 @@ in
     )
     workstation.wait_until_succeeds("pgrep -u github-app -f bin/github-mcp-server", timeout=30)
     workstation.fail("pgrep -u jonathan -f bin/github-mcp-server")
+    # The registered `github` server (claude-mcp-servers.nix) is the packaged
+    # TS mux with the config it ships: it relays that wrapper's tools, with
+    # the config's exclusions applied.
+    mux_out = workstation.succeed(
+        "su - jonathan -c '(cat ${mcpToolsListJsonl}; sleep 10) | timeout 60 ${pkgs.github-mux}/bin/github-mux'"
+    )
+    mux_tools = [
+        tool["name"]
+        for line in mux_out.splitlines() if line.strip()
+        for msg in [_broker_json.loads(line)] if msg.get("id") == 2
+        for tool in msg["result"]["tools"]
+    ]
+    assert "list_pull_requests" in mux_tools, mux_out
+    assert "merge_pull_request" not in mux_tools, "excluded tool offered: " + str(mux_tools)
     # Only the policy flags cross the socket: one that would point the
     # key-holding server elsewhere is refused before it starts.
     _, refused_out = workstation.execute(
