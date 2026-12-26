@@ -69,4 +69,26 @@ in
       makeWrapper ${githubMuxVenv}/bin/python $out/bin/github-mux \
         --add-flags "${githubMuxDir}/server.py --config ${githubMuxDir}/config.json"
     '';
+
+  # The artl_verdict MCP server plus the hooks that witness it and post
+  # commit statuses (claude-config runtime/mcps/commit-status), built from its
+  # own package-lock.json. The install and its check: ./commit-status-mcp.sh.
+  commit-status-mcp =
+    let src = "${claude-config-src}/runtime/mcps/commit-status"; in
+    prev.buildNpmPackage {
+      pname = "commit-status-mcp";
+      inherit (lib.importJSON "${src}/package.json") version;
+      inherit src;
+      npmDeps = prev.importNpmLock { npmRoot = src; };
+      npmConfigHook = prev.importNpmLock.npmConfigHook;
+      nodejs = prev.nodejs_22;
+      dontNpmBuild = true;
+      nativeBuildInputs = [ prev.makeWrapper ];
+      CS_NODE = "${prev.nodejs_22}/bin/node";
+      CS_SCHEMA = "${claude-config-src}/runtime/skills/advice-refine-test-loop/verdict-schema.json";
+      CS_TOOL_PATH = lib.makeBinPath [ prev.bubblewrap prev.git ];
+      installPhase = "runHook preInstall; source ${./commit-status-mcp.sh}; install_commit_status; runHook postInstall";
+      doInstallCheck = true;
+      installCheckPhase = "runHook preInstallCheck; source ${./commit-status-mcp.sh}; check_commit_status; runHook postInstallCheck";
+    };
 }
