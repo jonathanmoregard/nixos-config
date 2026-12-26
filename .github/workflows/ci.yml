@@ -163,6 +163,8 @@ jobs:
         run: nix build .#checks.x86_64-linux.github-app-mint -L
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.github-app-mcp -L
+      - if: needs.preflight.outputs.risk != 'TRIVIAL'
+        run: nix build .#checks.x86_64-linux.wait-for-github -L
       # cache-publisher gate contracts (tests/cache-publisher/test_publisher.py
       # via the cache-publisher-unit runCommand): the visibility, lock-audit,
       # derivation-provenance and queue-transition decisions that keep a
