@@ -3967,13 +3967,19 @@ in
         "journalctl --user -u gh-token.service -n 20 --no-pager'"
     )
     assert workstation.succeed(f"cat {host_token}").strip() == "ghs_vm_456"
-    # A failed mint must not hold back or fail the ingest, whose other sources
-    # are local. The old token is still there for its ExecStart to find.
-    workstation.succeed(user_systemctl + " reset-failed gh-token.service'")
-    workstation.succeed(user_systemctl + " start aggregator-ingest.service'", timeout=60)
-    assert workstation.succeed(
-        user_systemctl + " show -P Result gh-token.service'"
-    ).strip() == "exit-code", "the ingest start did not try to mint"
+    # A failed mint is retried, and must not fail the ingest, whose other
+    # sources are local. Started during the 30 s retry delay, it does not sit the
+    # delay out: systemd retries at once. The old token is still there for its
+    # ExecStart to find.
+    def gh_token_property(name):
+        return workstation.succeed(
+            user_systemctl + f" show -P {name} gh-token.service'"
+        ).strip()
+    assert gh_token_property("SubState") == "auto-restart", "no retry is scheduled"
+    failed_mint = gh_token_property("InvocationID")
+    workstation.succeed(user_systemctl + " start aggregator-ingest.service'", timeout=20)
+    assert gh_token_property("InvocationID") != failed_mint, "the ingest did not wait for a mint"
+    workstation.succeed(user_systemctl + " stop gh-token.service'")
     workstation.succeed(f"rm {ingest_dropin}")
     workstation.succeed(user_systemctl + " daemon-reload'")
     workstation.succeed("systemctl start github-app-token.socket")

@@ -36,6 +36,11 @@ in
       Type = "oneshot";
       ExecStartPre = "${waitForGithub}/bin/wait-for-github"
         + " ${osConfig.services.githubAppBroker.apiUrl} 120";
+      # Uncapped on purpose: a lasting failure keeps retrying every 5 min.
+      Restart = "on-failure";
+      RestartSec = "30s";
+      RestartSteps = 3;
+      RestartMaxDelaySec = "5min";
       ExecStart = "${mintGhToken}/bin/mint-gh-token %h/.config/github-app/config"
         + " %h/.cache/gh-tokens ${brokerSockets.token}";
       Nice = 5;
@@ -56,16 +61,14 @@ in
   };
 
   systemd.user.timers.gh-token = lib.mkIf brokerOnHost {
-    Unit.Description = "Rotate GitHub App tokens every 5 minutes";
+    Unit.Description = "Rotate GitHub App tokens every 20 minutes";
     Timer = {
       OnBootSec = "1min";
       # Realtime, not monotonic: the monotonic clock stops in suspend, so after
       # a night asleep the 60-minute host token would stay expired and the
       # fail-closed gh wrapper would refuse every call. An elapse missed in
       # suspend fires on resume.
-      # The next tick is the retry. Restart= would loop on one entry that always
-      # fails, and hold every aggregator-ingest start until its next attempt.
-      OnCalendar = "*:0/5";
+      OnCalendar = "*:0/20";
       # No Persistent: OnBootSec covers boot.
     };
     Install.WantedBy = [ "timers.target" ];
