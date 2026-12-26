@@ -1,9 +1,7 @@
 { ... }:
 {
-  # gnome-keyring + login-PAM wiring. Owns the /etc/pam.d/login lines
-  # that vm-keyring asserts on. The lightdm-PAM extension lives in
-  # modules/nixos/desktop.nix because it's display-manager-coupled —
-  # this profile is safe to import without lightdm.
+  # Safe to import without lightdm: the lightdm PAM part lives in
+  # modules/nixos/desktop.nix. vm-keyring asserts the /etc/pam.d/login lines.
   services.gnome.gnome-keyring.enable = true;
   security.pam.services.login.enableGnomeKeyring = true;
 }

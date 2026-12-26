@@ -1,14 +1,7 @@
 #!/usr/bin/env bash
-# scripts/mount-nix-loop.sh — mount /nix on a /mnt-backed loopback file.
-#
-# GitHub-hosted ubuntu runners: / has ~14GB free, /mnt has ~70GB. The
-# dellan closure is ~8-12GB. Redirecting /nix onto a /mnt-backed loop
-# device gives nix room without scrubbing /usr/share/dotnet etc —
-# jlumbroso/free-disk-space took ~2.5min per job; this is ~5s.
-#
-# MUST run BEFORE determinate-nix-action (or any nix install).
-#
-# Idempotent: returns early if /nix is already a mountpoint.
+# Mounts /nix on a sparse loopback file on /mnt: hosted ubuntu runners have far
+# more room on /mnt than on /, and this takes seconds where freeing space on /
+# takes minutes. Must run before any nix install.
 
 set -euo pipefail
 
@@ -17,51 +10,25 @@ if mountpoint -q /nix 2>/dev/null; then
   exit 0
 fi
 
-# Sparse file via truncate, not fallocate: `fallocate -l 60G` reserves the
-# whole image upfront and cold-ENOSPCs at job start on images with a smaller
-# /mnt. truncate materialises only metadata and grows as paths are written.
+# Sparse via truncate: fallocate reserves the whole image up front and fails at
+# once on runners with a smaller /mnt.
 #
-# Two failure modes bound the size, from opposite directions:
-#
-#   Too small — a flat 60G was the binding limit, not the disk. On PR #407
-#   (voquill joins the host closure, so CI compiles a Tauri app plus
-#   whisper.cpp twice) the image grew to its full 60G and 288 `No space left
-#   on device` lines killed `build tuxedo toplevel` and four VM lanes, while
-#   the runner still had 29G free. Spending idle headroom costs nothing,
-#   because the file is sparse.
-#
-#   Over-committed — some runner image rollouts collapse /mnt onto /dev/root.
-#   There an image larger than its own backing filesystem does not ENOSPC
-#   inside the loopback; it exhausts ROOT. The first casualty is the runner's
-#   own worker process writing _diag: it dies without logging, so the build
-#   step's retry loop never reaches attempt 2 and even the `always()` disk
-#   report never runs. The job then reports a failure with no error message
-#   anywhere in it.
-#
-# So size from free space, and apply the historical 60G floor only where
-# over-committing stays contained — a real /mnt disk, where overrunning the
-# image gives ENOSPC inside the loopback and nix reports it like any other
-# build failure. On the collapsed shape the image never exceeds what the
-# filesystem can spare.
-# The reserve differs by shape. On a real /mnt disk only the build temp dirs
-# share the filesystem — ci.yml sets TMPDIR=/mnt/tmp and /tmp is bind-mounted
-# onto /mnt, so an unreserved cap would just move the ENOSPC into cargo's and
-# cmake's scratch space. On the collapsed shape the runner's own agent and its
-# _diag writes live there too, so hold back more.
+# Sized from free space. On a separate /mnt disk an oversized image only ENOSPCs
+# inside the loopback, so BASELINE_K is a floor there. Where /mnt shares the root
+# filesystem it would exhaust root and kill the runner's worker without a log, so
+# the image stays within what the filesystem can spare. The reserves leave room
+# for the build temp dirs on /mnt, and on the shared shape for the runner's _diag.
 RESERVE_SEPARATE_K=$((10 * 1024 * 1024))
 RESERVE_COLLAPSED_K=$((12 * 1024 * 1024))
-BASELINE_K=$((60 * 1024 * 1024))  # the historical cap, kept as a minimum
-ADVISORY_K=$((20 * 1024 * 1024))  # warn below this, but do not refuse: a capped
-                                  # image can only ENOSPC inside the loopback,
-                                  # so trying and failing legibly beats refusing
-                                  # a build that would have fitted
+BASELINE_K=$((60 * 1024 * 1024))  # floor on a separate /mnt disk
+ADVISORY_K=$((20 * 1024 * 1024))  # warn, not refuse: a capped image only ENOSPCs inside
+                                  # the loopback, so a failing build stays legible
 
 sudo mkdir -p /mnt
 
-# Classify with the same tool that measures, and treat an unreadable answer as
-# collapsed: "separate" is the guess that over-commits. `stat -c %d` is not
-# usable here — btrfs subvolumes report distinct st_dev on one filesystem, and
-# a failed stat compares unequal, both of which read as "separate".
+# Classify with df, the tool that measures. Unreadable counts as collapsed,
+# since "separate" is the guess that over-commits. Not `stat -c %d`: btrfs
+# subvolumes and a failed stat both read as separate.
 mnt_src=$(df --output=source /mnt 2>/dev/null | tail -1 | tr -d ' ' || true)
 root_src=$(df --output=source / 2>/dev/null | tail -1 | tr -d ' ' || true)
 if [ -n "$mnt_src" ] && [ -n "$root_src" ] && [ "$mnt_src" != "$root_src" ]; then
@@ -108,21 +75,11 @@ sudo truncate -s "${size_k}K" /mnt/nix.img
 sudo mkfs.ext4 -F -E lazy_itable_init=1,lazy_journal_init=1 /mnt/nix.img
 sudo mkdir -p /nix
 sudo mount -o loop,noatime /mnt/nix.img /nix
-# Drop the ext4 lost+found that mke2fs auto-creates. It's root-owned
-# mode 700, useless on an ephemeral loopback, and breaks tar runs that
-# walk /nix as a non-root user — cache-nix-action's save step is the
-# canonical victim ('Cannot open: Permission denied' → tar exits 2 →
-# 'Could not save the new cache' → /nix/store never persists between
-# runs). Removing the dir is cleaner than chmod-ing it readable.
-#
-# If rmdir fails (a future runner image pre-populates the dir, or
-# mke2fs starts respecting -T no-lost+found), surface the failure
-# loudly so the cache regression is grep-able in CI logs. Don't fail
-# the step — the breakage is a perf bug, not a correctness one — but
-# the warning shows up in the GitHub UI annotation list.
+# mke2fs's root-only lost+found makes a non-root tar of /nix fail, so
+# cache-nix-action never saves the store. A failed rmdir warns but does not
+# fail the step: a lost cache costs time, not correctness.
 if ! sudo rmdir /nix/lost+found 2>/dev/null; then
-  # GHA workflow-command parser only reads STDOUT for ::warning::
-  # annotations. Stderr would be logged but not annotate the run.
+  # Workflow-command annotations are read from stdout only.
   echo "::warning::could not rmdir /nix/lost+found; cache-nix-action tar may fail"
   sudo ls -la /nix/lost+found >&2 || true
 fi

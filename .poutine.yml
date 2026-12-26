@@ -1,7 +1,5 @@
 # poutine config for scripts/security-static.sh (nix run .#security-static).
 skip:
-  # Every action in .github/workflows is pinned to a full commit SHA and
-  # zizmor's unpinned-uses audit enforces that. "Unverified creator" only
-  # says the publisher lacks a GitHub Marketplace badge (cachix,
-  # nix-community, DeterminateSystems), which is not a finding here.
+  # Every action is pinned to a commit SHA, which zizmor enforces; "unverified
+  # creator" only means the publisher has no Marketplace badge.
   - rule: github_action_from_unverified_creator_used

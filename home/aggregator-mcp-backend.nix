@@ -1,25 +1,10 @@
-# One model-owning aggregator MCP server for every local Claude/Codex pane.
+# One shared aggregator MCP backend for every local Claude/Codex pane.
 { pkgs, ... }:
 let
   prepareToken = pkgs.writeShellApplication {
     name = "aggregator-mcp-prepare-token";
     runtimeInputs = [ pkgs.coreutils ];
-    text = ''
-      set -euo pipefail
-      token_file="$RUNTIME_DIRECTORY/token"
-      if [ -s "$token_file" ]; then
-        chmod 0600 "$token_file"
-        exit 0
-      fi
-
-      umask 077
-      token_tmp=$(mktemp "$RUNTIME_DIRECTORY/.token.XXXXXX")
-      trap 'rm -f "$token_tmp"' EXIT
-      head -c 32 /dev/urandom | base64 > "$token_tmp"
-      chmod 0600 "$token_tmp"
-      mv -f "$token_tmp" "$token_file"
-      trap - EXIT
-    '';
+    text = builtins.readFile ./aggregator-mcp-prepare-token.sh;
   };
 in
 {
@@ -49,12 +34,10 @@ in
       Restart = "on-failure";
       RestartSec = "5s";
 
-      # Query backend is restartable and owns no ingest claim, so a hard kill
-      # cannot poison a row. It answers from SQLite FTS5 alone and loads no
-      # model, so its footprint is the Python process plus whatever cache.db
-      # pages it has mapped (reclaimable, but counted against the cgroup).
-      # Observed peak with the current build: ~230 MiB; 1G throttles and 2G
-      # kills only a runaway, several times above that.
+      # Restartable and owns no ingest claim, so a hard kill cannot poison a
+      # row. It loads no model: its footprint is the process plus mapped
+      # cache.db pages, which count against the cgroup. Peak is about 230 MiB;
+      # the limits stop only a runaway.
       MemoryAccounting = true;
       MemoryHigh = "1G";
       MemoryMax = "2G";

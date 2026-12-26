@@ -17,8 +17,8 @@
 #
 # Weekly cadence + a 30-day threshold means the bump PR appears with ~23
 # days of slack even in the worst case (expiry crosses the threshold right
-# after a run). That is deliberate headroom: unlike the Beeper bump, this
-# PR rewrites the *entire* nixpkgs pin, so it runs the full CI matrix and
+# after a run). That is deliberate headroom: this PR rewrites the
+# *entire* nixpkgs pin, so it runs the full CI matrix and
 # waits for a human merge click. It does NOT enable auto-merge.
 #
 # If nixpkgs has no fresher Signal than what we already have, the job
@@ -28,16 +28,14 @@
 # expired. Silence at that point would mean the one job that exists to
 # notice a broken Signal goes green while Signal is broken.
 #
-# Same close+reopen trick as update-beeper.yml: PRs opened with the
+# The PR is closed and reopened after opening: PRs opened with the
 # workflow-default GITHUB_TOKEN don't fire `pull_request` events on the
 # initial open, and ci.yml subscribes to `reopened`.
 name: update-signal
 
 on:
   schedule:
-    # 05:23 UTC Mondays. Off-the-hour to dodge the cron stampede on :00,
-    # and a different slot from update-beeper.yml (06:17) so the two
-    # bumpers don't contend for runners.
+    # 05:23 UTC Mondays. Off-the-hour to dodge the cron stampede on :00.
     - cron: '23 5 * * 1'
   workflow_dispatch:
     inputs:

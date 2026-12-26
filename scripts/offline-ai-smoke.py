@@ -1,20 +1,15 @@
 #!/usr/bin/env python3
 """Weekly smoke test for the offline-ai model.
 
-Loads the model through the real `offline-ai` CLI, asks one trivial question, records
-the verdict in a state file, and shouts only when it fails. Why: the model is an
-emergency tool that is loaded a few times a month, and a model that no longer loads
-is otherwise discovered exactly when the network is gone.
+Loads the model through the real `offline-ai` CLI, asks one trivial question,
+records the verdict in a state file, and notifies only on failure, so that a
+model that no longer loads is not first discovered when the network is gone.
 
-Driven by the offline-ai-smoke user timer: a nightly opportunity, a weekly cadence
-(nothing runs while the last pass is younger than INTERVAL_DAYS). A night is skipped
-outside the night window (a timer that elapsed during suspend fires at resume, which
-would otherwise be mid-day), on battery, while another model's unit is up (the
-operator's session: the CLI would switch away from it), while the user is active,
-or while a nix build holds nix-memory-run; a skip never hides the last verdict.
+The user timer fires nightly; nothing runs while the last pass is younger than
+INTERVAL_DAYS. The night window keeps a timer that elapsed during suspend from
+running at a mid-day resume.
 
-Every program used is found on PATH (offline-ai, systemctl, xprintidle, notify-send,
-nix-memory-run, timeout) so tests/offline-ai-smoke.nix can stand in fakes.
+Every program is found on PATH so tests/offline-ai-smoke.nix can stand in fakes.
 
 Exit status: 0 for ok / skipped / not due, 1 for fail, 128+signal when aborted.
 """
@@ -48,8 +43,8 @@ UNIT = os.environ.get("OFFLINE_AI_UNIT", "offline-ai-llm.service")
 # Every model unit the module declares. The CLI loads the default model, which
 # stops any other model that is up: while another is, the night is skipped.
 MODEL_UNITS = os.environ.get("OFFLINE_AI_MODEL_UNITS", UNIT).split()
-# Plain words on purpose: nothing here matches the CLI's SAFETY regex, so the
-# citation gate never adds a turn to the smoke.
+# Nothing here matches the CLI's SAFETY regex, so the citation gate never adds a
+# turn to the smoke.
 PROMPT = os.environ.get("OFFLINE_AI_SMOKE_PROMPT",
                         "Automated check of the local assistant. Reply with exactly one word: PONG")
 EXPECT = re.compile(r"\bPONG\b", re.IGNORECASE)
@@ -123,7 +118,7 @@ def idle_seconds():
 
 
 def unit_active():
-    """Whether the model unit is running before we touch anything: True, False, or
+    """Whether the model unit was running before the attempt: True, False, or
     None when systemd could not be asked (then the model is never brought down)."""
     try:
         out = subprocess.run(["systemctl", "--user", "is-active", "--", UNIT],
@@ -156,8 +151,8 @@ def other_model_in_use():
 
 
 def notify(summary, body):
-    """Desktop toast. A toast that cannot be sent must not hide the verdict, which is
-    already in the state file and the journal; so the failure is logged, not fatal."""
+    """Desktop toast. A failure to send is logged, not fatal: the verdict is
+    already in the state file and the journal."""
     try:
         subprocess.run(["notify-send", "-u", "critical", "-a", "offline-ai", summary, body],
                        timeout=15, check=False)
@@ -216,8 +211,8 @@ def attempt(state):
              "model_ready_s": float(ready[1]) if ready else None}
 
     # A CLI that exited by itself already left offline mode; one killed past the
-    # grace period did not. Never touch a model the user had up before us, nor one
-    # we could not tell about.
+    # grace period did not. A model that was up before the run, or whose state is
+    # unknown, is never touched.
     cleanup = None
     if run.returncode != 0 and was_up is False:
         log("bringing the model down after a failed run")

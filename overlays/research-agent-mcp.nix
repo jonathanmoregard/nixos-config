@@ -1,73 +1,32 @@
 { pkgs, venv, src }:
-# research-agent-mcp wrapper.
+# research-agent-mcp: the wrapper Claude Code spawns as a stdio MCP server;
+# ~/.claude.json and the managed MCP policy name it by store path
+# (modules/nixos/claude-mcp-servers.nix). The injection-scanner honeypot needs
+# ANTHROPIC_API_KEY and OPENAI_API_KEY at startup, or its smoke fails closed
+# and the server exits; the in-VM agent needs a Claude Code OAuth token.
 #
-# Claude Code spawns `research-agent-mcp` as a stdio MCP subprocess
-# (configured in ~/.claude.json). The MCP server has two key dependencies
-# at startup:
-#
-#  1. The injection-scanner L3 honeypot calls Anthropic + OpenAI on every
-#     scan. Without ANTHROPIC_API_KEY / OPENAI_API_KEY in the spawn env,
-#     smoke fails closed and the server exits before binding stdio.
-#  2. The research agent itself (inside the dev container) needs EXA +
-#     TAVILY for search providers and a Claude Code OAuth token to drive
-#     the headless `claude` CLI. Without these, `research()` calls fail
-#     at the first tool invocation with `<provider>-api-key not in keyring`.
-#
-# The MCP server's secret loader prefers env vars before falling back to
-# the GNOME keyring (see `_SECRET_ENV` in mcp_server/server.py). On NixOS
-# the keyring isn't the source of truth — agenix is — so we always
-# populate via env to keep behaviour fully declarative.
-#
-# Claude Code's `env` block in ~/.claude.json takes literal values, not
-# file paths. The shell wrapper deliberately never reads the secrets: it
-# execs the packaged environment's Python on a generated bootstrap with only
-# non-secret configuration. The bootstrap first makes the final Python process
-# non-dumpable, then reads the agenix files and runs the server module in
-# process. This ordering keeps the twelve values out of the shell
-# environment and blocks same-UID reads through /proc before a value is
-# present in memory. The bootstrap also strips them from Python subprocess
-# environments, because execve would otherwise reset dumpability in each
-# child and recreate the leak there.
-#
-# Post-microvm migration: the SSH transport reads `RESEARCH_SSH_KEY`
-# (default: agenix-decrypted host-to-VM private key path). The MCP
-# server's `_ssh_settings()` reads it lazily at call time so we just
-# export it here.
-#
-# ~/.claude.json and the managed MCP policy name this wrapper by its store
-# path (modules/nixos/claude-mcp-servers.nix), not by a PATH lookup.
+# The shell wrapper never reads a secret. It execs a Python bootstrap that makes
+# itself non-dumpable, loads the agenix files into env (which the server's
+# loader prefers over the keyring), runs the server in process, and strips the
+# secrets from the env of subprocess.Popen children.
 let
-  # Lakera Guard tuned-policy pointer, single-sourced in home/lakera.nix.
   lakera = import ../home/lakera.nix;
-  # Model Armor endpoint ids, single-sourced in home/model-armor.nix.
   modelArmor = import ../home/model-armor.nix;
 
-  # Raw-value agenix files: each contains only the value, with no `NAME=`
-  # prefix. Keep the environment-name -> decrypt-path relationship here so
-  # the generated bootstrap and wrapper cannot drift apart.
+  # Raw-value agenix files (no `NAME=` prefix), mapped here so the bootstrap and
+  # the wrapper cannot drift apart.
   secretPaths = {
     ANTHROPIC_API_KEY = "/run/agenix/anthropic-api-key";
     OPENAI_API_KEY = "/run/agenix/openai-api-key";
-    # injection-scanner L2 (Lakera Guard) is fail-closed — without this the
-    # scanner rejects every report. This must be a real key.
+    # injection-scanner L2 (Lakera Guard) fails closed: without a real key the
+    # scanner rejects every report.
     LAKERA_API_KEY = "/run/agenix/lakera-api-key";
+    # Host-side Exa fast path (depth=fast) only; the in-VM search goes
+    # through research-broker, which reads its own copy.
     EXA_API_KEY = "/run/agenix/exa-api-key";
-    TAVILY_API_KEY = "/run/agenix/tavily-api-key";
     CLAUDE_CODE_OAUTH_TOKEN = "/run/agenix/claude-token";
-
-    # EUIPO OAuth2 client_credentials for the trademark_shim. Both files
-    # start empty until the developer-portal subscription is approved. The
-    # shim treats an empty value as unset and errors only when called, so an
-    # empty but readable file is valid configuration.
-    EUIPO_CLIENT_ID = "/run/agenix/euipo-client-id";
-    EUIPO_CLIENT_SECRET = "/run/agenix/euipo-client-secret";
-
-    # eBay + Tradera use the same placeholder model: empty until developer
-    # keys are filled in, with an empty value meaning "not configured".
-    EBAY_CLIENT_ID = "/run/agenix/ebay-client-id";
-    EBAY_CLIENT_SECRET = "/run/agenix/ebay-client-secret";
-    TRADERA_APP_ID = "/run/agenix/tradera-app-id";
-    TRADERA_APP_KEY = "/run/agenix/tradera-app-key";
+    # Tavily, EUIPO, eBay and Tradera keys are root-only and read by
+    # research-broker alone (LoadCredential); reading them here would fail.
   };
 
   researchAgentMcpBootstrap = pkgs.writeText "research-agent-mcp-bootstrap.py" ''
@@ -105,9 +64,8 @@ let
         return result
 
 
-    # Same-UID processes may normally read /proc/<pid>/environ. Disable that
-    # access before loading any secret. This must happen in the final Python
-    # process because execve resets PR_SET_DUMPABLE to 1 for a normal binary.
+    # Same-UID processes can read /proc/<pid>/environ. Disable that before
+    # loading any secret, in the final process: execve resets PR_SET_DUMPABLE.
     set_result = prctl(PR_SET_DUMPABLE, 0, "PR_SET_DUMPABLE")
     if set_result != 0:
         print(
@@ -130,9 +88,8 @@ let
     secrets = {}
     for name, path in secret_paths.items():
         try:
-            # Command substitution removed every trailing newline in the old
-            # shell wrapper. Preserve that behavior, including accepting a
-            # deliberately empty placeholder as a configured empty value.
+            # Strip trailing newlines as shell command substitution does; an
+            # empty placeholder counts as a configured empty value.
             secrets[name] = os.fsdecode(Path(path).read_bytes()).rstrip("\n")
         except OSError as error:
             print(
@@ -145,19 +102,16 @@ let
     os.environ.update(secrets)
     secrets.clear()
 
-    # execve resets dumpability, so a subprocess that inherited os.environ
-    # would recreate the same /proc leak in (for example) the server's git and
-    # ssh children. Make Python's subprocess boundary copy the requested
-    # environment and remove only these twelve secret variables. The server
-    # already sends agent-side credentials to ssh over stdin, not its env.
+    # execve resets dumpability, so a child inheriting os.environ (the server's
+    # git and ssh) would recreate the /proc leak. Popen gets the requested env
+    # minus these secrets; agent-side credentials go to ssh over stdin.
     original_popen = subprocess.Popen
 
 
     class SecretStrippingPopen(original_popen):
         def __init__(self, *args, **kwargs):
-            # `env` is Popen's eleventh positional parameter. Support both
-            # spellings so a future caller cannot bypass the boundary merely
-            # by passing an otherwise equivalent positional argument.
+            # `env` is Popen's eleventh positional parameter; handle both
+            # spellings so a positional caller cannot bypass the boundary.
             env_position = 10
             requested_env = (
                 args[env_position]
@@ -190,54 +144,12 @@ in
       # tesseract: the post-run artifact gate OCRs browser screenshots
       # (mcp_server/artifact_gate.py) before they reach reports/.
       runtimeInputs = [ pkgs.tesseract ];
-      text = ''
-        # Lakera Guard tuned-policy project (not a secret — see
-        # home/lakera.nix). injection_scanner/lakera.py sends
-        # payload["project_id"] when this is set, selecting the tuned
-        # L3 project policy instead of the account default.
-        export LAKERA_PROJECT_ID=${lakera.lakeraProjectId}
-
-        # Model Armor, the second L2 vendor (see home/model-armor.nix).
-        # Path only: modelarmor.py reads the service-account key itself.
-        export MODEL_ARMOR_CREDENTIALS_FILE=/run/agenix/model-armor-sa-key
-        export MODEL_ARMOR_PROJECT=${modelArmor.project}
-        export MODEL_ARMOR_LOCATION=${modelArmor.location}
-        export MODEL_ARMOR_TEMPLATE=${modelArmor.template}
-
-        # Host-to-VM SSH private key. The mcp_server reads this lazily
-        # in _ssh_settings(); we only need to point it at the agenix
-        # decrypt path. Override-friendly: a caller exporting
-        # RESEARCH_SSH_KEY before us wins.
-        export RESEARCH_SSH_KEY="''${RESEARCH_SSH_KEY:-/run/agenix/research-agent-host-key}"
-
-        # injection-scanner L2 posts to Lakera Guard with stdlib urllib,
-        # which verifies TLS against Python's default CA paths. The
-        # uv-managed CPython finds no CA bundle on NixOS (no cafile;
-        # the /etc/ssl/certs capath fallback needs hash-named symlinks
-        # NixOS doesn't provide), so cert verify fails and the
-        # fail-closed boot smoke rejects with lakera_unavailable:URLError
-        # — server exits 2 before binding stdio. Point stdlib SSL at the
-        # system bundle. The Anthropic/OpenAI SDKs bundle certifi and
-        # never hit this, which is why only the urllib call breaks.
-        export SSL_CERT_FILE="''${SSL_CERT_FILE:-/etc/ssl/certs/ca-bundle.crt}"
-
-        # Liveness heartbeat the microvm watchdog reads to tell "busy" from
-        # "dead". While a research call is dialing the VM the MCP touches
-        # this file; the watchdog (research-agent-microvm-healthcheck.nix)
-        # treats a fresh heartbeat as "busy, don't restart", so it no longer
-        # kills a legitimately-running agent (2026-07-30: 93 mid-run
-        # restarts in 2 days). The /run/research-agent dir is created
-        # jonathan-owned by a tmpfiles rule in the healthcheck module;
-        # writer (here) and reader (watchdog) agree on this exact path.
-        export RESEARCH_ACTIVITY_FILE="''${RESEARCH_ACTIVITY_FILE:-/run/research-agent/active}"
-
-        # The server defaults reports/ to its own source tree, which is now
-        # the read-only store; keep writing where the checkout run did.
-        export RESEARCH_REPORTS_DIR="''${RESEARCH_REPORTS_DIR:-$HOME/Repos/research-agent/reports}"
-
-        # The bootstrap is the final process. It disables dumpability before
-        # reading agenix, then runs mcp_server.server in-process; this shell
-        # never receives a secret value.
-        exec ${venv}/bin/python3 ${researchAgentMcpBootstrap} "$@"
-      '';
+      text = import ../lib/script.nix ./research-agent-mcp.sh {
+        lakeraProjectId = lakera.lakeraProjectId;
+        project = modelArmor.project;
+        location = modelArmor.location;
+        template = modelArmor.template;
+        venv = venv;
+        researchAgentMcpBootstrap = researchAgentMcpBootstrap;
+      };
     }

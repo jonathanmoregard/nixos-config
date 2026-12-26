@@ -1,7 +1,7 @@
 # The MCP servers Claude Code may start on this host, with their final argv.
 # claude-mcp-policy.nix turns this into the managed allowlist and the list
 # claude-mcp-import.nix mirrors into ~/.claude.json.
-{ pkgs, ... }:
+{ config, lib, pkgs, ... }:
 let
   python3 = "/run/current-system/sw/bin/python3";
   runtime = "/var/lib/claude-runtime/checkout/runtime";
@@ -30,28 +30,50 @@ in
         timeout = 600000;
       };
       reddit.command = "${pkgs.mcp-server-reddit}/bin/mcp-server-reddit";
-      gdocs-review = {
-        command = "${pkgs.gdocs-review-mcp}/bin/gdocs-review-mcp";
-        env.WORKSPACE_MCP_CREDENTIALS_DIR = "/home/jonathan/.google_workspace_mcp/credentials";
+      # Direct, not the claude.ai connector: OAuth once via /mcp.
+      ticktick = {
+        type = "http";
+        url = "https://mcp.ticktick.com";
+      };
+      # Tasker's bridge to the phone. The script stays in $HOME because the
+      # phone rewrites it on Tasker updates and its pairing key sits beside it.
+      tasker = {
+        command = "${pkgs.nodejs_22}/bin/node";
+        args = [ "/home/jonathan/.tasker-mcp/78796591/tasker-mcp.js" "serve" ];
+        literalArgs = [ "serve" ];
+        writablePathArgs = [ "/home/jonathan/.tasker-mcp/78796591/tasker-mcp.js" ];
+        timeout = 600000;
       };
       git_broker = served "git-broker" 600000;
-      klaffat-app-runner = served "klaffat-app-runner" 1900000;
       agent_e2e_broker = served "agent-e2e-broker" 3900000;
       jobs_broker = served "jobs-broker" 600000;
+      # The ARTL close-out review: git read in a bwrap jail, then the advisor
+      # claude run, outside the Bash sandbox (claude-config PR 153).
+      artl_broker = served "artl-broker" 2700000;
+      # Opens long text (commands, message drafts) in Xed as an unsaved
+      # document. TypeScript run directly: needs node >= 22.18.
+      xed_draft = {
+        command = "${pkgs.nodejs_22}/bin/node";
+        args = [ "${runtime}/mcps/xed-draft/server.mts" ];
+      };
+      # Flashes the Corne keyboard from a hex the session compiled in its
+      # sandbox, which has no /dev/ttyACM*. Starts a hardened systemd user
+      # unit and returns at once; the user presses reset on each half.
+      flash_broker = {
+        command = "${pkgs.nodejs_22}/bin/node";
+        args = [ "${runtime}/mcps/flash-broker/server.mts" ];
+      };
     };
 
     extraAllowedCommands = [
       [ python3 "${runtime}/scripts/dev-mcp/dispatch.py" ]
     ];
 
+    # Anthropic's own endpoint, allowed in case a built-in server (e.g.
+    # claude-artifacts) is served from it. Third-party connectors are registered
+    # above as plain http servers.
     connectorUrls = [
       "https://api.anthropic.com/v1/pages/mcp"
-      "https://mcp.airtable.com/mcp"
-      "https://mcp.ticktick.com"
-      "https://mcp.calendly.com"
-      "https://drivemcp.googleapis.com/mcp/v1"
-      "https://calendarmcp.googleapis.com/mcp/v1"
-      "https://gmailmcp.googleapis.com/mcp/v1"
     ];
   };
 }

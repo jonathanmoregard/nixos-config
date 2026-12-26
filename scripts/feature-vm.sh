@@ -166,9 +166,8 @@ prepare() {
   local flake
   flake="$(resolve_flake)"
 
-  # Export the actual research-agent checkout selected for this smoke. The
-  # default mirrors production; cross-repo feature work can point at its
-  # exact worktree without rebuilding or editing feature-vm.nix.
+  # The research-agent checkout to share; cross-repo work can point this at its
+  # own worktree without editing feature-vm.nix.
   local research="${RESEARCH_AGENT_WORKTREE:-$HOME/Repos/research-agent}"
   case "$research" in
     /*) ;;
@@ -190,8 +189,7 @@ prepare() {
 
   mkdir -p "$state_dir"
   chmod 0700 "$state_dir"
-  # Earlier launcher versions staged a copy of ~/.ssh/id_ed25519 here for
-  # the VM. Nothing reads it any more; do not leave it lying around.
+  # Remove a stale staged copy of ~/.ssh/id_ed25519; nothing reads it.
   rm -rf "$legacy_key_dir"
   rmdir "$state_dir/empty" 2>/dev/null || true
 

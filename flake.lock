@@ -50,17 +50,17 @@
     "aggregator-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1791873164,
-        "narHash": "sha256-RagG01+ZEk4TB3IwTq0Y3ur5YW+0+gzLVwSSKOvFZYs=",
+        "lastModified": 1796409788,
+        "narHash": "sha256-Tq1dksxEEiMPS+Adbgsk005xdvWxs9FRQYafGUE79Y0=",
         "owner": "jonathanmoregard",
         "repo": "aggregator",
-        "rev": "990afd7b593f8aae7e719c7e0b5458da6874f935",
+        "rev": "71ac7421bc9f116750f7315ee4bf04234211d231",
         "type": "github"
       },
       "original": {
         "owner": "jonathanmoregard",
         "repo": "aggregator",
-        "rev": "990afd7b593f8aae7e719c7e0b5458da6874f935",
+        "rev": "71ac7421bc9f116750f7315ee4bf04234211d231",
         "type": "github"
       }
     },
@@ -89,11 +89,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1786244485,
-        "narHash": "sha256-dz4gVdnx5X6B2UCIphmHIczyxBqLgCHMQE106HxJfrc=",
+        "lastModified": 1797819393,
+        "narHash": "sha256-Mp1rrRm4xCvnsqT4k3NRGvwpnlLmbN4JRnc3Fz0FaQI=",
         "owner": "aaddrick",
         "repo": "claude-desktop-debian",
-        "rev": "13a7e14c3a8f4a71ec2262abd7d59f8b45999087",
+        "rev": "941940a596fbb9df1c0f479d02558269d8be3427",
         "type": "github"
       },
       "original": {
@@ -206,11 +206,11 @@
         "nixpkgs-lib": "nixpkgs-lib"
       },
       "locked": {
-        "lastModified": 1785627969,
-        "narHash": "sha256-4dtXQk/NMePegK/nWp5NSeuZKLATItOq61lpEvmXqGw=",
+        "lastModified": 1796169493,
+        "narHash": "sha256-Ljl9I/IJyDOIfWQtXod8f81JnDgc4HoveQrobekrtX4=",
         "owner": "hercules-ci",
         "repo": "flake-parts",
-        "rev": "427bf4bd9435fdf21321c8cc628c24efc14c0f7a",
+        "rev": "63bf28d1422cb81de4e64a29cb4c7b92ca5d97fc",
         "type": "github"
       },
       "original": {
@@ -234,23 +234,6 @@
       "original": {
         "owner": "numtide",
         "repo": "flake-utils",
-        "type": "github"
-      }
-    },
-    "gdocs-review-mcp-src": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1788019594,
-        "narHash": "sha256-gW5yPbkO8TYgZoba4Bh+F8Cbi9DxsGavSBayPjkaQiE=",
-        "owner": "jonathanmoregard",
-        "repo": "google_workspace_mcp",
-        "rev": "2d6136bef5c4fe693f8469cf9839b6892f1d8d38",
-        "type": "github"
-      },
-      "original": {
-        "owner": "jonathanmoregard",
-        "repo": "google_workspace_mcp",
-        "rev": "2d6136bef5c4fe693f8469cf9839b6892f1d8d38",
         "type": "github"
       }
     },
@@ -356,11 +339,11 @@
     },
     "nixpkgs-lib": {
       "locked": {
-        "lastModified": 1785031560,
-        "narHash": "sha256-OmshNvn2vupOFpYinLUu+1Dnpu4n7Q5N3ggGVNHpkUI=",
+        "lastModified": 1795928076,
+        "narHash": "sha256-2/n+aJ69nHqhMh3//zNOzohEu5bI29vtIhtXQ6Cns3M=",
         "owner": "nix-community",
         "repo": "nixpkgs.lib",
-        "rev": "0e79af5e3d4dcfcd676ab5ba3f95d2e3352e078c",
+        "rev": "052e13f3a0d2defdd6ac5024c21fc127d1da09ee",
         "type": "github"
       },
       "original": {
@@ -630,17 +613,17 @@
     "research-agent-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1793044951,
-        "narHash": "sha256-h0R1D3nmgpUKmUXNagCOfsIStnjgFgMgc44cWGYzn8I=",
+        "lastModified": 1797633692,
+        "narHash": "sha256-ysemjSF5TvC6F0f7yltOEAFiPJLgBlM/3flhqDjS9g4=",
         "owner": "jonathanmoregard",
         "repo": "research-agent",
-        "rev": "2cdb1889a19a3c652e1cf10d7e1894b91d6ee118",
+        "rev": "6bd53594e05b78a491964ec58fda6a692aba6eb6",
         "type": "github"
       },
       "original": {
         "owner": "jonathanmoregard",
         "repo": "research-agent",
-        "rev": "2cdb1889a19a3c652e1cf10d7e1894b91d6ee118",
+        "rev": "6bd53594e05b78a491964ec58fda6a692aba6eb6",
         "type": "github"
       }
     },
@@ -652,7 +635,6 @@
         "claude-config-src": "claude-config-src",
         "claude-desktop": "claude-desktop",
         "codex-cli-nix": "codex-cli-nix",
-        "gdocs-review-mcp-src": "gdocs-review-mcp-src",
         "home-manager": "home-manager_2",
         "microvm": "microvm",
         "nixpkgs": "nixpkgs_2",
@@ -662,8 +644,7 @@
         "research-agent-src": "research-agent-src",
         "substack-url-tool": "substack-url-tool",
         "tts-tool": "tts-tool",
-        "uv2nix": "uv2nix_4",
-        "voquill": "voquill"
+        "uv2nix": "uv2nix_4"
       }
     },
     "spectrum": {
@@ -874,26 +855,6 @@
       "original": {
         "owner": "pyproject-nix",
         "repo": "uv2nix",
-        "type": "github"
-      }
-    },
-    "voquill": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ]
-      },
-      "locked": {
-        "lastModified": 1794229920,
-        "narHash": "sha256-OsGeEbGlK8fDRCxBEIManurYCCzl1JK0lNUAZq5xzJc=",
-        "owner": "jonathanmoregard",
-        "repo": "voquill",
-        "rev": "e52f121d37259ceb1d0becd8e0b99aff03734ddb",
-        "type": "github"
-      },
-      "original": {
-        "owner": "jonathanmoregard",
-        "repo": "voquill",
         "type": "github"
       }
     }

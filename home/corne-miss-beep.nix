@@ -1,46 +1,19 @@
 { pkgs, ... }:
 # corne-miss-beep: a soft beep when the Corne reports a typing "miss".
-#
 # The hands-down-se QMK keymap (jonathanmoregard/qmk_firmware,
-# keyboards/crkbd/keymaps/hands-down-se) sends a 32-byte raw HID report
-# starting 'Q' 'M' 0x01 whenever a pair is typed the long way instead of with
-# its adaptive roll, H combo or the Repeat key. This user service reads the
-# Corne's raw HID interface (usage page 0xFF60) and plays a short, quiet tone
-# per report, so the hint is heard without looking at the keyboard.
+# keyboards/crkbd/keymaps/hands-down-se) sends a 32-byte raw HID report starting
+# 'Q' 'M' 0x01 when a pair is typed the long way instead of with its adaptive
+# roll, H combo or Repeat key. This service reads the raw HID interface (usage
+# page 0xFF60) and plays a quiet tone per report.
 #
-# The keymap also reports typing counts ('Q' 'S', then keystrokes, backspaces
-# and misses as little-endian uint16 since the previous report; never which
-# keys). The listener appends them to $XDG_STATE_HOME/corne-stats/stats.tsv and
-# `corne-accuracy` summarises accuracy (1 - backspaces/keystrokes) per day.
-#
-# Access: hardware.keyboard.qmk.enable (hosts/tuxedo) installs the QMK udev
-# rules, which tag the Corne's hidraw nodes `uaccess`. With no Corne plugged
-# in the service just rescans every few seconds.
-#
-# Asserted by tests/base.nix (vm-base).
+# 'Q' 'S' reports carry keystrokes, backspaces and misses since the previous
+# report (little-endian uint16; never which keys), appended to
+# $XDG_STATE_HOME/corne-stats/stats.tsv; `corne-accuracy` summarises them per
+# day. hardware.keyboard.qmk.enable (hosts/tuxedo) tags the hidraw nodes
+# `uaccess`. Asserted by tests/base.nix.
 let
-  # A small crystal-bell "ting" (picked by ear from seven candidates): E7
-  # fundamental plus a 0.6 % detuned twin for shimmer and two inharmonic
-  # overtones, each decaying exponentially; 2 ms attack, 0.5 s long.
-  beepSound = pkgs.runCommand "corne-miss-ting.wav" { nativeBuildInputs = [ pkgs.python3 ]; } ''
-    python3 - "$out" <<'PY'
-    import math, struct, sys, wave
-    rate, dur, f0, vol = 48000, 0.5, 2637, 0.25
-    partials = [(1, 1.0, 0.18), (1.006, 0.6, 0.18), (2.32, 0.3, 0.08), (4.25, 0.12, 0.04)]
-    attack = int(0.002 * rate)
-    out = []
-    for i in range(int(dur * rate)):
-        t = i / rate
-        s = sum(a * math.exp(-t / tau) * math.sin(2 * math.pi * f0 * r * t) for r, a, tau in partials)
-        out.append(s * min(1, i / attack))
-    peak = max(abs(x) for x in out)
-    with wave.open(sys.argv[1], "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(rate)
-        w.writeframes(b"".join(struct.pack("<h", int(x / peak * vol * 32767)) for x in out))
-    PY
-  '';
+  # A short, quiet crystal-bell "ting", synthesised by corne-miss-ting.sh.
+  beepSound = pkgs.runCommand "corne-miss-ting.wav" { nativeBuildInputs = [ pkgs.python3 ]; } (builtins.readFile ./corne-miss-ting.sh);
 
   corneMissBeep = pkgs.writers.writePython3Bin "corne-miss-beep"
     { flakeIgnore = [ "E501" ]; }

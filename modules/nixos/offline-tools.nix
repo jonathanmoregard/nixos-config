@@ -1,23 +1,9 @@
-# Small tools for an internet or infrastructure outage, next to offline-ai
-# (the local model + Kiwix library). Each covers something the model and
-# the ZIMs cannot do well: navigate, compute exactly, look a word up, read
-# scanned paper, and listen to radio once an SDR dongle exists. None runs
-# a daemon except dictd (a few MB, TCP 2628, closed by the firewall).
+# Small tools for an outage, next to offline-ai: navigate, compute exactly, look
+# a word up, read scanned paper, listen to radio with an SDR dongle. Only dictd
+# runs a daemon (TCP 2628, closed by the firewall).
 #
-# Chosen from research-agent report ff2e5f74 (2026-10-01). Marginal cost on
-# top of the tuxedo system, measured with `nix path-info -r` against
-# cache.nixos.org: ~560 MiB total, of which Organic Maps is ~460 MiB.
-# Left out: gqrx (+1.7 GiB, add with an SDR); the Reticulum mesh stack
-# (nomadnet/sideband need rns, which nixpkgs marks unfree, and the
-# reticulum-group-chat package alone is only a hub); translateLocally (no
-# Swedish model); js8call and fldigi (need a transceiver); localsend
-# (Flutter; `python3 -m http.server` covers LAN file transfer).
-#
-# Needs doing while still online (the tools cannot fetch it later):
-#   - Organic Maps: download the Sweden region in the app.
-#   - Zeal: download the docsets you want (Tools > Docsets).
-#   - tldr: filled by the tldr-update timer below; `tldr --update` by hand
-#     after first deploy.
+# Needs doing while online: the Sweden region in Organic Maps, and docsets in
+# Zeal (Tools > Docsets).
 { pkgs, ... }:
 {
   environment.systemPackages = with pkgs; [

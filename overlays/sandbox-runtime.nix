@@ -14,12 +14,10 @@ let
 
     dontConfigure = true;
 
-    # Mirrors the package's own vendor/seccomp/build.ts. Keep the two in
-    # step: apply-seccomp.c pulls its filters in as generated C arrays, so a
-    # ruleset that build.ts emits and this phase does not is a compile error
-    # here, not a silent downgrade. That is what srt 0.0.68 -> 0.0.81 did —
-    # it split the single filter into `unix` and `namespaces`, and this phase
-    # still generated only the first.
+    # Mirrors the package's vendor/seccomp/build.ts; keep the two in step.
+    # apply-seccomp.c includes each filter as a generated C array, so a ruleset
+    # build.ts emits and this phase does not is a compile error, not a silent
+    # downgrade.
     buildPhase = ''
       runHook preBuild
 
@@ -67,17 +65,13 @@ let
 in
 {
   sandbox-runtime = prev.sandbox-runtime.overrideAttrs (old: {
-    # srt covers a protected file that does not exist yet with /dev/null bound
+    # srt covers a protected file that does not exist yet by binding /dev/null
     # onto an empty file bubblewrap makes on the host. bubblewrap binds nodev,
     # so the device cannot be opened and nix fails every flake build in a git
-    # repo without .gitmodules ("is locked: Permission denied"). The patch
-    # binds an empty read-only file instead.
-    #
-    # The host keeps seeing bubblewrap's empty file while the command runs,
-    # and after an srt that was killed: git lists it as untracked. Every other
-    # mount point is worse for the owner's nix there (measured: a directory
-    # fails its .gitmodules parser, a socket fails it with ENXIO), and leaving
-    # the name absent lets the command create it.
+    # repo without .gitmodules. The patch binds an empty read-only file instead.
+    # The host sees that file while the command runs (git lists it untracked); a
+    # directory or a socket breaks nix's .gitmodules parser, and leaving the
+    # name absent lets the command create it.
     postInstall = (old.postInstall or "") + ''
       pkg=$out/lib/node_modules/@anthropic-ai/sandbox-runtime
       install -Dm755 ${applySeccomp}/bin/apply-seccomp $pkg/vendor/seccomp/x64/apply-seccomp

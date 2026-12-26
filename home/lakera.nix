@@ -1,18 +1,7 @@
-# Lakera Guard policy pointer — single source of truth.
-#
-# The injection-scanner's L2 layer (injection_scanner/lakera.py) reads
-# LAKERA_PROJECT_ID from the environment and, when set, sends
-# payload["project_id"] with every /v2/guard call so the tuned per-project
-# policy (L3 project configured in the Lakera dashboard) applies instead
-# of the account default.
-#
-# This is a policy POINTER, not a secret — it selects which screening
-# policy applies but grants no access by itself (the agenix-managed
-# LAKERA_API_KEY does that), so it lives here as a plain nix string.
-#
-# Imported by every wrapper that spawns the scanner:
-#   - overlays/research-agent-mcp.nix   (research-agent-mcp)
-# Change the id HERE and every call site follows.
+# Lakera Guard project id. The injection scanner's L2 layer
+# (injection_scanner/lakera.py) sends it as project_id with every /v2/guard
+# call, so the tuned project policy applies instead of the account default. A
+# policy pointer, not a secret: the agenix LAKERA_API_KEY grants access.
 {
   lakeraProjectId = "project-5833252261";
 }

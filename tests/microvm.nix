@@ -1,30 +1,10 @@
-# vm-microvm: research-agent microvm unit installation + agenix wiring.
+# vm-microvm: microvm unit installation, host state dirs and watchdogs for the
+# research-agent and scraper VMs, and both guests' egress policy at runtime
+# against a fake `upstream`.
 #
-# Asserts:
-#   - install-microvm-research-agent.service exists and runs
-#   - microvm@research-agent.service template lands in /etc/systemd/system
-#   - /var/lib/research-agent/vm-ssh (host-side persisted ssh-host-keys
-#     share) is created via systemd.tmpfiles, owner root mode 700
-#   - /var/lib/research-agent/tool-cache/{prv,bolagsverket} (persistent
-#     jail tool-cache share) created via systemd.tmpfiles, 0777 jonathan
-#   - the guest's egress policy AT RUNTIME (nodes `agent` + `upstream`):
-#     the agent node imports the very module the guest imports
-#     (modules/nixos/research-agent-egress.nix) and resolves through a
-#     fake upstream that serves api.ebay.com's real CNAME-chain shape
-#     onto an "edge" address the test rotates. Asserted: a freshly
-#     rotated address is connectable as soon as the agent resolves it;
-#     an address the resolver never handed out is not, even for an
-#     allowlisted name; an unlisted name (A, AAAA, PTR) is answered
-#     NXDOMAIN by the agent's own resolver and the upstream never sees
-#     the query (no DNS-label exfiltration); no guest process but
-#     dnsmasq can query the upstream directly.
-#
-# Nested-VM gate: starting microvm@research-agent.service would require
-# nested KVM in the outer test QEMU. Some CI / dev hosts don't expose
-# /dev/kvm to nested guests, so this lane asserts that the module
-# evaluates and its systemd unit landed. Full boot+ssh+egress smoke
-# lives in interactive `nix run .#feature-vm` per the SessionStart
-# HARD RULE.
+# Starting the microvms would need nested KVM, which some CI and dev hosts
+# lack, so this lane stops at unit installation; full boot, ssh and egress
+# smoke run in `nix run .#feature-vm`.
 #
 # Run: nix build .#checks.x86_64-linux.vm-microvm -L
 { pkgs, inputs }:
@@ -51,13 +31,9 @@ pkgs.testers.runNixOSTest {
       diskSize = 8192;
     };
 
-    # microvm.nix test-mode overrides. The production host config tells
-    # microvm.vms.research-agent to virtiofs-share three host dirs that
-    # don't exist inside this nested test VM. Without stubs, virtiofsd
-    # blocks ~5min waiting for sources and pushes multi-user.target
-    # behind its timeout. We also disable the inner VM start: this lane
-    # asserts unit *installation*, not boot. Full boot lives in
-    # `nix run .#feature-vm`.
+    # The host config virtiofs-shares host dirs that do not exist here; without
+    # stubs virtiofsd blocks for minutes and delays multi-user.target. The inner
+    # VM start is disabled: this lane asserts installation, not boot.
     systemd.tmpfiles.rules = [
       "d /home/jonathan/Repos 0755 jonathan users -"
       "d /home/jonathan/Repos/research-agent 0755 jonathan users -"
@@ -68,8 +44,7 @@ pkgs.testers.runNixOSTest {
     systemd.services."microvm@research-agent".wantedBy = lib.mkForce [ ];
     systemd.services."microvm-virtiofsd@research-agent".wantedBy =
       lib.mkForce [ ];
-    # Same stubs for the scraper sibling VM. This lane asserts unit
-    # installation only; interactive boot lives in `nix run .#feature-vm`.
+    # Same for the scraper sibling VM.
     systemd.services."install-microvm-scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm@scraper".wantedBy = lib.mkForce [ ];
     systemd.services."microvm-virtiofsd@scraper".wantedBy = lib.mkForce [ ];
@@ -106,13 +81,11 @@ pkgs.testers.runNixOSTest {
     };
   };
 
-  # Stands in for "the internet": an authoritative-enough resolver plus a
-  # TCP :443 listener on several addresses. api.ebay.com is served with
-  # its real shape — a CNAME chain whose final A record (the Akamai edge)
-  # the test rewrites to simulate rotation. evil.example is not on the
-  # allowlist. Plain HTTP on :443 is enough: the guest rule is
-  # `tcp dport 443`, TLS is irrelevant to the firewall. log-queries is
-  # the witness for "the upstream never saw it".
+  # Stands in for "the internet": a resolver plus a TCP :443 listener on
+  # several addresses. api.anthropic.com is a CNAME chain whose final A record
+  # (the edge) the test rewrites to simulate rotation. evil.example is not
+  # allowlisted. Plain HTTP on :443 is enough, since the guest rule is
+  # `tcp dport 443`. log-queries is the witness for "the upstream never saw it".
   nodes.upstream = { pkgs, ... }: {
     networking.firewall.enable = false;
     environment.systemPackages = [ pkgs.dig ];
@@ -134,9 +107,15 @@ pkgs.testers.runNixOSTest {
         no-resolv = true;
         no-hosts = true;
         addn-hosts = "/run/fake-dns/hosts";
+        # api.anthropic.com carries the rotating CNAME-chain shape (it
+        # stays allowlisted). api.ebay.com keeps its real chain and
+        # api.exa.ai an A record, so the upstream WOULD answer the keyed
+        # API hosts the guest must not resolve.
         cname = [
+          "api.anthropic.com,api-edge.anthropic-cdn.example"
+          "api-edge.anthropic-cdn.example,edge.akamaiedge.net"
           "api.ebay.com,global-api.ebaycdn.net"
-          "global-api.ebaycdn.net,ebay-edge.akamaiedge.net"
+          "global-api.ebaycdn.net,edge.akamaiedge.net"
         ];
         local-ttl = 1;
         log-queries = true;
@@ -144,7 +123,7 @@ pkgs.testers.runNixOSTest {
     };
     systemd.tmpfiles.rules = [ "d /run/fake-dns 0755 root root -" ];
     systemd.services.dnsmasq.preStart = lib.mkBefore ''
-      printf '192.168.1.10 ebay-edge.akamaiedge.net\n192.168.1.12 evil.example\n' \
+      printf '192.168.1.10 edge.akamaiedge.net\n192.168.1.12 evil.example api.exa.ai\n' \
         > /run/fake-dns/hosts
     '';
     systemd.services.fake-cdn = {
@@ -159,10 +138,8 @@ pkgs.testers.runNixOSTest {
   testScript = { nodes, ... }: ''
     workstation.wait_for_unit("multi-user.target")
 
-    # microvm.nix install-microvm-<name> oneshot exists and runs cleanly.
-    # We disabled `wantedBy = [ multi-user.target ]` in the test
-    # overrides, so trigger it explicitly to materialize the per-VM
-    # files under /var/lib/microvms/<name>.
+    # wantedBy is disabled above, so start the install oneshot to materialize
+    # /var/lib/microvms/<name>.
     workstation.succeed("systemctl start install-microvm-research-agent.service")
     workstation.succeed("test -d /var/lib/microvms/research-agent")
     workstation.succeed(
@@ -170,11 +147,66 @@ pkgs.testers.runNixOSTest {
         "| grep -q 'Description='"
     )
 
-    # The generated qemu runner must never pass exactly -m 2048: qemu's
-    # microvm machine serves a corrupt DSDT when guest RAM ends exactly
-    # at the 2 GiB boundary (microvm-nix/microvm.nix#171) and the guest
-    # wedges pre-init, pinning a host core. Assert on the materialized
-    # runner — the artifact qemu actually execs — not on the .nix source.
+    # The store disk is host state built at VM start, never a store path:
+    # no closure carries it, so no cachix push uploads it.
+    with subtest("store disk is built at VM start, outside the store"):
+        workstation.fail(
+            "nix-store -q --requisites /run/current-system "
+            "| grep -E -- '-microvm-store-disk[.](erofs|squashfs)$'"
+        )
+        disk = "/var/lib/microvm-store-disks/research-agent.erofs"
+        workstation.succeed(
+            f"grep -qF 'file={disk},' "
+            "/var/lib/microvms/research-agent/current/bin/microvm-run"
+        )
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        probe = workstation.succeed(f"blkid -p -o udev {disk}")
+        assert "ID_FS_TYPE=erofs" in probe and "ID_FS_LABEL=nix-store" in probe, probe
+        assert workstation.succeed(f"stat -c '%a %U' {disk}").strip() == "644 root"
+        assert workstation.succeed(
+            "stat -c '%a %U' /var/lib/microvm-store-disks"
+        ).strip() == "755 root"
+        # The image holds the guest system the runner boots.
+        toplevel = workstation.succeed("readlink -f /var/lib/microvms/research-agent/toplevel").strip()
+        workstation.succeed(f"mkdir -p /mnt/sd && mount -o loop,ro -t erofs {disk} /mnt/sd")
+        workstation.succeed(f"test -x /mnt/sd/{toplevel.removeprefix('/nix/store/')}/init")
+        workstation.succeed("umount /mnt/sd")
+        # A restart with the same guest reuses the image.
+        before = workstation.succeed(f"stat -c %Y.%i {disk}").strip()
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        assert workstation.succeed(f"stat -c %Y.%i {disk}").strip() == before
+        workstation.succeed(
+            "journalctl -u microvm-store-disk-research-agent.service "
+            "| grep -q 'is current for'"
+        )
+        # A VM that offline-ai keeps down gets no build either.
+        stamp = f"{disk}.closure"
+        workstation.succeed(f"echo stale > {stamp}")
+        workstation.succeed("mkdir -p /run/memory-reserve && touch /run/memory-reserve/offline-ai")
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        assert workstation.succeed(f"stat -c %Y.%i {disk}").strip() == before
+        assert workstation.succeed(f"cat {stamp}").strip() == "stale"
+        workstation.succeed("rm /run/memory-reserve/offline-ai")
+        # A stamp from another closure or other flags rebuilds.
+        workstation.succeed("systemctl start microvm-store-disk-research-agent.service")
+        rebuilt = workstation.succeed(f"stat -c %Y.%i {disk}").strip()
+        assert rebuilt != before, rebuilt
+        # A failed build keeps the image and stamp it had, and its build dir
+        # goes with it.
+        argv = workstation.succeed(
+            "systemctl show -p ExecStart --value microvm-store-disk-research-agent.service "
+            "| sed -n 's/.*argv\\[\\]=\\([^;]*\\) ;.*/\\1/p'"
+        ).split()
+        good_stamp = workstation.succeed(f"cat {stamp}")
+        workstation.fail(f"{argv[0]} {argv[1]} {disk} --no-such-flag")
+        assert workstation.succeed(f"stat -c %Y.%i {disk}").strip() == rebuilt
+        assert workstation.succeed(f"cat {stamp}") == good_stamp
+        workstation.fail("ls -A /var/lib/microvm-store-disks | grep -q '^[.]build[.]'")
+
+    # The runner must never pass exactly -m 2048: qemu's microvm machine serves
+    # a corrupt DSDT when guest RAM ends at the 2 GiB boundary
+    # (microvm-nix/microvm.nix#171) and the guest wedges pre-init. Asserted on
+    # the runner qemu execs, not on the .nix source.
     workstation.fail(
         "grep -qE -- '-m 2048( |$)' "
         "/var/lib/microvms/research-agent/current/bin/microvm-run"
@@ -215,8 +247,24 @@ pkgs.testers.runNixOSTest {
         )
         assert pinned in triggers, f"{vm}: a source bump would not restart the VM; triggers: {triggers!r}"
 
-    # Persisted vm-ssh state dir must be in place before the VM boots.
-    # The host module's systemd.tmpfiles.rules are the load-bearing piece.
+    # The research VM's runner shares no scraper bearer: the host broker
+    # holds it. The workspace share is the non-vacuity control.
+    shares = "/var/lib/microvms/research-agent/current/share/microvm/virtiofs"
+    workstation.succeed(f"test -e {shares}/workspace")
+    workstation.fail(f"test -e {shares}/scraper-token")
+
+    # research-broker's listeners, as the workstation config declares them
+    # (the pinned source ships the broker). Read without connecting: a
+    # connection would start the broker, and no secret decrypts here.
+    for unit in ("research-broker.socket", "research-broker-admin.socket"):
+        workstation.wait_for_unit(unit)
+    listen = workstation.succeed("ss -ltnH 'sport = :8124' | awk '{print $4}'").split()
+    assert listen == ["127.0.0.1:8124"], f"broker must listen on exactly 127.0.0.1:8124, got {listen}"
+    perms = workstation.succeed("stat -c '%a %U' /run/research-broker/admin.sock").strip()
+    assert perms == "600 jonathan", f"admin socket must be 0600 jonathan, got {perms!r}"
+
+    # The vm-ssh state dir must exist before the VM boots; the host module's
+    # tmpfiles rules create it.
     workstation.succeed("test -d /var/lib/research-agent/vm-ssh")
     perms = workstation.succeed(
         "stat -c '%a %U' /var/lib/research-agent/vm-ssh"
@@ -225,11 +273,9 @@ pkgs.testers.runNixOSTest {
         f"vm-ssh dir perms expected '700 root', got {perms!r}"
     )
 
-    # Persistent tool-cache dirs (PRV / Bolagsverket SQLite indexes,
-    # shared RW into the jail). 0777 is the load-bearing part: writes
-    # from inside the bwrap --unshare-user jail arrive as a non-owner
-    # uid, so anything tighter breaks index builds (same empirical
-    # reason run-agent.sh chmods its report file 666).
+    # Tool-cache dirs (PRV / Bolagsverket SQLite indexes) are shared RW into the
+    # jail, where writes from bwrap --unshare-user arrive as a non-owner uid, so
+    # they must be 0777.
     for sub in ["prv", "bolagsverket"]:
         perms = workstation.succeed(
             f"stat -c '%a %U' /var/lib/research-agent/tool-cache/{sub}"
@@ -238,37 +284,21 @@ pkgs.testers.runNixOSTest {
             f"tool-cache/{sub} perms expected '777 jonathan', got {perms!r}"
         )
 
-    # Health-check watchdog: the script must defer to operator-stopped
-    # state cleanly, and the systemctl-restart command name must appear in the script body (a
-    # rename of the microvm unit would silently break the watchdog).
+    # Health-check watchdog: it must leave an operator-stopped VM alone and name
+    # the microvm unit it restarts, which a unit rename would break.
     script_path = workstation.succeed(
         "systemctl cat research-agent-healthcheck.service "
         "| awk -F= '/^ExecStart=/{print $2}' | tr -d '\"'"
     ).strip()
-    # Match the literal command issued on restart. --no-block keeps the
-    # oneshot bounded (the unit's TimeoutStartSec is 30s); a regression
-    # back to synchronous restart would let stuck activations stack
-    # behind the 1-min timer.
+    # --no-block keeps the oneshot inside its TimeoutStartSec; a synchronous
+    # restart would let stuck activations stack behind the timer.
     workstation.succeed(
         f"grep -q 'systemctl restart --no-block microvm@research-agent.service' {script_path}"
     )
-    # Give-up latch: the watchdog must cap fruitless restarts (burst
-    # counter + gave-up flag) and write the notification flag file the
-    # user-session path unit watches. A regression to restart-forever
-    # recreates the 2026-06-05 incident: a boot-wedged guest restart-
-    # looped 62×/6h, silently pinning a host core the whole time.
-    # Probe MUST pass `-t ed25519`, matching the guest's own hostKeys.
-    # Without it, ssh-keyscan also probes rsa and ecdsa; the guest serves
-    # neither, and those attempts hang until -T rather than failing
-    # fast, so the probe intermittently fails against a healthy VM.
-    # Measured 2026-07-31 on the live host: default scan 12/20 vs 18/20
-    # with -t ed25519, driving 35-49 spurious restarts a day (321 in 8
-    # days). The flag is derived from the guest's own
-    # services.openssh.hostKeys, so this assertion also catches an
-    # empty-list regression: the throw at eval time is the primary
-    # guard, and `-t <empty> -p` would produce `-t -p 2223` after bash
-    # collapses the double space, which ssh-keyscan answers with
-    # "Unknown key type '-p'" and every probe fails unconditionally.
+    # The probe must pass `-t ed25519`, the guest's only host key type: probing
+    # rsa and ecdsa too hangs until -T and fails intermittently against a healthy
+    # VM. The flag comes from services.openssh.hostKeys; an empty list would
+    # render `-t -p 2223`, which fails every probe.
     for unit, port in (("research-agent-healthcheck", "2223"),
                        ("scraper-healthcheck", "2225")):
         probe = workstation.succeed(
@@ -282,23 +312,19 @@ pkgs.testers.runNixOSTest {
             f"{unit} probe has empty -t argument (would fail every probe): {probe}"
         )
 
+    # Give-up latch: a guest restarted forever pins a host core.
     workstation.succeed(f"grep -q 'restart-burst-count' {script_path}")
     workstation.succeed(f"grep -q 'GIVING UP' {script_path}")
     workstation.succeed(
         f"grep -q '/run/microvm-healthcheck-notify/research-agent' {script_path}"
     )
-    # Offline gate: probe failures while the HOST is offline must not
-    # count toward restarts/give-up (2026-07-07 false "VM DOWN"
-    # incident). Precautionary since the guest stopped holding sshd
-    # back on DNS; see research-agent-microvm-healthcheck.nix.
+    # Offline gate: probe failures while the host is offline do not count
+    # toward restarts or give-up.
     workstation.succeed(f"grep -q 'host is offline' {script_path}")
     workstation.succeed(f"grep -q 'getent ahostsv4' {script_path}")
     # Busy gate: while a research call is dialing the VM the MCP keeps a
-    # heartbeat fresh; the watchdog must NOT count a failed probe (and so
-    # must not restart) while it's fresh — otherwise it kills the in-flight
-    # research call (the 2026-07-30 mid-run-restart failure). Assert the
-    # gate is wired and the shared /run dir is jonathan-writable so the
-    # MCP can actually touch the heartbeat.
+    # heartbeat fresh, and the watchdog must not count a failed probe then, or it
+    # kills the call. The shared /run dir must be jonathan-writable for the MCP.
     workstation.succeed(f"grep -q '/run/research-agent/active' {script_path}")
     workstation.succeed(f"grep -q 'a research call is active' {script_path}")
     workstation.succeed("test -d /run/research-agent")
@@ -306,11 +332,9 @@ pkgs.testers.runNixOSTest {
     assert aperms == "755 jonathan", (
         f"/run/research-agent perms expected '755 jonathan', got {aperms!r}"
     )
-    # Wedge-snapshot instrumentation: before the recovery restart destroys
-    # the wedged qemu, the watchdog must capture the guest console (streamed
-    # to the journal via the qemu stdio chardev) to a persistent, pruned
-    # file — the only window the warm-reboot second-boot failure is still on
-    # record. Assert the logic is wired and the persistent dir is root-only.
+    # Before the recovery restart destroys a wedged qemu, the watchdog saves the
+    # guest console (journaled via the qemu stdio chardev) to a persistent,
+    # pruned, root-only dir.
     workstation.succeed(f"grep -q 'snapshot_console' {script_path}")
     workstation.succeed(f"grep -q 'wedge-logs' {script_path}")
     workstation.succeed(
@@ -331,22 +355,17 @@ pkgs.testers.runNixOSTest {
     assert notify_perms == "755 root", (
         f"notify flag dir perms expected '755 root', got {notify_perms!r}"
     )
-    # Probe should treat operator-stopped microvm as a no-op (exit 0
-    # silently) — otherwise an admin `systemctl stop microvm@...` would
-    # be fought by the watchdog. The microvm unit is stopped in this
-    # test (wantedBy mkForce []), so a fresh run must exit 0.
+    # An operator-stopped microvm is a silent no-op (exit 0), so an admin
+    # "systemctl stop" is not fought. The microvm unit is stopped in this test.
     workstation.succeed("systemctl start research-agent-healthcheck.service")
 
-    # Count-file corruption MUST NOT brick the watchdog. Under `set -u`
-    # without sanitization, non-numeric input would crash the
-    # arithmetic and leave the script aborting forever each tick.
-    # read_int must clamp garbage back to 0.
+    # A corrupted count file must not brick the watchdog under `set -u`:
+    # read_int clamps garbage to 0.
     workstation.succeed(
         "mkdir -p /run/research-agent-healthcheck "
         "&& printf 'abc\\n0\\n5garbage' > /run/research-agent-healthcheck/fail-count"
     )
     workstation.succeed("systemctl start research-agent-healthcheck.service")
-    # Service must reach 'inactive' (oneshot exited 0), not 'failed'.
     rc = workstation.succeed(
         "systemctl is-failed research-agent-healthcheck.service || true"
     ).strip()
@@ -354,18 +373,13 @@ pkgs.testers.runNixOSTest {
         f"watchdog must survive corrupted state file; got is-failed={rc!r}"
     )
 
-    # ---------------------------------------------------------------
-    # scraper microvm — same shape of assertions as research-agent,
-    # plus the bearer-token init service that gates both VMs.
-    # ---------------------------------------------------------------
+    # --- scraper microvm: as research-agent, plus the bearer-token init service ---
     workstation.succeed("systemctl start install-microvm-scraper.service")
     workstation.succeed("test -d /var/lib/microvms/scraper")
 
-    # Every host forward of both VMs binds host loopback, never 0.0.0.0.
-    # QEMU reads `hostfwd=tcp::P-:G` (empty address, microvm.nix's
-    # default) as "all interfaces", which left the scraper API, both
-    # sshds and through them the guests reachable from the LAN with only
-    # the host firewall in the way. Asserted on the runner qemu execs.
+    # Every host forward binds host loopback: QEMU reads `hostfwd=tcp::P-:G`
+    # (empty address, microvm.nix's default) as all interfaces, exposing the
+    # forwards to the LAN. Asserted on the runner qemu execs.
     for vm, fwds in (("research-agent", ["2223-:22"]),
                      ("scraper", ["2225-:22", "8123-:8000"])):
         runner = f"/var/lib/microvms/{vm}/current/bin/microvm-run"
@@ -387,24 +401,26 @@ pkgs.testers.runNixOSTest {
         f"scraper vm-ssh dir perms expected '700 root', got {perms!r}"
     )
 
-    # Bearer-token init service must exist and produce a token file when
-    # invoked. The token is regenerated on every boot; consumers read it
-    # via virtiofs on demand, so rotation = a single `systemctl restart`.
+    # The token is regenerated on every boot and read via virtiofs on demand,
+    # so rotation is one `systemctl restart`.
     workstation.succeed("test -d /var/lib/scraper-bearer")
     perms = workstation.succeed(
         "stat -c '%a %U' /var/lib/scraper-bearer"
     ).strip()
-    assert perms == "755 root", (
-        f"scraper-bearer dir perms expected '755 root', got {perms!r}"
+    assert perms == "711 root", (
+        f"scraper-bearer dir perms expected '711 root', got {perms!r}"
     )
     workstation.succeed("systemctl start scraper-bearer-init.service")
     workstation.succeed("test -s /var/lib/scraper-bearer/token")
     token_perms = workstation.succeed(
-        "stat -c '%a %U' /var/lib/scraper-bearer/token"
+        "stat -c '%a %U %G' /var/lib/scraper-bearer/token"
     ).strip()
-    assert token_perms == "444 root", (
-        f"scraper token file perms expected '444 root', got {token_perms!r}"
+    assert token_perms == "440 jonathan scraper-bearer", (
+        f"scraper token file perms expected '440 jonathan scraper-bearer', got {token_perms!r}"
     )
+    # The bearer renders any URL with no gate: only its readers may hold it.
+    workstation.succeed("runuser -u jonathan -- test -r /var/lib/scraper-bearer/token")
+    workstation.fail("runuser -u nobody -- cat /var/lib/scraper-bearer/token")
     # Token shape: base64url, ~43 ASCII chars, no '=' / '+' / '/'.
     token_body = workstation.succeed(
         "cat /var/lib/scraper-bearer/token"
@@ -416,33 +432,25 @@ pkgs.testers.runNixOSTest {
         c.isalnum() or c in "-_" for c in token_body
     ), f"scraper token contains non-base64url chars: {token_body!r}"
 
-    # Research-agent ↔ scraper egress allow rule is structurally inside
-    # the guest VM's nftables ruleset, not visible from this outer test
-    # node. The interactive `nix run .#feature-vm` lane covers end-to-end
-    # reachability (render_shim posting to the scraper); skip a brittle
-    # grep here.
+    # The research-agent -> scraper allow rule is in the guest's nftables, out
+    # of reach here.
 
-    # ---------------------------------------------------------------
-    # scraper healthcheck — mirror of research-agent watchdog.
-    # ---------------------------------------------------------------
+    # --- scraper healthcheck: mirrors the research-agent watchdog ---
     scraper_script = workstation.succeed(
         "systemctl cat scraper-healthcheck.service "
         "| awk -F= '/^ExecStart=/{print $2}' | tr -d '\"'"
     ).strip()
-    # Must restart the scraper unit (not research-agent's) on persistent
-    # failure. A rename of the microvm unit would silently break this.
+    # Restarts the scraper unit, not research-agent's.
     workstation.succeed(
         f"grep -q 'systemctl restart --no-block microvm@scraper.service' {scraper_script}"
     )
-    # Give-up latch + notify chain — mirror of the research-agent
-    # assertions above.
+    # Give-up latch and notify chain, as for research-agent.
     workstation.succeed(f"grep -q 'restart-burst-count' {scraper_script}")
     workstation.succeed(f"grep -q 'GIVING UP' {scraper_script}")
     workstation.succeed(
         f"grep -q '/run/microvm-healthcheck-notify/scraper' {scraper_script}"
     )
-    # Probe operator-stopped microvm as a no-op (the scraper unit is
-    # stopped in this test via wantedBy mkForce []), exit 0 silently.
+    # An operator-stopped microvm is a silent no-op (stopped here via wantedBy).
     workstation.succeed("systemctl start scraper-healthcheck.service")
     rc = workstation.succeed(
         "systemctl is-failed scraper-healthcheck.service || true"
@@ -463,9 +471,7 @@ pkgs.testers.runNixOSTest {
         f"scraper watchdog must survive corrupted state; got is-failed={rc!r}"
     )
 
-    # ---------------------------------------------------------------
-    # research-agent guest egress, at runtime (nodes agent + upstream).
-    # ---------------------------------------------------------------
+    # --- research-agent guest egress at runtime (nodes agent + upstream) ---
     upstream.start()
     agent.start()
     upstream.wait_for_unit("dnsmasq.service")
@@ -476,11 +482,10 @@ pkgs.testers.runNixOSTest {
     agent.wait_for_unit("systemd-resolved.service")
 
     def set_edge(ip):
-        # Rotate api.ebay.com's final A record, as Akamai does every few
-        # seconds. local-ttl=1 + no caching on the agent side means the
-        # next lookup sees it; sleep past the TTL anyway.
+        # Rotate api.anthropic.com's final A record, as Akamai does. local-ttl=1
+        # and no agent-side cache make the next lookup see it; sleep past the TTL.
         upstream.succeed(
-            f"printf '{ip} ebay-edge.akamaiedge.net\\n192.168.1.12 evil.example\\n' "
+            f"printf '{ip} edge.akamaiedge.net\\n192.168.1.12 evil.example api.exa.ai\\n' "
             "> /run/fake-dns/hosts && systemctl reload dnsmasq.service"
         )
         agent.sleep(2)
@@ -499,13 +504,12 @@ pkgs.testers.runNixOSTest {
     assert "192.168.1." not in egress_set(), "egress set must start empty"
 
     # 1. Allowlisted name behind a CNAME chain: reachable, via the edge.
-    ip = connect("api.ebay.com")
+    ip = connect("api.anthropic.com")
     assert ip == "192.168.1.10", f"expected edge 192.168.1.10, reached {ip!r}"
 
-    # 2. The edge rotates to an address nobody has seen before. The
-    #    boot-time/10-min-refresh design failed exactly here.
+    # 2. The edge rotates to an address never seen before.
     set_edge("192.168.1.11")
-    ip = connect("api.ebay.com")
+    ip = connect("api.anthropic.com")
     assert ip == "192.168.1.11", f"rotated edge not reached, got {ip!r}"
 
     # 3. Rotate again, but connect to the new address WITHOUT asking the
@@ -513,10 +517,10 @@ pkgs.testers.runNixOSTest {
     #    handed out stays closed. Then resolve normally: open.
     set_edge("192.168.1.13")
     agent.fail(
-        "curl -sS -m 5 -o /dev/null --resolve api.ebay.com:443:192.168.1.13 "
-        "http://api.ebay.com:443/"
+        "curl -sS -m 5 -o /dev/null --resolve api.anthropic.com:443:192.168.1.13 "
+        "http://api.anthropic.com:443/"
     )
-    ip = connect("api.ebay.com")
+    ip = connect("api.anthropic.com")
     assert ip == "192.168.1.13", f"edge not opened by resolution, got {ip!r}"
 
     assert "192.168.1.10" in egress_set(), "resolved edge address must be in the egress set"
@@ -540,7 +544,7 @@ pkgs.testers.runNixOSTest {
     assert status == "status: NXDOMAIN", f"PTR 203.0.113.7: {status!r}"
     upstream_log = upstream.succeed("journalctl -u dnsmasq.service --no-pager")
     # Positive control: the log does record what the agent forwarded.
-    assert "query[A] api.ebay.com from" in upstream_log, "upstream query log not working"
+    assert "query[A] api.anthropic.com from" in upstream_log, "upstream query log not working"
     for leaked in ["exfil-test", "c2VjcmV0", "7.113.0.203.in-addr.arpa"]:
         assert leaked not in upstream_log, f"{leaked!r} reached the upstream resolver"
     # And the firewall still holds for the unlisted name's address even
@@ -551,36 +555,63 @@ pkgs.testers.runNixOSTest {
         "http://evil.example:443/"
     )
 
-    # 5. Port 53 is open only towards the configured upstream resolver,
-    #    and only for dnsmasq. upstream's dnsmasq listens on every
-    #    address, so .12:53 accepts TCP from an unfiltered node (workstation,
-    #    same vlan) — not from the agent. A root process on the agent
-    #    asking the upstream directly (skipping dnsmasq's name filter)
-    #    gets no answer, even for an allowlisted name.
+    # 5. Port 53 is open only towards the configured upstream, and only for
+    #    dnsmasq: upstream's .12:53 accepts TCP from the workstation but not
+    #    from the agent, and a root process on the agent asking the upstream
+    #    directly gets no answer, even for an allowlisted name.
     workstation.succeed("timeout 6 bash -c 'exec 3<>/dev/tcp/192.168.1.12/53'")
     agent.fail("timeout 6 bash -c 'exec 3<>/dev/tcp/192.168.1.12/53'")
-    agent.fail("dig +time=2 +tries=1 @${nodes.upstream.networking.primaryIPAddress} api.ebay.com")
-    agent.fail("dig +tcp +time=2 +tries=1 @${nodes.upstream.networking.primaryIPAddress} api.ebay.com")
+    agent.fail("dig +time=2 +tries=1 @${nodes.upstream.networking.primaryIPAddress} api.anthropic.com")
+    agent.fail("dig +tcp +time=2 +tries=1 @${nodes.upstream.networking.primaryIPAddress} api.anthropic.com")
+
+    # 6. Broker yes, scraper no. In prod 10.0.2.2 is SLIRP's gateway, the host's
+    #    loopback, with research-broker on :8124 and the scraper's hostfwd on
+    #    :8123; upstream plays the gateway with a listener on both. Each test
+    #    node also has its own SLIRP NIC on eth0 in 10.0.2.0/24, taken down so
+    #    10.0.2.x goes over the test vlan.
+    for m in (agent, upstream):
+        m.succeed("ip link set eth0 down")
+    upstream.succeed(
+        "mkdir -p /srv/gw && echo gw-ok > /srv/gw/index.html",
+        "systemd-run --unit=fake-broker ${pkgs.python3}/bin/python3 -m http.server 8124 --bind 10.0.2.2 --directory /srv/gw",
+        "systemd-run --unit=fake-scraper ${pkgs.python3}/bin/python3 -m http.server 8123 --bind 10.0.2.2 --directory /srv/gw",
+    )
+    agent.succeed("ip addr replace 10.0.2.16/24 dev eth1")
+    agent.succeed("ip route get 10.0.2.2 | grep -q 'dev eth1'")
+    # Both listeners are up (control), so the refusal below is the policy.
+    for port in (8123, 8124):
+        upstream.wait_until_succeeds(f"${pkgs.curl}/bin/curl -sSf -m 2 http://10.0.2.2:{port}/")
+    out = agent.succeed("curl -sS -m 5 http://10.0.2.2:8124/")
+    assert out.strip() == "gw-ok", f"agent cannot reach the broker port: {out!r}"
+    agent.fail("curl -sS -m 5 -o /dev/null http://10.0.2.2:8123/")
+
+    # 7. The keyed API hosts are off the allowlist: the agent's resolver
+    #    answers NXDOMAIN and never asks the upstream, which WOULD answer
+    #    both (control first).
+    upstream.succeed("dig +short @127.0.0.1 api.exa.ai | grep -qx 192.168.1.12")
+    upstream.succeed("dig +short @127.0.0.1 api.ebay.com | grep -q '^192\\.168\\.1\\.'")
+    for name in ["api.exa.ai", "api.ebay.com"]:
+        agent.fail(f"getent ahostsv4 {name}")
+    upstream_log = upstream.succeed("journalctl -u dnsmasq.service --no-pager")
+    agent_ip = "${nodes.agent.networking.primaryIPAddress}"
+    assert f"query[A] api.anthropic.com from {agent_ip}" in upstream_log, "agent queries not in upstream log"
+    for name in ["api.exa.ai", "api.ebay.com"]:
+        assert f"query[A] {name} from {agent_ip}" not in upstream_log, f"{name} reached the upstream resolver"
 
     final = egress_set()
     print("[diag] set after test:\n" + final)
     assert "192.168.1.12" not in final, "unlisted name's address leaked into the egress set"
 
-    # ---------------------------------------------------------------
-    # scraper guest egress, at runtime (nodes scraper + upstream).
-    # In prod 10.0.2.2 is SLIRP's gateway = the HOST's loopback; any new
-    # connection there let rendered pages reach host-local services.
-    # ---------------------------------------------------------------
+    # --- scraper guest egress at runtime (nodes scraper + upstream) ---
+    # In prod 10.0.2.2 is the host's loopback, so a new connection there reaches
+    # host-local services.
     scraper.start()
     scraper.wait_for_unit("multi-user.target")
     scraper.wait_for_unit("fake-scraper-api.service")
     scraper.wait_for_open_port(8000)
 
-    # Test VMs carry their OWN QEMU SLIRP NIC on eth0, in the same
-    # 10.0.2.0/24 the scraper guest's rules name. Take it down on both
-    # nodes so 10.0.2.x is reached over the test vlan (eth1), where
-    # upstream plays SLIRP's gateway/DNS. Without this the 10.0.2.x checks
-    # below would fail for routing reasons and prove nothing.
+    # Take each node's own SLIRP NIC (eth0, same 10.0.2.0/24) down so 10.0.2.x
+    # goes over the test vlan, where upstream plays SLIRP's gateway and DNS.
     for m in (scraper, upstream):
         m.succeed("ip link set eth0 down")
     scraper.succeed("ip route get 10.0.2.2 | grep -q 'dev eth1'")
@@ -605,13 +636,10 @@ pkgs.testers.runNixOSTest {
     scraper.succeed("timeout 6 bash -c 'exec 3<>/dev/tcp/10.0.2.3/53'")
     scraper.fail("timeout 6 bash -c 'exec 3<>/dev/tcp/10.0.2.3/443'")
 
-    # IPv6. The guest sets enableIPv6 = false, yet live its SLIRP NIC still
-    # carries fec0::/64 from SLIRP's RA (networkd re-enables v6 per link),
-    # and SLIRP maps fec0::2 to the HOST's ::1 exactly as 10.0.2.2 maps to
-    # 127.0.0.1 (measured 2026-10-03: a canary on host [::1] was served to
-    # the guest, and a page WebSocket to ws://[fec0::2] reached it past the
-    # Python request guard). Reproduce that link state here: v6 on eth1
-    # only, SLIRP's v6 gateway played by upstream.
+    # IPv6. The guest sets enableIPv6 = false, but networkd re-enables v6 per
+    # link, so its SLIRP NIC carries fec0::/64 from SLIRP's RA, and SLIRP maps
+    # fec0::2 to the host's ::1 as 10.0.2.2 maps to 127.0.0.1. Reproduced here:
+    # v6 on eth1 only, upstream as SLIRP's v6 gateway.
     upstream.succeed(
         "sysctl -w net.ipv6.conf.eth1.disable_ipv6=0",
         "ip -6 addr add fec0::2/64 dev eth1 nodad",

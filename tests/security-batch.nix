@@ -1,22 +1,9 @@
 # vm-security-batch: the services.securityBatch module
 # (modules/nixos/security-batch.nix) with a fixture runner whose behaviour
-# the test sets through /run/sb-fixture/mode. Invariants:
-#
-#   exit 0                    → no unit-failures record; latest = previous = this run
-#   exit 1                    → record, readable by jonathan, summary filtered to
-#                               counts/IDs; previous stays on the last pass
-#   summary.txt symlinked to a root-only file → its content never reaches the record
-#   offline                   → skip, not a failure; record and links untouched
-#   next pass                 → record cleared
-#   runner past `timeout`     → reaped, record says it did not finish
-#   runner exit 75            → reported as a tool error (3), not as a skip
-#   runs > 90 days            → pruned, except what latest/previous point at
-#   two starts at once        → one run
-#   sandbox                   → the runner reaches its credential via
-#                               $CREDENTIALS_DIRECTORY but not the root-only
-#                               source file; nix-store queries the daemon and
-#                               systemd-analyze security reads D-Bus (what the
-#                               research-agent runner needs)
+# the test sets through /run/sb-fixture/mode: pass, findings, a planted
+# symlink or FIFO as summary.txt, offline, timeout, exit 75, retention and
+# overlapping starts, plus the runner's sandbox (credential only via
+# $CREDENTIALS_DIRECTORY; nix daemon and D-Bus reachable).
 #
 # Run: nix build .#checks.x86_64-linux.vm-security-batch -L
 { pkgs, inputs }:
@@ -24,26 +11,7 @@ let
   fixture = pkgs.writeShellApplication {
     name = "security-batch-fixture";
     runtimeInputs = [ pkgs.coreutils pkgs.nix pkgs.systemd ];
-    text = ''
-      case "$(cat /run/sb-fixture/mode)" in
-        pass)
-          sha256sum < "$CREDENTIALS_DIRECTORY/token" | cut -c1-16 > credential-sha
-          if cat /etc/sb-token > /dev/null 2>&1; then echo readable; else echo denied; fi > direct-read
-          nix-store --query --requisites /run/current-system | wc -l > requisites
-          systemd-analyze security --no-pager sb-listener.service | grep 'Overall exposure' > score
-          echo "new=0" > summary.txt
-          exit 0 ;;
-        fail)
-          # shellcheck disable=SC2016
-          printf 'new=1 CVE-2099-0001 $(touch /tmp/pwned) \033[31m<b>`id`\n' > summary.txt
-          exit 1 ;;
-        symlink) ln -s /etc/sb-secret summary.txt; exit 1 ;;
-        fifo) mkfifo summary.txt; exit 1 ;;
-        sleep) sleep 600 ;;
-        short) sleep 5; echo "new=0" > summary.txt; exit 0 ;;
-        rc75) exit 75 ;;
-      esac
-    '';
+    text = builtins.readFile ./security-batch-fixture.sh;
   };
 in
 (import ./lib/common.nix { inherit pkgs inputs; }).mkMinimalTest {
@@ -74,7 +42,7 @@ in
     unit = "security-batch-fixture.service"
     state = "/var/lib/security-batch/fixture"
     record = "/var/lib/unit-failures/security-batch-fixture.json"
-    marker = "security-batch-notify: recorded"
+    marker = "unit-failure: recorded"
 
     m.wait_for_unit("multi-user.target")
     m.wait_for_unit("sb-listener.service")
@@ -89,16 +57,13 @@ in
 
     def notified():
         return m.succeed(
-            "journalctl -u security-batch-notify@fixture.service --no-pager || true"
+            f"journalctl -u {unit} --no-pager || true"
         ).count(marker)
 
     def failed_run(before):
         m.succeed("systemctl reset-failed " + unit + " || true")
-        m.wait_until_succeeds(
-            "journalctl -u security-batch-notify@fixture.service --no-pager "
-            f"| grep -c '{marker}' | grep -qx {before + 1}",
-            timeout=60,
-        )
+        # Recorded by the unit's own ExecStopPost, before `start` returns.
+        assert notified() == before + 1, (notified(), before)
         raw = m.succeed(f"su jonathan -s /bin/sh -c 'cat {record}'")
         print("[diag] record: " + raw)
         return json.loads(raw)
@@ -137,7 +102,7 @@ in
     perms = m.succeed(f"stat -c '%U:%G %a' {record}").strip()
     assert perms == "root:root 644", perms
 
-    # ── 3. a planted symlink cannot make the root notifier disclose a file ──
+    # ── 3. a planted symlink cannot make the root recorder disclose a file ──
     mode("symlink")
     before = notified()
     m.fail(f"systemctl start {unit}")
@@ -145,7 +110,7 @@ in
     assert "TOPSECRET" not in json.dumps(rec), rec
     assert "no summary.txt" in rec["summary"], rec
 
-    # A FIFO as summary.txt cannot wedge the notifier.
+    # A FIFO as summary.txt cannot wedge the recorder.
     mode("fifo")
     before = notified()
     m.fail(f"systemctl start {unit}")

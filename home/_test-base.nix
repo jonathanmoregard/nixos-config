@@ -1,13 +1,5 @@
-# Minimum HM scaffolding for test-only entrypoints.
-#
-# Tests that pull in only a subset of HM modules need the HM-required
-# globals (username/homeDirectory/stateVersion) without dragging in
-# home/jonathan.nix's shell + git + p10k + nodejs/rust/python toolchain
-# closure. Per-test entrypoints (home/_test-<lane>.nix) import this +
-# the specific feature modules they exercise.
-#
-# Underscore prefix marks these as test-only — the production HM
-# entrypoint is home/jonathan-linux.nix.
+# Minimum HM globals for the test-only entrypoints (home/_test-<lane>.nix),
+# without home/jonathan.nix's toolchain closure.
 { ... }:
 {
   home.username = "jonathan";

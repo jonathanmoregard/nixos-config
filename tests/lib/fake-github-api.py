@@ -1,20 +1,13 @@
-# Stand-in for the two api.github.com endpoints the GitHub App key broker
-# (modules/nixos/github-app-broker) calls with an App JWT:
+# Fake api.github.com for the GitHub App key broker
+# (modules/nixos/github-app-broker): GET /app/installations/<id> and
+# POST /app/installations/<id>/access_tokens.
 #
-#   GET  /app/installations/<id>                which account installed the App
-#   POST /app/installations/<id>/access_tokens  mint an installation token
-#
-# Both answer only a JWT that verifies against the fixture App key's public
-# half and that GitHub would accept (RS256, exp at most 10 minutes ahead), so
-# an answer proves the broker signed with the key it was given. The minted
-# token names the installation and repository ids it was minted for. Every
-# authenticated request is appended to <log> as `<METHOD> <path>`, and each
-# token request's JSON body (keys sorted) to <log>.bodies.
-#
-# Each installation holds DEFAULT_PERMISSIONS (the real App's set) unless
-# its argument names its own: `<id>=<login>:contents=read,metadata=read`.
-# Like GitHub, a token request asking for a permission the installation
-# lacks, or for write where it holds read, is answered 422.
+# Both answer only a JWT that verifies against the fixture key's public half
+# and that GitHub would accept (RS256, exp at most 10 minutes ahead). Every
+# authenticated request is logged to <log> as `<METHOD> <path>`, and each
+# token request's JSON body (keys sorted) to <log>.bodies. An installation
+# holds DEFAULT_PERMISSIONS unless its argument names its own; a request for
+# more, or for write where it holds read, gets a 422, as on GitHub.
 #
 # Usage: fake-github-api.py <public-key.pem> <port> <openssl> <log>
 #            <installation_id>=<account login>[:<perm>=<level>,...]...

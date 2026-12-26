@@ -1,16 +1,10 @@
 #!/usr/bin/env python3
 """offline-ai-library-fetch: download the Kiwix archives listed in the survival corpus.
 
-Reads the corpus source list (sources.yaml), takes every entry of
-`type: kiwix` that has a `url`, and downloads it into the archive folder
-the library server reads. Downloads resume, and every file is checked
-against the SHA-256 the mirror publishes beside it before it is put in
-place, so a partial or corrupted archive never reaches the library.
-
-  offline-ai-library-fetch --list     what would be fetched, with sizes
-  offline-ai-library-fetch            the entries marked `fetch: core`
-  offline-ai-library-fetch --all      core and optional entries
-  offline-ai-library-fetch ID [ID..]  only these entries
+Takes every `type: kiwix` entry with a `url` from sources.yaml (by default only
+those marked `fetch: core`) into the folder the library server reads. Downloads
+resume, and a file is put in place only after it matches the SHA-256 the mirror
+publishes beside it.
 """
 
 import argparse

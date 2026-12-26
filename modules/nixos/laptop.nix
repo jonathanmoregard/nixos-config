@@ -3,7 +3,6 @@
   # Firmware updates (LVFS) — `fwupdmgr refresh && fwupdmgr update`
   services.fwupd.enable = true;
 
-  # Touchpad
   services.libinput = {
     enable = true;
     touchpad = {
@@ -13,24 +12,28 @@
     };
   };
 
-  # Bluetooth
   hardware.bluetooth = {
     enable = true;
     powerOnBoot = true;
   };
 
-  # nix-ld — runs pre-built dynamically-linked Linux binaries (e.g. the
-  # Claude Code native installer at ~/.local/share/claude/versions/<v>)
-  # that expect /lib64/ld-linux-x86-64.so.2 + standard glibc layout.
+  # nix-ld runs pre-built dynamically linked binaries, such as the Claude Code
+  # native installer's, that expect /lib64/ld-linux-x86-64.so.2.
   programs.nix-ld.enable = true;
 
-  # tiny_power_button turns every ACPI power-button notify into a raw
-  # SIGRTMIN+4 (poweroff) to PID 1, bypassing logind. On 6.18.5x this
-  # InfinityBook's firmware fires such a notify at s2idle entry and on lid
-  # open, so every suspend ended in a poweroff on resume (journal: "Received
-  # SIGRTMIN+4" amid "Freezing user space processes"). The regular `button`
-  # driver still exposes the key as an input device, so logind keeps
-  # handling it per HandlePowerKey.
+  # appimage-run behind binfmt, so an AppImage runs when executed. Wispr Flow
+  # updates itself as an AppImage in $HOME and refuses to start without this
+  # handler. Beeper's AppImage lacks the magic bytes the handler matches, so it
+  # uses its own launcher (home/beeper.nix).
+  programs.appimage = {
+    enable = true;
+    binfmt = true;
+  };
+
+  # tiny_power_button sends PID 1 a raw SIGRTMIN+4 (poweroff) on every ACPI
+  # power-button notify, bypassing logind, and this InfinityBook's firmware fires
+  # one at s2idle entry and on lid open, so suspend ended in poweroff. The
+  # regular `button` driver still lets logind handle the key per HandlePowerKey.
   boot.blacklistedKernelModules = [ "tiny_power_button" ];
 
   # Lid close behavior — suspend on battery, ignore on AC (laptop docked)
@@ -58,7 +61,6 @@
     openFirewall = true;
   };
 
-  # Fonts — sane defaults for desktop use
   fonts.packages = with pkgs; [
     noto-fonts
     noto-fonts-color-emoji

@@ -3,16 +3,18 @@
 # ~/.claude.json, a repo's .mcp.json or --mcp-config says) and the list the
 # importer copies into ~/.claude.json. Drift and review control, not an agent
 # boundary: an unsandboxed agent running as the user can still run a binary
-# itself or start claude without this policy (design: Fable, 2026-11-21).
-# Rule: every argv element after the command is an absolute trusted-prefix path
-# without "..", or appears verbatim in that entry's literalArgs. Env is not
-# compared by the managed allowlist, so it is out of scope.
+# itself or start claude without this policy.
+#
+# Every argv element after the command is an absolute trusted-prefix path
+# without "..", or appears verbatim in that entry's literalArgs (no "/") or
+# writablePathArgs (named exceptions, one absolute agent-writable path each).
+# literalArgs is trusted to name no file: a bare "x.js" there passes. Argv
+# equality proves the configured command, not the code it loads; env and
+# interpreter search paths in $HOME are out of scope.
 # Reviewers: don't report new argv forms; report only a concrete input that
-# satisfies this rule and still loads untrusted code (e.g. a trusted-prefix path
-# the agent can write).
-# Argv equality proves the configured command, not the code it loads;
-# interpreter search paths in $HOME are same-uid writable and out of scope.
-# A server that is missing must be added to claude.mcp (servers or
+# satisfies this rule and still loads untrusted code (e.g. a trusted-prefix
+# path the agent can write).
+# A missing server must be added to claude.mcp (servers or
 # extraAllowedCommands); unlisted servers are skipped silently.
 { config, lib, ... }:
 let
@@ -36,6 +38,9 @@ let
 
   policy = {
     allowManagedMcpServersOnly = true;
+    # claude.ai account connectors never load locally; a server wanted from
+    # one is registered in claude.mcp.servers instead. True in any scope wins.
+    disableClaudeAiConnectors = true;
     allowedMcpServers =
       lib.mapAttrsToList (_: s: { serverCommand = argvOf s; }) stdio
       ++ map (c: { serverCommand = c; }) cfg.extraAllowedCommands
@@ -50,7 +55,7 @@ let
       { inherit (s) type url; };
 
   badArgs = lib.concatLists (lib.mapAttrsToList
-    (name: s: map (e: "${name}: ${e}") (lib.filter (e: !(trusted e || lib.elem e s.literalArgs)) s.args))
+    (name: s: map (e: "${name}: ${e}") (lib.filter (e: !(trusted e || lib.elem e s.literalArgs || lib.elem e s.writablePathArgs)) s.args))
     stdio
     ++ map (c: map (e: "extraAllowedCommands: ${e}") (lib.filter (e: !trusted e) (lib.drop 1 c)))
       cfg.extraAllowedCommands);
@@ -67,7 +72,12 @@ let
       literalArgs = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
-        description = "Arguments allowed verbatim although they are not trusted-prefix paths, e.g. a flag or subcommand.";
+        description = "Arguments allowed verbatim although they are not trusted-prefix paths, e.g. a flag or subcommand. No \"/\"; never a file name.";
+      };
+      writablePathArgs = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        description = "Agent-writable paths allowed verbatim as arguments. Each is a deliberate hole in the trusted-prefix rule.";
       };
       # Copied into ~/.claude.json only; the policy does not compare env and
       # the files under /etc are world-readable, so never put a secret here.
@@ -109,7 +119,15 @@ in
       }
       {
         assertion = badArgs == [ ];
-        message = "claude.mcp: every argument must be an absolute path under ${toString trustedPrefixes} or listed in literalArgs; offending: ${toString badArgs}";
+        message = "claude.mcp: every argument must be an absolute path under ${toString trustedPrefixes} or listed in literalArgs or writablePathArgs; offending: ${toString badArgs}";
+      }
+      {
+        assertion = lib.all (s: !(lib.any (lib.hasInfix "/") s.literalArgs)) (lib.attrValues stdio);
+        message = "claude.mcp: literalArgs must not hold a path; declare an agent-writable path in writablePathArgs";
+      }
+      {
+        assertion = lib.all (s: lib.all (p: lib.hasPrefix "/" p && !hasDotDot p) s.writablePathArgs) (lib.attrValues stdio);
+        message = "claude.mcp: writablePathArgs must be absolute paths without \"..\"";
       }
       {
         assertion = storeLiterals == [ ];

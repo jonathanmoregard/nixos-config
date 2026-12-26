@@ -1,52 +1,30 @@
-# modules/nixos/nixos-auto-deploy.nix
+# Pull-based NixOS auto-deploy from origin/main, with a GitHub webhook as a
+# latency optimisation.
 #
-# Single module subsuming github-webhook + nixos-deploy. Pull-based, with
-# webhook as latency optimization. See spec at the top of the PR for the
-# design + state-machine rationale (poison-latch + ancestor auto-clear,
-# manual-hold, generation-tag halt-on-human-touch).
+# - Idempotent: a run with origin/main unchanged is a no-op.
+# - A failed SHA stays latched until origin/main advances past it
+#   (`git merge-base --is-ancestor`).
+# - Respects rollbacks: if the active system generation is older than the
+#   newest known one, it halts until a forward `nixos-rebuild switch`.
 #
-# - Idempotent: re-running deploy is no-op if origin/main is unchanged.
-# - No re-attempt loop: failed SHAs latched until origin/main advances
-#   past them (verified via `git merge-base --is-ancestor`).
-# - Respects rollbacks: if the active system profile generation is older
-#   than the newest known generation, the service halts. Cleared by
-#   running `nixos-rebuild switch` forward (advances the profile to a
-#   new latest, drift gone, auto-deploy resumes on next tick).
-#
-# FETCH / APPLY SPLIT (issue #389)
-#
-# Applying a configuration needs root; downloading one does not. The
-# network-facing half (pack negotiation, pack parsing, object writing)
-# runs as the `nixos-fetch` system user in its own sandboxed unit,
-# `nixos-deploy-fetch.service`, into a bare repo nobody else writes. Root
-# keeps every decision: lock, hold, rollback guard, poison latch,
-# last-good, notifications, and the switch itself.
-#
-# The split only buys anything if root does not apply whatever the fetch
-# user hands it, so root never reads a ref, a SHA or a checkout from the
-# fetch stage. It works like this:
-#
-#   1. root reads ONE ref from the remote itself (`git ls-remote`,
-#      validated as a 40-hex SHA). That SHA is the deploy decision, and it
-#      rests on the same thing today's deploy rests on: TLS to the remote.
+# Fetch and apply are split: the network-facing half runs as `nixos-fetch` in
+# nixos-deploy-fetch.service, into a bare repo nobody else writes, and root
+# keeps every decision. Root never takes a ref, SHA or checkout from the fetch
+# stage:
+#   1. root reads one ref from the remote itself (`git ls-remote`, validated as
+#      a 40-hex SHA); that SHA is the deploy decision, resting on TLS.
 #   2. root starts the fetch unit and waits for it.
-#   3. root imports exactly that SHA from the fetch user's repo into the
-#      root-owned working tree's own object store. The upload-pack on the
-#      far end of that local transport runs as nixos-fetch (setpriv), so
-#      the fetch user's repo and its config are only ever opened by the
-#      fetch user. Git's content addressing binds the SHA to the whole
-#      tree and history: the fetch user can withhold objects (a failed
-#      tick, retried, never poisoned) but cannot change what the SHA
+#   3. root imports exactly that SHA into its own working tree's object store.
+#      The upload-pack on the far end runs as nixos-fetch, so only the fetch
+#      user opens its repo. Content addressing means the fetch user can
+#      withhold objects (a failed tick, retried) but not change what the SHA
 #      names.
-#   4. root refuses to build a working tree that any other uid owns or
-#      that is group/world-writable.
+#   4. root refuses a working tree another uid owns or that is group- or
+#      world-writable.
 #
-# Rejected: have root trust the fetch stage's branch tip and check it
-# with ancestry plus commit signatures. Commits on main are signed only
-# by GitHub's web-flow key, which signs ANY web-made commit on GitHub,
-# forks included, so a fork commit on top of main would pass both
-# checks. A pinned signing key root could verify offline would let root
-# skip step 1's network read entirely; none exists today.
+# Trusting the fetch stage's tip plus ancestry and signature checks does not
+# work: main's commits are signed by GitHub's web-flow key, which signs any
+# web-made commit, forks included.
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.nixos-auto-deploy;
@@ -61,67 +39,34 @@ let
   # apply to an ssh remote; the production remote is HTTPS.
   gitSshCommand = "ssh -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4${lib.optionalString (cfg.sshKeyFile != null) " -i ${cfg.sshKeyFile} -o IdentitiesOnly=yes"}";
 
-  # Root's side of the import runs this as the "remote" upload-pack. It
-  # ignores the path git passes and serves only the pinned staging repo,
-  # as the fetch user, with no capabilities, so root's git never opens
-  # that repo or reads its config.
-  #
-  # GIT_PROTOCOL is carried across the env reset on purpose: root's own
-  # git sets it (version=2), and v2 is what lets root want a SHA that is
-  # not the staging repo's advertised tip. Dropping it (found by the VM
-  # lane) falls back to v0, where a hostile or merely raced tip makes the
-  # import fail. That fails closed, but it breaks the honest path.
-  uploadPackAsFetchUser = pkgs.writeShellScript "nixos-deploy-upload-pack-as-fetch-user" ''
-    exec ${pkgs.util-linux}/bin/setpriv \
-      --reuid=${fetchUser} --regid=${fetchUser} --clear-groups \
-      --no-new-privs --inh-caps=-all --bounding-set=-all --reset-env \
-      ${pkgs.coreutils}/bin/env GIT_CONFIG_GLOBAL=/dev/null GIT_PROTOCOL="''${GIT_PROTOCOL:-}" \
-      ${pkgs.git}/bin/git-upload-pack --strict --timeout=60 ${stagingRepo}
-  '';
+  # Root's side of the import runs this as the "remote" upload-pack: it ignores
+  # the path git passes and serves only the staging repo, as the fetch user, so
+  # root's git never opens that repo or reads its config. GIT_PROTOCOL survives
+  # the env reset: v2 lets root want a SHA that is not the advertised tip, and
+  # under v0 an honest import fails whenever the tip has moved.
+  uploadPackAsFetchUser = pkgs.writeShellScript "nixos-deploy-upload-pack-as-fetch-user" (import ../../lib/script.nix ./nixos-deploy-upload-pack-as-fetch-user.sh {
+    util_linux = pkgs.util-linux;
+    fetchUser = fetchUser;
+    coreutils = pkgs.coreutils;
+    git = pkgs.git;
+    stagingRepo = stagingRepo;
+  });
 
   fetchScript = pkgs.writeShellApplication {
     name = "nixos-deploy-fetch";
     runtimeInputs = with pkgs; [ git openssh coreutils ];
-    text = ''
-      set -euo pipefail
-      umask 077
-      export GIT_CONFIG_GLOBAL=/dev/null
-      export GIT_TERMINAL_PROMPT=0
-      export HOME=${fetchStateDir}
-      export GIT_SSL_CAINFO=/etc/ssl/certs/ca-bundle.crt
-      repo=${stagingRepo}
-      if [ ! -e "$repo/HEAD" ]; then
-        git init --quiet --bare "$repo"
-      fi
-      # Bound every network op so a stalled TCP/ssh connection (DNS
-      # hang, half-open socket, GitHub blip) ABORTS instead of wedging
-      # the deploy forever while root holds the deploy flock. Incident
-      # 2026-06-14: a fetch stall left nixos-deploy "activating" for 17h,
-      # and every later timer tick hit `flock -n` and silently no-op'd.
-      # ConnectTimeout caps the handshake; ServerAlive* tears down a
-      # connection that goes silent mid-transfer (3 missed 15s probes ->
-      # abort). StrictHostKeyChecking=yes against the pinned github.com
-      # keys (programs.ssh.knownHosts below).
-      export GIT_SSH_COMMAND=${lib.escapeShellArg gitSshCommand}
-      # Belt-and-braces over the keepalives: bound the whole fetch.
-      if ! timeout 120 git --git-dir="$repo" fetch --quiet --no-tags \
-          ${lib.escapeShellArg cfg.remote} \
-          ${lib.escapeShellArg "+refs/heads/${cfg.branch}:refs/heads/${cfg.branch}"}; then
-        echo "git fetch failed or timed out (120s)"
-        exit 1
-      fi
-    '';
+    text = import ../../lib/script.nix ./nixos-deploy-fetch.sh {
+      fetchStateDir = fetchStateDir;
+      stagingRepo = stagingRepo;
+      gitSshCommand = lib.escapeShellArg gitSshCommand;
+      remote = lib.escapeShellArg cfg.remote;
+      heads_branch = lib.escapeShellArg "+refs/heads/${cfg.branch}:refs/heads/${cfg.branch}";
+    };
   };
 
   rebuildStarter = pkgs.writeShellApplication {
     name = "nixos-deploy-rebuild-starter";
-    text = ''
-      set -euo pipefail
-      marker=$1
-      shift
-      printf 'started\n' > "$marker"
-      exec "$@"
-    '';
+    text = builtins.readFile ./nixos-deploy-rebuild-starter.sh;
   };
 
   deployScript = pkgs.writeShellApplication {
@@ -138,201 +83,20 @@ let
       gawk
       findutils
     ];
-    text = ''
-      set -euo pipefail
-      STATE=/var/lib/nixos-deploy
-      mkdir -p "$STATE"
-      touch "$STATE/poison-latch"
-
-      exec {lock_fd}>"$STATE/lock"
-      flock -n "$lock_fd" || { echo "another run in progress; exiting"; exit 0; }
-
-      # One-shot migration: the pull-based rewrite (4ad9306, 2026-05-06)
-      # renamed the previous module's `last-good` state file to
-      # `last-deployed-sha`, orphaning the on-disk `last-good` the docs
-      # advertise — it froze at the old module's final deploy while
-      # deploys kept succeeding. The record lives at `last-good` again;
-      # carry a pre-rename value forward (clobbering the frozen copy)
-      # so the first post-fix tick stays a no-op, and remove the old
-      # name so no second stale file is left behind.
-      if [ -e "$STATE/last-deployed-sha" ]; then
-        mv "$STATE/last-deployed-sha" "$STATE/last-good"
-      fi
-
-      if [ -e "$STATE/manual-hold" ]; then
-        echo "manual-hold present; halting"
-        echo "  to clear: sudo rm $STATE/manual-hold"
-        exit 1
-      fi
-
-      # Rollback guard: respect explicit user rollbacks.
-      #
-      # When the user runs `nixos-rebuild switch --rollback` (or
-      # `nix-env --switch-generation N`), the system profile symlink
-      # points at gen N-1 even though gen N still exists. That's the
-      # canonical "I want to stay on this older generation" signal.
-      # Auto-deploy must not clobber it by re-applying origin/main.
-      #
-      # nix-env --list-generations marks the active generation with
-      # "(current)"; the highest-numbered line is the newest. If active
-      # < latest, the user pinned an older gen — halt.
-      #
-      # The previous design compared /run/current-system store-hash to
-      # a recorded toplevel path; that fired on any local rebuild,
-      # including identical-source rebuilds that just happened to
-      # produce a different drv hash, and required manual state-file
-      # deletion to recover. Generation comparison is what Nix already
-      # uses to model rollback, so the check costs nothing extra.
-      #
-      # Resume path: `sudo nixos-rebuild switch` forward — that
-      # advances the profile to a new latest, active==latest again,
-      # auto-deploy proceeds on the next tick.
-      gens=$(nix-env --list-generations -p /nix/var/nix/profiles/system)
-      active_gen=$(echo "$gens" | awk '/\(current\)/ {print $1}')
-      latest_gen=$(echo "$gens" | awk 'END {print $1}')
-      if [ -n "$active_gen" ] && [ -n "$latest_gen" ] && [ "$active_gen" -lt "$latest_gen" ]; then
-        echo "active system generation $active_gen < latest $latest_gen; halting"
-        echo "  (rollback in effect; refusing to clobber)"
-        echo "  to resume: sudo nixos-rebuild switch"
-        exit 0
-      fi
-
-      # Idempotency input: SHA of the last successfully-deployed commit.
-      recorded_sha=""
-      { IFS= read -r recorded_sha || true; } < "$STATE/last-good" 2>/dev/null || true
-
-      cd "${cfg.workingDir}"
-
-      # Step 4: decide WHAT to deploy. Root reads the branch's SHA from
-      # the remote itself: one ref, no objects, and the only network
-      # input root acts on. Everything bulk comes from the fetch stage,
-      # which cannot change what this SHA names (see the header).
-      # Same bounds as the fetch stage (incident 2026-06-14: an unbounded
-      # network op wedged this unit for 17h holding the flock). On
-      # failure: release the flock (exit) and let the next tick retry —
-      # a transient network blip is NOT a poisoned commit.
-      export GIT_SSH_COMMAND=${lib.escapeShellArg gitSshCommand}
-      export GIT_TERMINAL_PROMPT=0
-      if ! ls_remote=$(timeout 60 git ls-remote --exit-code \
-          ${lib.escapeShellArg cfg.remote} ${lib.escapeShellArg "refs/heads/${cfg.branch}"}); then
-        echo "git ls-remote failed or timed out (60s); releasing lock, will retry next tick"
-        exit 1
-      fi
-      target_sha=$(printf '%s\n' "$ls_remote" | awk -v ref=${lib.escapeShellArg "refs/heads/${cfg.branch}"} '$2 == ref {print $1}')
-      if ! printf '%s' "$target_sha" | grep -qxE '[0-9a-f]{40}'; then
-        echo "git ls-remote returned no usable SHA for ${cfg.branch}: ''${ls_remote@Q}; will retry next tick"
-        exit 1
-      fi
-
-      # Step 5a: exact poison match needs no objects; skip before fetching.
-      if grep -qFx "$target_sha" "$STATE/poison-latch"; then
-        echo "$target_sha is poisoned; skipping"
-        exit 0
-      fi
-
-      # Step 5b: the unprivileged fetch stage downloads the objects.
-      if ! ${config.systemd.package}/bin/systemctl start nixos-deploy-fetch.service; then
-        echo "fetch stage failed (nixos-deploy-fetch.service); releasing lock, will retry next tick"
-        exit 1
-      fi
-
-      # Step 5c: import exactly target_sha from the fetch stage into this
-      # root-owned repo. The upload-pack end runs as ${fetchUser}; the lock
-      # fd is closed for it so it cannot hold or grow the lock file.
-      # fsckObjects rejects malformed objects (e.g. `.git` tree entries)
-      # before they land. A missing object is a retry, not a poisoned SHA.
-      if ! git -c fetch.fsckObjects=true -c protocol.version=2 \
-          fetch --quiet --no-tags --no-write-fetch-head \
-          --upload-pack=${uploadPackAsFetchUser} \
-          "file://${stagingRepo}" "+$target_sha:refs/nixos-deploy/incoming" \
-          {lock_fd}>&-; then
-        echo "import of $target_sha from the fetch stage failed; releasing lock, will retry next tick"
-        exit 1
-      fi
-      if [ "$(git rev-parse --verify --quiet 'refs/nixos-deploy/incoming^{commit}')" != "$target_sha" ]; then
-        echo "imported ref does not name $target_sha; refusing, will retry next tick"
-        exit 1
-      fi
-      # Keep `git log origin/${cfg.branch}` in this tree truthful for humans.
-      git update-ref "refs/remotes/origin/${cfg.branch}" "$target_sha"
-
-      # Step 5d: poison-latch auto-clear (needs the imported history).
-      if [ -s "$STATE/poison-latch" ]; then
-        all_ancestors=true
-        while read -r poisoned; do
-          [ -z "$poisoned" ] && continue
-          if ! git merge-base --is-ancestor "$poisoned" "$target_sha" 2>/dev/null; then
-            all_ancestors=false
-            break
-          fi
-        done < "$STATE/poison-latch"
-        if $all_ancestors; then
-          echo "all latched SHAs are ancestors of $target_sha; clearing poison-latch"
-          : > "$STATE/poison-latch"
-        fi
-      fi
-
-      # Step 6: idempotency. recorded_sha was read at the top of the script.
-      if [ -n "$recorded_sha" ] && [ "$target_sha" = "$recorded_sha" ]; then
-        echo "already at $target_sha; no-op"
-        exit 0
-      fi
-
-      # Step 7: deploy — but only from a tree no other uid can modify.
-      # Checked, not assumed: if anything in the working tree (or a
-      # directory above it) is owned by a non-root uid or is group/world
-      # writable, that uid could change what root evaluates between this
-      # reset and the build. Not the commit's fault, so no poison.
-      foreign=$(find "$PWD" -xdev \( ! -uid 0 -o \( ! -type l -perm /022 \) \) -print -quit)
-      dir=$PWD
-      while [ -z "$foreign" ] && [ "$dir" != / ]; do
-        dir=$(dirname "$dir")
-        if [ "$(stat -c %u "$dir")" != 0 ] || [ $((8#$(stat -c %a "$dir") & 8#022)) -ne 0 ]; then
-          foreign=$dir
-        fi
-      done
-      if [ -n "$foreign" ]; then
-        echo "refusing to build $target_sha: $foreign is owned by a non-root uid or group/world-writable"
-        echo "  fix ownership/modes under $PWD (expected root-owned, no g/o write); next tick retries"
-        exit 1
-      fi
-      echo "deploying $target_sha"
-      git reset --hard "$target_sha"
-      rebuild_marker=$(mktemp "$STATE/rebuild-started.XXXXXX")
-      trap 'rm -f "$rebuild_marker"' EXIT
-      set +e
-      ${memoryRunner}/bin/nix-memory-run --nonblock -- \
-        ${rebuildStarter}/bin/nixos-deploy-rebuild-starter "$rebuild_marker" \
-        nixos-rebuild switch --flake ".#${cfg.flakeAttr}"
-      deploy_rc=$?
-      set -e
-      rebuild_started=0
-      if [ -s "$rebuild_marker" ]; then
-        rebuild_started=1
-      fi
-      if [ "$deploy_rc" -eq 0 ]; then
-        # Record the deployed SHA in `last-good` — both the idempotency
-        # input for the next tick AND the operator-facing "what's on the
-        # box" record documented in CLAUDE.md's Deploy workflow. The
-        # generation comparison above is what catches a human-driven
-        # rollback — toplevel-hash tracking is no longer needed.
-        printf '%s\n' "$target_sha" > "$STATE/last-good"
-        touch "$STATE/has-deployed"
-        # Trigger desktop notification (path-watcher in user systemd
-        # picks this up; notify-send in the user service).
-        touch "$STATE/notify-success"
-        echo "deploy success: $target_sha"
-        exit 0
-      elif [ "$deploy_rc" -eq 75 ] && [ "$rebuild_started" -eq 0 ]; then
-        echo "deploy deferred: another memory-heavy job is active"
-        exit 0
-      else
-        echo "$target_sha" >> "$STATE/poison-latch"
-        touch "$STATE/notify-failure"
-        echo "deploy FAILED: $target_sha latched as poisoned"
-        exit 1
-      fi
-    '';
+    text = import ../../lib/script.nix ./nixos-deploy.sh {
+      workingDir = cfg.workingDir;
+      gitSshCommand = lib.escapeShellArg gitSshCommand;
+      remote = lib.escapeShellArg cfg.remote;
+      heads_branch = lib.escapeShellArg "refs/heads/${cfg.branch}";
+      branch = cfg.branch;
+      package = config.systemd.package;
+      fetchUser = fetchUser;
+      uploadPackAsFetchUser = uploadPackAsFetchUser;
+      stagingRepo = stagingRepo;
+      memoryRunner = memoryRunner;
+      rebuildStarter = rebuildStarter;
+      flakeAttr = cfg.flakeAttr;
+    };
   };
 in
 {
@@ -434,11 +198,9 @@ in
       message = "services.nixos-auto-deploy requires services.buildCoordination.enable";
     }];
 
-    # GitHub's published SSH host keys
-    # (docs.github.com "GitHub's SSH key fingerprints"). Written to
-    # /etc/ssh/ssh_known_hosts, which root's deploy fetch checks with
-    # StrictHostKeyChecking=yes. If GitHub rotates a key, the fetch fails
-    # loudly; update the key here.
+    # GitHub's published SSH host keys, checked by the deploy fetch with
+    # StrictHostKeyChecking=yes. If GitHub rotates a key the fetch fails loudly;
+    # update it here.
     programs.ssh.knownHosts = {
       github-ed25519 = {
         hostNames = [ "github.com" ];
@@ -467,34 +229,17 @@ in
         Type = "oneshot";
         ExecStart = "${deployScript}/bin/nixos-deploy";
         StateDirectory = "nixos-deploy";
-        # Hard backstop independent of the in-script `timeout` on the
-        # fetch: bounds the ENTIRE run, so a hang anywhere downstream
-        # (a `nixos-rebuild switch` wedged on an unreachable substituter,
-        # say) can't hold the deploy lock indefinitely the way the
-        # 2026-06-14 fetch stall did (17h "activating"). 60min
-        # comfortably exceeds any real cached/semi-cached switch; a
-        # truly cold full rebuild that needs longer is retried on the
-        # next timer tick (more in cache by then).
-        #
-        # Conscious tradeoff (the alternative — no backstop — reopens the
-        # unbounded-wedge hole for every non-fetch hang): on expiry
-        # systemd SIGTERMs then SIGKILLs the run. Almost always that
-        # lands in the long build phase (harmless — no system change).
-        # The narrow risk is a cold build that burns ~59min then gets
-        # killed mid `switch-to-configuration`, leaving a half-applied
-        # generation. That is recoverable, not bricking:
-        # switch-to-configuration is re-entrant, last-good is
-        # only written on SUCCESS, so the next tick re-runs switch to the
-        # SAME target_sha and re-converges. Net: bounded-wedge +
-        # self-healing beats unbounded-wedge.
+        # Bounds the whole run, so a hang anywhere (a switch wedged on an unreachable
+        # substituter) cannot hold the deploy lock indefinitely. A kill mid
+        # switch-to-configuration is recoverable: it is re-entrant and last-good is
+        # written only on success, so the next tick re-converges on the same SHA.
         TimeoutStartSec = "60min";
       };
     };
 
-    # The network half. Same shape as claude-runtime-deploy's
-    # claude-deploy user: a system user with no home, owning only its own
-    # state. It can write nothing root builds from (DAC: /etc/nixos is
-    # root-owned; sandbox: ProtectSystem=strict besides).
+    # The network half: a system user with no home, owning only its own state. It
+    # can write nothing root builds from (/etc/nixos is root-owned, and
+    # ProtectSystem=strict besides).
     users.groups.${fetchUser} = { };
     users.users.${fetchUser} = {
       isSystemUser = true;
@@ -552,10 +297,9 @@ in
       };
     };
 
-    # Webhook receiver — adnanh/webhook (pkgs.webhook) via NixOS module.
-    # Templates the HMAC secret from $WEBHOOK_SECRET at request time, no
-    # secret in /nix/store. Fires `sudo systemctl start nixos-deploy`
-    # exactly the same as the timer would.
+    # Webhook receiver (adnanh/webhook). The HMAC secret is templated from
+    # $WEBHOOK_SECRET at request time, never in the store. It starts nixos-deploy
+    # exactly as the timer does.
     services.webhook = lib.mkIf cfg.webhook.enable {
       enable = true;
       enableTemplates = true;
@@ -595,16 +339,10 @@ in
       };
     };
 
-    # Public ingress for the webhook: Tailscale Funnel on the webhook port,
-    # so GitHub reaches https://<host>.<tailnet>.ts.net/hooks/github-deploy.
-    # Previously set once by hand (scripts/install.sh phase 6), which left
-    # a new host (tuxedo) with a listening webhook nobody could reach —
-    # deploys fell back to the hourly timer. Serve config persists in
-    # tailscaled state; re-applying it each boot is idempotent.
-    #
-    # Waits out tailscaled startup. A host that was never
-    # `tailscale up`'d (VM, fresh install) is skipped, not failed: there is
-    # no ingress to configure until a human authenticates the node.
+    # Public ingress for the webhook: Tailscale Funnel, so GitHub reaches
+    # https://<host>.<tailnet>.ts.net/hooks/github-deploy. Re-applied each boot,
+    # which is idempotent. A host never `tailscale up`'d (VM, fresh install) is
+    # skipped, not failed.
     systemd.services.nixos-deploy-funnel = lib.mkIf (cfg.webhook.enable && config.services.tailscale.enable) {
       description = "Tailscale Funnel ingress for the deploy webhook";
       after = [ "tailscaled.service" "network-online.target" ];
@@ -616,24 +354,9 @@ in
         RemainAfterExit = true;
         TimeoutStartSec = "6min";
       };
-      script = ''
-        state=""
-        for _ in $(seq 60); do
-          state=$(tailscale status --json 2>/dev/null | jq -r '.BackendState // empty' || true)
-          # Only the transient startup states are worth waiting on;
-          # NeedsLogin/Stopped won't change without a human.
-          case "$state" in
-            ""|NoState|Starting) sleep 5 ;;
-            *) break ;;
-          esac
-        done
-        if [ "$state" != Running ]; then
-          echo "tailscale not running (state: ''${state:-unknown}); skipping funnel"
-          exit 0
-        fi
-        tailscale funnel --bg ${toString cfg.webhook.port}
-        tailscale funnel status
-      '';
+      script = import ../../lib/script.nix ./tailscale.sh {
+        port = toString cfg.webhook.port;
+      };
     };
 
     # EnvironmentFile feeds WEBHOOK_SECRET into the webhook process env so
@@ -678,23 +401,20 @@ in
         description = "Desktop notification: nixos-deploy success";
         serviceConfig = {
           Type = "oneshot";
-          ExecStart = pkgs.writeShellScript "deploy-notify-success" ''
-            set -e
-            SHA=$(${pkgs.coreutils}/bin/head -1 /var/lib/nixos-deploy/last-good 2>/dev/null || echo unknown)
-            ${pkgs.libnotify}/bin/notify-send -u low "nixos-deploy" "Applied $SHA"
-          '';
+          ExecStart = pkgs.writeShellScript "deploy-notify-success" (import ../../lib/script.nix ./deploy-notify-success.sh {
+            coreutils = pkgs.coreutils;
+            libnotify = pkgs.libnotify;
+          });
         };
       };
       nixos-deploy-notify-failure = {
         description = "Desktop notification: nixos-deploy failure";
         serviceConfig = {
           Type = "oneshot";
-          ExecStart = pkgs.writeShellScript "deploy-notify-failure" ''
-            set -e
-            SHA=$(${pkgs.coreutils}/bin/tail -1 /var/lib/nixos-deploy/poison-latch 2>/dev/null || echo unknown)
-            ${pkgs.libnotify}/bin/notify-send -u critical "nixos-deploy FAILED" \
-              "Commit $SHA failed activation. Recovery: sudo nixos-rebuild switch --rollback"
-          '';
+          ExecStart = pkgs.writeShellScript "deploy-notify-failure" (import ../../lib/script.nix ./deploy-notify-failure.sh {
+            coreutils = pkgs.coreutils;
+            libnotify = pkgs.libnotify;
+          });
         };
       };
     };

@@ -46,11 +46,10 @@ class RateLimited(Retry):
     """A Retry that also knows nothing else will get through this run."""
 
 
-# What the publisher decided about one entry; the queue reads these fields
-# and nothing else. FINISHED retires; RETRY and INCOMPLETE take the same
-# transition and differ only in wording and whether paths were uploaded.
-# `not_before` overrides the backoff, `halt` ends the run. See the Queue
-# mechanics section of modules/nixos/cache-publisher.nix.
+# What the publisher decided about one entry; the queue reads only these
+# fields. FINISHED retires; RETRY and INCOMPLETE take the same transition and
+# differ only in wording and whether paths were uploaded. `not_before`
+# overrides the backoff, `halt` ends the run.
 FINISHED, RETRY, INCOMPLETE = "finished", "retry", "incomplete"
 Outcome = collections.namedtuple("Outcome", "kind pushed reason not_before halt")
 Outcome.__new__.__defaults__ = (None, False)
@@ -70,21 +69,15 @@ NIX_CONFIG_FRESH = NIX_CONFIG + (
     # Pinned, not inherited: untrusted builders run as cache-publisher.
     "sandbox = true\n"
     "sandbox-fallback = false\n"
-    # Off, and pinned so the host's `use-cgroups = true` cannot leak in: this
-    # unit has no Delegate=yes, so systemd owns its cgroup and every build died
-    # with `creating cgroup ...: Permission denied`, reported only as
-    # `skip <repo>#<attr>: nix build failed`. Gate (e) could then never run and
-    # the publisher pushed 0 paths for any repo needing a download (observed
-    # 2026-11-06 on voquill). Isolation here is `sandbox = true` above, not
-    # cgroups, which only do accounting and cleanup.
+    # Off, and pinned so the host's `use-cgroups = true` cannot leak in: the
+    # unit has no Delegate=yes, so creating a cgroup fails and every build with
+    # it. Isolation is `sandbox = true`; cgroups only do accounting and cleanup.
     "use-cgroups = false\n"
     "extra-sandbox-paths =\n"
     "builders =\n"
     "accept-flake-config = false\n"
     "allow-unsafe-native-code-during-evaluation = false\n"
     "plugin-files =\n"
-    # Restricted evaluation: only these URI prefixes may be fetched at eval
-    # time. No file://, no path:, no arbitrary hosts.
     "restrict-eval = true\n"
     "allowed-uris = github: https://github.com/ https://api.github.com/ "
     "https://codeload.github.com/ https://channels.nixos.org/ https://releases.nixos.org/\n")
@@ -95,16 +88,11 @@ NIX_CONFIG_FRESH = NIX_CONFIG + (
 CANDIDATES_APPLY = ('ps: builtins.mapAttrs (n: p: { drv = p.drvPath; '
                     'outs = map (o: (builtins.getAttr o p).outPath) (p.outputs or ["out"]); }) ps')
 
-# A network-shaped nix failure is a "not now", never a verdict about the repo:
-# Skip writes `done` and the sha is never reconsidered, so a needle missing
-# here loses a repo permanently and silently. Erring towards retry costs only
-# bounded attempts until the 48 h expiry, and no gate is weakened either way.
-# "unable to download" is the load-bearing one: nix wraps the HTTP status of a
-# `github:` archive fetch inside "Failed to open archive (Source threw
-# exception: error: unable to download ...: HTTP error 403)", so anonymous rate
-# limiting (GitHub answers 403, not 429) is already caught by the prefix rather
-# than by a status needle. "failed to fetch git repository" is the shape that
-# carries no status at all — measured on nix 2.34.9; both are pinned by tests.
+# A network-shaped nix failure means "not now", never a verdict: Skip writes
+# `done` and the sha is never reconsidered, while a retry costs only bounded
+# attempts until expiry. "unable to download" also covers GitHub's anonymous
+# rate limit, which nix reports as an HTTP 403 inside that message; "failed to
+# fetch git repository" carries no status at all. Both are pinned by tests.
 TRANSIENT = ("unable to download", "http error 404", "could not resolve host", "couldn't resolve host",
              "timeout", "timed out", "connection refused", "network is unreachable",
              "http error 5", "http error 429", "temporary failure",
@@ -112,17 +100,16 @@ TRANSIENT = ("unable to download", "http error 404", "could not resolve host", "
 
 
 # A flake-stated drvPath reaches nix as a positional argument, so it must not
-# be able to act as a flag (`--version` exits 0 with non-JSON). Deliberately
-# loose: a false negative here stops publication silently.
+# be able to act as a flag (`--version` exits 0 with non-JSON). Kept loose: a
+# false negative here stops publication silently.
 DRV_PATH_RE = re.compile(r"^/nix/store/[^/\s]+\.drv$")
 
 
 def store_path(p):
-    """Absolute store path for a name `nix derivation show` may give either way.
-
-    The pinned Nix (json v4) keys its graph and its output paths by basename;
-    other versions use absolute paths. Everything else here works in absolute
-    paths. Apply at every edge that reads that JSON."""
+    """Absolute path for a store name from `nix derivation show`, which keys
+    by basename in the pinned Nix (json v4) and by absolute path in others.
+    The rest of this script uses absolute paths, so apply it wherever that JSON
+    is read."""
     return p if p.startswith("/") else f"/nix/store/{p}"
 
 
@@ -133,7 +120,7 @@ def nix_error(args, stderr):
     return Retry(msg) if any(t in low for t in TRANSIENT) else Skip(msg)
 
 
-# ── real side effects (tests replace these) ─────────────────────────────────
+# Real side effects; tests substitute this class.
 
 class World:
     def __init__(self, cfg):
@@ -153,9 +140,6 @@ class World:
 
     def nix(self, args):
         env = dict(os.environ)
-        # No credentials may reach the evaluator: a token would let it fetch
-        # private repos. The anonymous GitHub checks are the primary gate;
-        # this keeps the evaluator unable to see private content at all.
         env["NIX_CONFIG"] = NIX_CONFIG_FRESH
         p = subprocess.run(["nix", "--extra-experimental-features", "nix-command flakes", *args],
                            capture_output=True, text=True, env=env, timeout=1800)
@@ -189,8 +173,6 @@ class World:
     def now(self):
         return time.time()
 
-
-# ── gates ───────────────────────────────────────────────────────────────────
 
 class Publisher:
     def __init__(self, cfg, world, log=print, input_cache=None):
@@ -276,9 +258,8 @@ class Publisher:
         return (m.group(1), m.group(2)) if m else None
 
     def locked_github_repo(self, name, locked):
-        """One lock node as (owner, repo, rev), or None when it names no
-        GitHub repo but is an allowlisted source. Every unsupported shape is
-        rejected here and named; nothing falls through silently."""
+        """One lock node as (owner, repo, rev), or None for an allowlisted
+        non-GitHub source. Every other shape raises a Skip that names it."""
         t = locked.get("type")
         if t == "github":
             if locked.get("host") not in (None, "github.com"):
@@ -405,11 +386,9 @@ class Publisher:
                 if isinstance(v, dict) and isinstance(v.get("outs"), list) and v.get("drv")}
 
     def drv_outputs(self, drv):
-        """Output paths `drv` itself declares, from the anonymous store.
-
-        Invariant (gate d): an uploaded path is one the audited derivation
-        declares. The flake states drvPath and outPath independently, so
-        `c["outs"]` carries no provenance and never decides an upload."""
+        """Output paths `drv` itself declares, from the anonymous store (gate d).
+        The flake states drvPath and outPath separately, so its `outs` never
+        decide an upload."""
         if not DRV_PATH_RE.match(drv):
             raise Skip(f"drvPath {drv!r} is not a store derivation path")
         try:
@@ -432,18 +411,12 @@ class Publisher:
 
     def select(self, outs):
         """Outputs worth pushing: valid locally, built here, not FOD, not
-        upstream, and with more than min_nar bytes of closure that
-        cache.nixos.org does not already serve (the "compiled code" test:
-        a text-only repo's outputs are tiny, a wrapper around locally built
-        libraries is not).
+        upstream, with more than min_nar bytes of closure cache.nixos.org lacks.
 
-        Returns (keep, incomplete). Invariant: availability is not a verdict —
-        `incomplete` means local state can still change this answer, so the
-        caller must not retire the commit."""
+        Returns (keep, incomplete). `incomplete` means local state can still
+        change the answer, so the caller must not retire the commit."""
         info = self.path_info(outs)
         upstream = self.upstream_set([p for p in outs if info.get(p)])
-        # Decided once, single exit below: this flag previously had a return
-        # of its own per filter, and the same defect appeared in each in turn.
         incomplete = any(not info.get(p) for p in outs)
         keep = []
         for p in outs:
@@ -477,14 +450,11 @@ class Publisher:
     def audit_build_graph(self, drv):
         """Prove every byte the build consumed is public.
 
-        Eval-time sources are proven by the anonymous fresh-store evaluation.
-        Build-time fetches (fixed-output derivations) are pinned only by
-        hash, and Nix keys downstream output paths on that hash, not on the
-        URL: a FOD whose hash matches private content already in the local
-        store would make a "public" recipe yield a local output built from
-        private bytes. So each FOD must be served by cache.nixos.org, or be
-        downloaded anonymously into the fresh store right now (Nix verifies
-        the hash). A URL or host is never taken as proof."""
+        Eval-time sources are proven by the anonymous evaluation. A fixed-output
+        derivation is pinned only by hash, and downstream paths key on the hash,
+        not the URL, so a FOD matching private content in the local store would
+        feed private bytes into a public recipe. So each FOD must be on
+        cache.nixos.org or downloaded anonymously into the fresh store now."""
         graph = json.loads(self.w.nix(["derivation", "show", *self.fresh(), "--recursive", drv]))
         graph = graph.get("derivations", graph)
         fods = []
@@ -515,11 +485,8 @@ class Publisher:
             self.w.nix(["build", *self.fresh(), "--no-link", *missing])
 
     def decide(self, owner, repo, sha):
-        """The only boundary between policy and queue mechanics.
-
-        Skip / Retry / RateLimited are how the gates abort from depth; they
-        all end here and become one explicit Outcome, so the queue never has
-        to infer state from an exception type or a log line."""
+        """The only boundary between policy and queue mechanics: the gates' Skip,
+        Retry and RateLimited all end here as one explicit Outcome."""
         try:
             pushed, incomplete = self.publish(owner, repo, sha)
         except RateLimited as e:
@@ -586,10 +553,6 @@ class Publisher:
         return pushed, incomplete
 
 
-
-
-# ── spool driver ────────────────────────────────────────────────────────────
-
 def read_entry(path):
     """Read a spool entry without following symlinks or blocking on FIFOs:
     jonathan controls what lands in the spool, the publisher's user must not
@@ -626,7 +589,6 @@ def run(cfg, world, log=print):
     spool, state = cfg["spool"], cfg["state"]
     for d in ("pending", "done"):
         os.makedirs(os.path.join(state, d), exist_ok=True)
-    # 1. ingest spool files into pending state (dedupe; done entries dropped)
     for name in sorted(os.listdir(spool)):
         f = os.path.join(spool, name)
         line = read_entry(f)
@@ -644,7 +606,7 @@ def run(cfg, world, log=print):
         pf = os.path.join(state, "pending", k)
         if not os.path.exists(pf):
             write_json(pf, {"entry": line, "first": world.now(), "next": 0, "tries": 0})
-    # 2. keep the anonymous evaluation store bounded: drop it daily
+    # Garbage-collect the anonymous evaluation store daily to keep it bounded.
     marker = os.path.join(state, "evalstore-gc")
     if os.path.isdir(cfg["eval_store"]) and (
             not os.path.exists(marker) or world.now() - os.path.getmtime(marker) > 86400):
@@ -654,7 +616,6 @@ def run(cfg, world, log=print):
             log(f"evalstore gc failed: {e}")
         with open(marker, "w"):
             pass
-    # 3. process due pending entries
     icache_path = os.path.join(state, "input-cache.json")
     try:
         icache = read_json(icache_path)
@@ -677,10 +638,9 @@ def run(cfg, world, log=print):
         o = pub.decide(owner, repo, sha)
         if o.pushed:
             log(f"pushed {len(o.pushed)} path(s) for {at}" + "".join(f"\n  {p}" for p in o.pushed))
-        # One state transition for everything that is not finished. Rate
-        # limiting differs only in supplying its own next-attempt time and
-        # halting the run; keeping it on a branch of its own is what let it
-        # skip the attempt count and the expiry.
+        # One state transition for everything not finished. Rate limiting only
+        # supplies its own next-attempt time and halts the run; it still counts
+        # attempts and expires.
         if o.kind == FINISHED:
             log(f"done {at}: {o.reason or f'pushed {len(o.pushed)} path(s)'}")
             retire = True

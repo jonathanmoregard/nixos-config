@@ -9,7 +9,6 @@
     max-free = 1073741824; # 1 GiB in bytes
   };
 
-  # Compressed RAM swap — good for memory pressure
   zramSwap.enable = true;
 
   # Additional disk swap for heavy nix builds

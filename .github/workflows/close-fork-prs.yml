@@ -1,27 +1,13 @@
-# .github/workflows/close-fork-prs.yml
-#
-# This repo does NOT accept external contributions. Fork PRs are
-# auto-closed with a comment pointing the would-be contributor at
-# the issue tracker.
-#
-# Trigger: pull_request_target (runs base-branch code only). The job
-# below intentionally does NOT check out the PR head and does NOT
-# invoke nix/build/anything that could evaluate PR-controlled code.
-# It only inspects PR metadata + calls the gh API. Safe even on
-# fork-authored PRs.
-#
-# Runner: ubuntu-latest. Metadata-only job, no Nix needed; running on
-# a GitHub-hosted runner is correct (no privilege, no persistent state).
+# Closes fork PRs with a comment: this repo accepts no external contributions.
+# pull_request_target runs base-branch code; the job reads PR metadata and calls
+# the gh API only.
 name: close-fork-prs
 
-# zizmor: ignore[dangerous-triggers] — metadata-only job, never checks out
-# or runs PR code (see header); this trigger is how fork PRs get closed.
+# zizmor: ignore[dangerous-triggers] — the job never checks out or runs PR code.
 on:  # zizmor: ignore[dangerous-triggers]
   pull_request_target:
     types: [opened, reopened]
 
-# Least privilege: nothing at workflow level; the job below gets
-# exactly what it uses.
 permissions: {}
 
 jobs:

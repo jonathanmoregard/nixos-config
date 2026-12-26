@@ -1,19 +1,7 @@
-# vm-autodoro: launcher + shared pre-push reload hook.
-#
-# File-level assertions only. Probing autodoro.service via
-# `systemctl --user` runs into the same user@1000.service / PAM
-# session timing issue noted in the earlier monolithic test, so we
-# stick to file existence + content greps which are deterministic
-# and run before any session is required.
-#
-# What we check:
-#   - pre-push hook present, executable, in the global hooks dir
-#     (matching core.hooksPath set in home/jonathan.nix)
-#   - shared hook composed by home/git-hooks.nix carries the
-#     autodoro-reload dispatch (from home/autodoro.nix)
-#   - hook exits 0 unconditionally so a per-dispatch error never
-#     blocks the push itself
-#   - hook body is syntactically valid bash
+# vm-autodoro: the shared pre-push hook composed by home/git-hooks.nix sits in
+# the global hooks dir, carries the autodoro-reload dispatch, always exits 0 and
+# parses. File checks only: probing autodoro.service through `systemctl --user`
+# runs into user@1000.service / PAM session timing.
 #
 # Run: nix build .#checks.x86_64-linux.vm-autodoro -L
 { pkgs, inputs }:
@@ -31,7 +19,6 @@
     # Unconditional exit 0 so any dispatch failure never blocks the push.
     workstation.succeed(f"grep -q '^exit 0$' {hook}")
 
-    # Syntax gate: bash must parse the composed hook.
     workstation.succeed(f"${pkgs.bash}/bin/bash -n {hook}")
   '';
 }

@@ -1,24 +1,21 @@
 # shellcheck shell=bash
-# security-batch runner: research-agent weekly sweep (runs under
-# modules/nixos/security-batch.nix; contract in that file's header).
+# security-batch runner (contract: security-batch.nix): weekly sweep of the
+# research-agent and scraper microVMs.
 #
-# 1. vulnix on both microVM runner closures. Finding = a CVE with CVSSv3
-#    >= 7.0 that is not in the previous passing run and not accepted.
-#    vulnix alone, not a vulnxscan consensus: vulnxscan adds grype and OSV
-#    downloads (two more network dependencies, ~10x the runtime) for a
-#    weekly diff whose noise is already bounded by "new since last pass".
-#    CVEs NVD has not scored yet are counted, not alerted; once scored >= 7
-#    they appear as new and alert then.
-# 2. systemd-analyze security on the units that confine the guests. Finding
-#    = an exposure score higher than in the previous passing run, unless
-#    accepted.txt allows that unit up to the new score.
+# 1. vulnix on both runner closures. Finding = a CVE with CVSSv3 >= 7.0 not in
+#    the previous passing run and not accepted. CVEs NVD has not scored yet are
+#    counted, not alerted; once scored >= 7 they show up as new. vulnix alone:
+#    vulnxscan adds two network dependencies and ~10x the runtime.
+# 2. systemd-analyze security on the units that confine the guests. Finding =
+#    an exposure score above the previous passing run's, unless accepted.txt
+#    allows that unit up to the new score.
 #
 # accepted.txt: one finding per line, `#` comments.
-#   CVE-2025-12345            why it does not apply
+#   CVE-2025-12345                why it does not apply
 #   microvm@scraper.service 9.6   why the regression is fine
 #
-# Exit: 0 clean (also: first run, which seeds), 1 new findings, 3 a tool
-# failed (every step still runs). summary.txt: counts and IDs only.
+# Exit: 0 clean (also the seeding first run), 1 new findings, 3 a tool failed
+# (every step still runs).
 set -euo pipefail
 
 vms=(research-agent scraper)
@@ -37,7 +34,6 @@ errors=()
 
 accepted_cves=$(grep -oE '^[[:space:]]*CVE-[0-9]{4}-[0-9]+' "$accepted" | tr -d ' \t' | sort -u || true)
 
-# ── 1. vulnix ──
 : > "$run/cves.all"
 for vm in "${vms[@]}"; do
   out="$run/vulnix-$vm.json"
@@ -49,10 +45,9 @@ for vm in "${vms[@]}"; do
     errors+=("vulnix-$vm")
     continue
   fi
-  # Coverage floor: vulnix silently skips closure paths whose .drv is gone,
-  # and an empty scan would pass and become the baseline. Over half the
-  # closure skipped is a tool error. (Relies on vulnix's -vv debug line; if
-  # that wording changes the floor stops tripping, it never false-fails.)
+  # Coverage floor: vulnix silently skips closure paths whose .drv is gone, and
+  # an empty scan would pass and become the baseline. It relies on vulnix's -vv
+  # wording; if that changes the floor stops tripping, but never false-fails.
   total=$(nix-store --query --requisites "$microvms_dir/$vm/current" 2> /dev/null | wc -l)
   skipped=$(grep -c 'Skipping closure path' "$run/vulnix-$vm.err" || true)
   echo "$vm closure=$total skipped=$skipped" >> "$run/coverage.txt"
@@ -71,7 +66,6 @@ if [ -n "$prev" ] && [ -f "$prev/cves.txt" ]; then
   mapfile -t new_cves < <(comm -23 "$run/cves.txt" "$prev/cves.txt" | comm -23 - <(printf '%s\n' "$accepted_cves" | sed '/^$/d'))
 fi
 
-# ── 2. systemd-analyze security ──
 : > "$run/scores.tsv"
 for unit in "${units[@]}"; do
   score=$(systemd-analyze security --no-pager "$unit" 2> /dev/null \
@@ -96,7 +90,6 @@ if [ -n "$prev" ] && [ -f "$prev/scores.tsv" ]; then
   done < "$run/scores.tsv"
 fi
 
-# ── verdict ──
 high=$(wc -l < "$run/cves.txt")
 seed=""; [ -n "$prev" ] || seed=" seeded=yes"
 {

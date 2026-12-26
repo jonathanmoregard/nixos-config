@@ -1,9 +1,7 @@
 # Weekly security sweep of the research-agent and scraper microVMs: new
 # high-CVSS CVEs in their closures, and regressions in the systemd sandbox
 # scores of the units that confine them. Logic and accepted.txt format:
-# research-agent.sh. Proposed in the 2026-10-03 research-agent security
-# review (§7 steps 1-2); the network oracles (step 3) and the monthly canary
-# (step 4) are not here yet.
+# research-agent.sh.
 { config, pkgs, ... }:
 {
   imports = [ ../security-batch.nix ];

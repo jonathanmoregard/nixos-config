@@ -1,4 +1,4 @@
-{ pkgs, lib, ... }:
+{ config, pkgs, lib, ... }:
 let
   desaturateApplet = pkgs.fetchgit {
     url = "https://github.com/linuxmint/cinnamon-spices-applets.git";
@@ -18,13 +18,12 @@ in
     gnome-screenshot
   ];
 
-  # The dconf cursor-theme below only reaches Cinnamon's own pointer. Apps
-  # that load cursors through libXcursor (kitty's I-beam, Chrome) read
-  # Xcursor.theme / XCURSOR_THEME and otherwise fall back to X's tiny core
-  # font glyphs. This exports the theme to them via ~/.Xresources, the
-  # session env and ~/.icons/default. gtk stays off so the dconf
-  # cursor-size, which Muffin multiplies by the UI scale, is untouched;
-  # hosts with UI scaling raise the size (hosts/tuxedo).
+  # The dconf cursor-theme reaches only Cinnamon's own pointer. libXcursor
+  # apps (kitty's I-beam, Chrome) read Xcursor.theme / XCURSOR_THEME and
+  # otherwise fall back to X's core glyphs, so the theme is exported via
+  # ~/.Xresources, the session env and ~/.icons/default. gtk stays off so the
+  # dconf cursor-size, which Muffin multiplies by the UI scale, is untouched;
+  # scaled hosts raise the size (hosts/tuxedo).
   home.pointerCursor = {
     enable = true;
     package = pkgs.bibata-cursors;
@@ -33,24 +32,19 @@ in
     x11.enable = true;
   };
 
-  # Notification sound
   home.file.".local/share/sounds/tink.oga".source = ../assets/sounds/tink.oga;
 
-  # Nemo (GTK) sidebar bookmarks. Format: one URI per line, optional
-  # display name after a space. Nemo reads ~/.config/gtk-3.0/bookmarks
-  # and renders each entry in the file-manager left pane.
+  # Nemo's sidebar bookmarks: one URI per line, optional name after a space.
   home.file.".config/gtk-3.0/bookmarks".text = ''
     file:///home/jonathan/Downloads
     file:///home/jonathan/Dropbox
   '';
 
-  # Install desaturate-all applet from nix store
   home.file.".local/share/cinnamon/applets/desaturate-all@hkoosha" = {
     source = "${desaturateApplet}/desaturate-all@hkoosha/files/desaturate-all@hkoosha";
     recursive = true;
   };
 
-  # KeePassXC autostart
   home.file.".config/autostart/org.keepassxc.KeePassXC.desktop".text = ''
     [Desktop Entry]
     Type=Application
@@ -60,20 +54,10 @@ in
     X-GNOME-Autostart-enabled=true
   '';
 
-  # Beeper autostart
-  home.file.".config/autostart/beeper.desktop".text = ''
-    [Desktop Entry]
-    Type=Application
-    Name=Beeper
-    Exec=beeper
-    Hidden=false
-    X-GNOME-Autostart-enabled=true
-  '';
+  # Beeper's autostart entry is in home/beeper.nix, beside its launcher.
 
-  # CopyQ clipboard manager autostart — without a clipboard manager,
-  # gnome-screenshot --clipboard (Print / Shift+Print bindings below)
-  # writes to the X11 CLIPBOARD selection but the data dies when
-  # gnome-screenshot exits since no app holds the selection.
+  # Without a clipboard manager, gnome-screenshot --clipboard's data dies when
+  # it exits, since nothing holds the CLIPBOARD selection.
   home.file.".config/autostart/copyq.desktop".text = ''
     [Desktop Entry]
     Type=Application
@@ -83,7 +67,6 @@ in
     X-GNOME-Autostart-enabled=true
   '';
 
-  # Dropbox autostart
   home.file.".config/autostart/dropbox.desktop".text = ''
     [Desktop Entry]
     Type=Application
@@ -93,20 +76,12 @@ in
     X-GNOME-Autostart-enabled=true
   '';
 
-  # Voquill autostart intentionally NOT declared here: it is launched by
-  # systemd.user.services.voquill (home/router-services.nix), which execs
-  # `pkgs.voquill` directly. A previous cinnamon autostart entry here pointed at
-  # a stale locally-built binary and raced with the systemd unit on every login
-  # (proposals/2026-05-05-voquill-autostart-race.md).
+  # Wispr Flow writes its own autostart entry while its "Launch at login"
+  # setting is on, so none is declared for it.
 
   # Cinnamon applet configs — written as real files (not symlinks) so applets can read/write them
-  home.activation.cinnamonAppletConfigs = lib.hm.dag.entryAfter ["writeBoundary"] ''
-    # Desaturate-all applet config
-    mkdir -p "$HOME/.config/cinnamon/spices/desaturate-all@hkoosha"
-    DESAT_CFG="$HOME/.config/cinnamon/spices/desaturate-all@hkoosha/desaturate-all@hkoosha.json"
-    rm -f "$DESAT_CFG"
-    cat > "$DESAT_CFG" << 'DESAT_EOF'
-    ${builtins.toJSON {
+  home.activation.cinnamonAppletConfigs = lib.hm.dag.entryAfter ["writeBoundary"] (import ../lib/script.nix ./activation-cinnamon-applet-configs.sh {
+    json = builtins.toJSON {
       saturation = { type = "scale"; default = 0; min = 0; max = 100; step = 1; value = 9; description = "Color saturation"; };
       keybinding = { type = "keybinding"; default = ""; value = "<Super>g"; description = "Shortcut to toggle desaturation effect"; };
       automatic = { type = "switch"; default = false; value = false; description = "Automatic"; tooltip = "Automatically enable and disable the desaturation effect based on the time of day"; };
@@ -114,15 +89,8 @@ in
       end-timechooser = { type = "timechooser"; default = { h = 6; m = 0; s = 0; }; value = { h = 6; m = 0; s = 0; }; description = "Time of day to automatically disable"; dependency = "automatic"; };
       resume-on-startup = { type = "switch"; default = false; value = true; description = "Restore desaturation effect state on startup"; tooltip = "Restore the previously set desaturation state when cinnamon starts"; dependency = "!automatic"; };
       state = { type = "generic"; default = 0; value = false; };
-    }}
-    DESAT_EOF
-
-    # Grouped-window-list pinned apps
-    mkdir -p "$HOME/.config/cinnamon/spices/grouped-window-list@cinnamon.org"
-    GWL_CFG="$HOME/.config/cinnamon/spices/grouped-window-list@cinnamon.org/2.json"
-    rm -f "$GWL_CFG"
-    cat > "$GWL_CFG" << 'GWL_EOF'
-    ${builtins.toJSON {
+    };
+    json2 = builtins.toJSON {
       pinned-apps = {
         type = "generic";
         default = [ "nemo.desktop" "firefox.desktop" "org.gnome.Terminal.desktop" ];
@@ -133,12 +101,10 @@ in
           "google-chrome.desktop"
         ];
       };
-    }}
-    GWL_EOF
-  '';
+    };
+  });
 
   dconf.settings = {
-    # --- Cinnamon shell ---
     "org/cinnamon" = {
       alttab-switcher-delay = 100;
       enabled-applets = [
@@ -176,7 +142,6 @@ in
       picture-options = "zoom";
     };
 
-    # --- Cinnamon desktop ---
     "org/cinnamon/desktop/interface" = {
       gtk-theme = "Mint-Y-Dark-Red";
       icon-theme = "Mint-Y-Red";
@@ -186,7 +151,7 @@ in
       toolkit-accessibility = false;
       clock-use-24h = true;
       font-name = "Ubuntu 10";
-      # Middle mouse is held to dictate (Voquill). The X11 primary-selection
+      # Middle mouse is held to dictate. The X11 primary-selection
       # paste would otherwise fire into whatever is under the pointer.
       # Cinnamon's XSettings exports this key (not org/gnome's) as
       # Gtk/EnablePrimaryPaste, which GTK apps and Chrome obey.
@@ -221,14 +186,13 @@ in
       tile-maximize = true;
     };
 
-    # --- Cinnamon desktop peripherals ---
     "org/cinnamon/desktop/peripherals/keyboard" = {
       delay = lib.gvariant.mkUint32 500;
       repeat-interval = lib.gvariant.mkUint32 30;
     };
 
     "org/cinnamon/desktop/peripherals/touchpad" = {
-      two-finger-scrolling-enabled = true; # key name fix — "scroll-enabled" was silently ignored
+      two-finger-scrolling-enabled = true; # "scroll-enabled" is silently ignored
       natural-scroll = true;
       tap-to-click = true;
       tap-and-drag = true;
@@ -238,7 +202,6 @@ in
       send-events = "enabled";
     };
 
-    # --- Touchpad gestures ---
     "org/cinnamon/gestures" = {
       swipe-down-2 = "PUSH_TILE_DOWN::end";
       swipe-down-3 = "TOGGLE_OVERVIEW::end";
@@ -255,13 +218,11 @@ in
       tap-3 = "MEDIA_PLAY_PAUSE::end";
     };
 
-    # --- Default apps ---
     "org/cinnamon/desktop/default-applications/terminal" = {
       exec = "kitty";
       exec-arg = "-e"; # kitty supports "-e CMD ARGS..." for Nemo "Open in Terminal"
     };
 
-    # --- Night-light ---
     "org/cinnamon/settings-daemon/plugins/color" = {
       night-light-enabled = true;
       night-light-temperature = lib.gvariant.mkUint32 2400;
@@ -270,7 +231,6 @@ in
       night-light-longitude = 18.03;
     };
 
-    # --- Power ---
     "org/cinnamon/settings-daemon/plugins/power" = {
       # lid-close-{ac,battery}-action: owned by home/lid-guard.nix.
       sleep-display-ac = 1800;
@@ -287,13 +247,9 @@ in
 
     # Keybinding for desaturate-all is in the applet config (Super+G)
 
-    # --- Screenshot keybindings ---
-    # Print          → fullscreen to clipboard (gnome-screenshot --clipboard)
-    # Shift+Print    → region select to clipboard (gnome-screenshot --area --clipboard)
-    # CopyQ holds CLIPBOARD after gnome-screenshot exits (see autostart above).
-    # The default media-keys screenshot bindings save to ~/Pictures by default
-    # (no clipboard) — clear them so they don't double-fire alongside the
-    # custom bindings below.
+    # Print: fullscreen to clipboard; Shift+Print: region to clipboard (CopyQ
+    # keeps the selection alive). The default media-keys bindings save to
+    # ~/Pictures, so they are cleared to avoid firing twice.
     "org/cinnamon/desktop/keybindings/media-keys" = {
       screenshot = [ ];
       area-screenshot = [ ];
@@ -319,7 +275,6 @@ in
       command = "${pkgs.gnome-screenshot}/bin/gnome-screenshot --area --clipboard";
     };
 
-    # --- GNOME / GTK settings ---
     "org/gnome/desktop/interface" = {
       gtk-theme = "Mint-Y-Dark-Red";
       icon-theme = "Mint-Y-Red";
@@ -363,7 +318,6 @@ in
       delay = lib.gvariant.mkUint32 500;
     };
 
-    # --- Nemo ---
     "org/nemo/preferences" = {
       show-hidden-files = true;
       enable-delete = true;
@@ -375,7 +329,6 @@ in
     };
   };
 
-  # XDG MIME defaults (matches Mint)
   xdg.mimeApps = {
     enable = true;
     defaultApplications = {
@@ -397,6 +350,9 @@ in
       "video/mpeg" = "vlc.desktop";
       "inode/directory" = "nemo.desktop";
       "x-scheme-handler/magnet" = "org.qbittorrent.qBittorrent.desktop";
+      # Sign-in returns from the browser through this scheme. Wispr's
+      # installer cannot register it itself: this file is read-only.
+      "x-scheme-handler/wispr-flow" = "ai.wispr.Flow.desktop";
       "application/x-bittorrent" = "org.qbittorrent.qBittorrent.desktop";
     };
   };

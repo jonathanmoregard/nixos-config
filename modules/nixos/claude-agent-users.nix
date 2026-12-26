@@ -1,25 +1,7 @@
-# modules/nixos/claude-agent-users.nix
-#
-# Dedicated unprivileged users for AI agents working in worktrees.
-# Threat-model rationale (spec section "Threat model assumptions"):
-#
-#   - The current `gh` wrapper authenticates as jonathan (admin). An AI
-#     agent with shell access in a worktree could otherwise call
-#     `gh pr review --approve <its-own-PR>` and bypass the human-review
-#     gate (admin is in the bypass list for status checks).
-#
-#   - This module creates dedicated `claude-agent-{1,2,3}` users that:
-#       1. Are NOT in `wheel` (no sudo)
-#       2. Have NO `gh` token in their HOME
-#       3. Have NO membership in any privileged group
-#
-#   - The bare repo and worktree directories are group-readable by
-#     `claude-agents` so agents can read/clone/edit their own worktree
-#     but cannot push as jonathan. Each agent uses its own SSH key with
-#     `repo:write` scope only (no admin, no PR-merge approval).
-#
-#   - The `gh` shell wrapper at home/jonathan.nix lives in jonathan's
-#     PATH only, never on a claude-agent's PATH.
+# Unprivileged claude-agent-N users for AI agents working in worktrees: no
+# wheel, no gh token, no privileged group. jonathan's gh keyring holds an admin
+# token (home/gh-host-token.nix), so an agent running as jonathan could approve
+# its own PR.
 { config, lib, pkgs, ... }:
 
 let
@@ -67,9 +49,8 @@ in
   config = lib.mkIf cfg.enable {
     users.groups.claude-agents = { };
 
-    # mkMerge so we can both define agent users via listToAttrs AND
-    # extend jonathan's extraGroups in the same module without a
-    # path-vs-attrset collision at parse time.
+    # mkMerge: the generated agent users and jonathan's extraGroups both define
+    # users.users.
     users.users = lib.mkMerge [
       (lib.listToAttrs (map (n: {
         name = "claude-agent-${toString n}";
@@ -78,17 +59,13 @@ in
       { jonathan.extraGroups = [ "claude-agents" ]; }
     ];
 
-    # Loosen worktree-root permissions so agents can create/edit their
-    # subdirectories. The bare repo at ~/Repos/nixos-config (NOT under
-    # this dir) stays jonathan-owned: agents read it via group, can't
-    # push origin without their own SSH key.
+    # The worktree root is group-writable for the agents; the bare repo, outside
+    # it, stays jonathan's.
     #
-    # The AccountsService keyfiles mark each agent SystemAccount=true so
-    # the LightDM greeter (slick-greeter reads AccountsService) doesn't
-    # list them on the login screen. isNormalUser puts them at UID ≥ 1000,
-    # which AccountsService would otherwise classify as human accounts.
-    # Dir modes mirror what accounts-daemon itself creates; f+ rewrites
-    # the keyfiles every boot in case the daemon normalises them.
+    # SystemAccount=true keyfiles keep agents off the LightDM greeter, which reads
+    # AccountsService and would list UIDs ≥ 1000 as humans. Dir modes mirror what
+    # accounts-daemon creates; f+ rewrites the keyfiles every boot in case the
+    # daemon normalises them.
     systemd.tmpfiles.rules = [
       "d ${cfg.sharedWorktreeRoot} 0775 jonathan claude-agents - -"
       "d /var/lib/AccountsService 0775 root root - -"
