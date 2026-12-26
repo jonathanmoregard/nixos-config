@@ -1,0 +1,161 @@
+# .github/workflows/update-claude-desktop.yml
+#
+# Keeps Claude Desktop current, hands-off. The app comes from the
+# `claude-desktop` flake input (aaddrick/claude-desktop-debian), which
+# repackages Anthropic's official Linux .deb (fetched by hash from
+# downloads.claude.ai). flake.nix pins that input to one of aaddrick's
+# RELEASE TAGS, not to `main`, so only deliberate releases reach the host.
+#
+# Daily: read aaddrick's latest release; when its tag differs from the
+# pinned one, move the pin, build the new package, and open (or refresh)
+# one PR that merges itself once the required CI passes. The owner
+# trusts this vendor channel, so no human review is asked for.
+#
+# The PR is made with a dedicated updater GitHub App's token
+# (UPDATER_APP_*, used by nothing else), not GITHUB_TOKEN: events made
+# with GITHUB_TOKEN start no workflow run, so CI would never run on it,
+# and this repo does not let Actions open PRs at all. Three rulesets make
+# the exemption narrow: 'main' (required CI) has no bypass; 'main: owner
+# review' exempts only that App from review; 'bot branches' lets only that
+# App push to bot/*, so nobody can slip a commit into a PR it will merge.
+# Every bot PR carries the `auto-update` label, so one GitHub filter lists
+# any that are stuck.
+#
+# After merge, nixos-auto-deploy installs it; the app picks the new
+# version up on its next start.
+name: update-claude-desktop
+
+on:
+  schedule:
+    # 04:41 UTC daily. Off-the-hour to dodge the cron stampede on :00.
+    - cron: '41 4 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+env:
+  NIX_CONFIG: |
+    access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+
+concurrency:
+  group: update-claude-desktop
+  cancel-in-progress: true
+
+jobs:
+  update:
+    if: github.repository == 'jonathanmoregard/nixos-config'
+    runs-on: ubuntu-latest
+    # The App's secrets live here; the environment admits main only, so a
+    # dispatch from another ref cannot mint the token.
+    environment: auto-update
+    permissions:
+      contents: read  # GITHUB_TOKEN only reads; the branch and PR use the App token
+    steps:
+      - name: Generate App installation token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: ${{ secrets.UPDATER_APP_ID }}
+          private-key: ${{ secrets.UPDATER_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: DeterminateSystems/determinate-nix-action@7c4cc317e802185875512bfcb68259257279d767 # v3
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          extra-conf: |
+            access-tokens = github.com=${{ secrets.GITHUB_TOKEN }}
+
+      # Same agenix-rekey prewarm as ci.yml: evaluating
+      # nixosConfigurations.<host>.pkgs reaches the per-host rekeyed dirs
+      # through builtins.path, which a fresh runner has not materialised.
+      - name: Prewarm rekeyed secret dirs
+        run: |
+          shopt -s nullglob
+          for dir in secrets/rekeyed/*/; do
+            nix store add-path "${dir%/}"
+          done
+
+      - name: Move the pin to aaddrick's latest release
+        id: pin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$(gh release view -R aaddrick/claude-desktop-debian --json tagName --jq .tagName)"
+          # The tag goes into flake.nix and a PR title: accept only the
+          # project's own release shape, e.g. v3.3.26+claude19.39161.4.
+          if ! [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)*\+claude[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::unexpected release tag shape from aaddrick/claude-desktop-debian"
+            exit 1
+          fi
+          ref="${tag/+/%2B}"
+          old="$(grep -oE 'github:aaddrick/claude-desktop-debian/[^"]+' flake.nix | cut -d/ -f3)"
+          if [ "$old" = "$ref" ]; then
+            echo "update-claude-desktop: already pinned to $tag"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          sed -i "s|github:aaddrick/claude-desktop-debian/[^\"]*|github:aaddrick/claude-desktop-debian/${ref}|" flake.nix
+          nix flake update claude-desktop
+          version="$(nix eval --raw .#nixosConfigurations.tuxedo.pkgs.claude-desktop.version)"
+          # Same closed shape for the version, which also reaches the title.
+          if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+            echo "::error::unexpected Claude Desktop version shape at $tag"
+            exit 1
+          fi
+          echo "update-claude-desktop: pin -> $tag (Claude Desktop $version)"
+          {
+            echo "changed=true"
+            echo "tag=$tag"
+            echo "version=$version"
+          } >> "$GITHUB_OUTPUT"
+
+      # A bump that no longer builds fails here, loudly, instead of opening
+      # a PR that cannot go green.
+      - name: Build the new Claude Desktop
+        if: steps.pin.outputs.changed == 'true'
+        run: nix build --no-link -L .#nixosConfigurations.tuxedo.pkgs.claude-desktop
+
+      # Idempotent: when the bot branch already holds this exact change the
+      # PR is left alone, so its checks are not reset every morning.
+      - name: Open or refresh the PR
+        id: pr
+        if: steps.pin.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          branch: bot/update-claude-desktop
+          base: main
+          add-paths: |
+            flake.nix
+            flake.lock
+          labels: auto-update
+          title: "flake: claude-desktop -> ${{ steps.pin.outputs.version }} (${{ steps.pin.outputs.tag }})"
+          commit-message: |
+            flake: claude-desktop -> ${{ steps.pin.outputs.version }} (${{ steps.pin.outputs.tag }})
+
+            Automated by .github/workflows/update-claude-desktop.yml: the
+            claude-desktop input moves to aaddrick's latest release tag.
+
+            Pre-push checklist:
+            - Type: pure-data
+            - Justification: flake input pin moved to a new release tag, no Nix code changed
+          body: |
+            Automated by `.github/workflows/update-claude-desktop.yml`.
+
+            Moves the `claude-desktop` input to aaddrick/claude-desktop-debian's latest release, `${{ steps.pin.outputs.tag }}` (Claude Desktop `${{ steps.pin.outputs.version }}`). The job built the package before opening this PR.
+
+            Merges itself once the required CI passes. If it stays open, look at its checks first, then its merge state.
+
+      - name: Merge once CI passes
+        if: steps.pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          PR: ${{ steps.pr.outputs.pull-request-number }}
+        run: scripts/automerge-bot-pr.sh "$PR"

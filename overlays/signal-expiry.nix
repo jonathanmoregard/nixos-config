@@ -20,7 +20,7 @@
 # fully local way to know the real deadline — the version string alone
 # doesn't tell you when it was cut.
 #
-# Consumed by .github/workflows/update-signal.yml.
+# Consumed by .github/workflows/update-nixpkgs.yml (its expiry guard).
 final: prev:
 {
   #   check-signal-expiry [flake-ref]     measure <flake-ref>'s locked

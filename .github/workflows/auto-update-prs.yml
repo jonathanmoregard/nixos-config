@@ -53,10 +53,14 @@ jobs:
           # 1. List open auto-merge PRs (number + head ref). headRefName
           #    is the branch name within this repo — fork PRs would need
           #    `owner:branch` form, but this repo doesn't accept forks.
+          #    bot/* PRs are skipped: only the updater App may push there
+          #    (the 'bot branches' ruleset), so update-branch would fail
+          #    on them every time and starve the PRs behind; their own
+          #    daily job rebuilds them on current main anyway.
           prs=$(gh pr list \
             --base main --state open --limit 100 \
             --json number,headRefName,autoMergeRequest \
-            --jq '.[] | select(.autoMergeRequest != null) | "\(.number) \(.headRefName)"')
+            --jq '.[] | select(.autoMergeRequest != null and (.headRefName | startswith("bot/") | not)) | "\(.number) \(.headRefName)"')
 
           if [ -z "$prs" ]; then
             echo "no open auto-merge PRs"

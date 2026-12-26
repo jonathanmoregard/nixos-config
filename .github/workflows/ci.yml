@@ -136,11 +136,15 @@ jobs:
       # asserting max-selection over the zero decoys, that an expired
       # build still MEASURES (exit 0, negative days), and that an
       # unreadable expiry fails loud (tests/signal-expiry.nix). The
-      # update-signal.yml bumper parses this tool's stdout, so a silent
-      # misparse would either spam nixpkgs-bump PRs or go blind at
-      # expiry. Tiny runCommand — seconds.
+      # update-nixpkgs.yml expiry guard parses this tool's stdout, so a
+      # silent misparse would go blind at expiry. Tiny runCommand — seconds.
       - if: needs.preflight.outputs.risk != 'TRIVIAL'
         run: nix build .#checks.x86_64-linux.signal-expiry -L
+      # The updater workflows' merge step refuses non-bot, fork and
+      # unprotected heads, and fails the run on a stale bump PR
+      # (tests/automerge-bot-pr.nix). Tiny runCommand — seconds.
+      - if: needs.preflight.outputs.risk != 'TRIVIAL'
+        run: nix build .#checks.x86_64-linux.automerge-bot-pr -L
       # secret-redact contract (tests/secret-redact.nix): the built CLI
       # with its pinned gitleaks — every gitleaks quirk it handles, every
       # fail-closed exit, and the redaction the ~/.claude output hooks and

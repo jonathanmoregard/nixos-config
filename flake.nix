@@ -27,8 +27,10 @@
     # via nixpkgs. `aaddrick/claude-desktop-debian` repackages the
     # upstream Linux app as `.deb`/`.rpm`/AppImage plus a Nix flake
     # with an `overlays.default` exposing `pkgs.claude-desktop` and
-    # `pkgs.claude-desktop-fhs`. Tracking `main`; flake.lock pins.
-    claude-desktop.url = "github:aaddrick/claude-desktop-debian";
+    # `pkgs.claude-desktop-fhs`. Pinned to a RELEASE TAG (`+` written as
+    # %2B), not `main`, so only deliberate releases reach the host;
+    # .github/workflows/update-claude-desktop.yml moves the tag daily.
+    claude-desktop.url = "github:aaddrick/claude-desktop-debian/v3.3.26%2Bclaude19.39161.4";
     claude-desktop.inputs.nixpkgs.follows = "nixpkgs";
 
     # Lock at or above 0.149.0, the apply_patch security floor.
@@ -477,6 +479,12 @@
           pkgs = pkgsLinux;
           checkScript = pkgsLinux.signal-expiry-check;
         };
+        # The updater workflows' merge step (scripts/automerge-bot-pr.sh):
+        # each refusal and the stale-PR alarm, against a stubbed gh.
+        automerge-bot-pr = import ./tests/automerge-bot-pr.nix {
+          pkgs = pkgsLinux;
+          mergeScript = ./scripts/automerge-bot-pr.sh;
+        };
       };
 
     # Disposable copies of a workstation host (scripts/feature-vm.sh;
@@ -511,8 +519,8 @@
     # `nix run .#check-signal-expiry` — reports how many days remain before
     # the currently-locked signal-desktop hits its 90-day build expiry and
     # starts refusing to connect. Wired into
-    # .github/workflows/update-signal.yml, which bumps nixpkgs when the
-    # runway gets short. See overlays/signal-expiry.nix for why this
+    # .github/workflows/update-nixpkgs.yml, whose daily run fails when the
+    # deployed Signal's runway gets short. See overlays/signal-expiry.nix for why this
     # measures nixpkgs staleness instead of repackaging Signal.
     #
     # `add-secret <name>` — one-command wrapper for the agenix-rekey add
