@@ -35,7 +35,7 @@ in
     Service = {
       Type = "oneshot";
       ExecStartPre = "${waitForGithub}/bin/wait-for-github"
-        + " ${osConfig.services.githubAppBroker.apiUrl} 90";
+        + " ${osConfig.services.githubAppBroker.apiUrl} 120";
       ExecStart = "${mintGhToken}/bin/mint-gh-token %h/.config/github-app/config"
         + " %h/.cache/gh-tokens ${brokerSockets.token}";
       Nice = 5;

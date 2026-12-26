@@ -42,7 +42,8 @@ let
   # Both timers fire in the same second on resume, when the host token has
   # expired. Ordering, not Requires: a failed mint must not stop the local
   # sources. Hosts without the broker have no such unit.
-  tokenUnit = lib.optional config.services.githubAppBroker.enable "gh-token.service";
+  brokerOnHost = config.services.githubAppBroker.enable;
+  tokenUnit = lib.optional brokerOnHost "gh-token.service";
 
   ingestScript = pkgs.writeShellApplication {
     name = "aggregator-ingest";
@@ -74,6 +75,10 @@ in
       # (python's ssl), NIX_SSL_CERT_FILE by nixpkgs' cacert wrappers (gh, git, curl).
       SSL_CERT_FILE = caBundle;
       NIX_SSL_CERT_FILE = caBundle;
+    } // lib.optionalAttrs brokerOnHost {
+      # gh-token.service has already waited for the network. A second wait could
+      # end online with the expired token that mint failed to replace.
+      AGGREGATOR_NETWORK_WAIT_SEC = "0";
     };
     serviceConfig = {
       Type = "oneshot";

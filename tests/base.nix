@@ -3093,13 +3093,6 @@ in
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user reset-failed aggregator-ingest.service; true'"
     )
-    # The VM has no internet, so every unit start would sit out the wrapper's
-    # full network wait. The unit does not set this variable, so the user
-    # manager's environment reaches it; it is unset where the timer is re-armed.
-    workstation.succeed(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "systemctl --user set-environment AGGREGATOR_NETWORK_WAIT_SEC=4'"
-    )
 
     # Each failing run rewrites the failure record from its own ExecStopPost
     # before start returns, so a recorded run is one whose invocation id
@@ -3167,6 +3160,12 @@ in
         f"got is-failed={agg_state!r}"
     )
     agg_assert_recorded("the real wrapper's no-token failure")
+    # gh-token.service has waited already; a second wait here could end online
+    # with a token that is still expired.
+    agg_waits = _re.findall(
+        r"aggregator-ingest: network not reachable after (\d+)s", agg_journal()
+    )
+    assert agg_waits and int(agg_waits[-1]) < 10, f"the ingest waited by itself: {agg_waits}"
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user reset-failed aggregator-ingest.service'"
@@ -3340,10 +3339,6 @@ in
     workstation.succeed(
         "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
         "systemctl --user reset-failed aggregator-ingest.service; true'"
-    )
-    workstation.succeed(
-        "su - jonathan -c 'XDG_RUNTIME_DIR=/run/user/$(id -u) "
-        "systemctl --user unset-environment AGGREGATOR_NETWORK_WAIT_SEC'"
     )
     # Separate call: VAR=x cmd1; cmd2 scopes VAR to cmd1, so a second systemctl
     # in the same su -c would lack XDG_RUNTIME_DIR.

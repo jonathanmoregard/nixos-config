@@ -90,7 +90,7 @@ class Handler(BaseHTTPRequestHandler):
             log.write(f"{self.command} {self.path}\n")
         path = self.path.strip("/").split("/")
         if len(path) < 3 or path[:2] != ["app", "installations"] or path[2] not in ACCOUNTS:
-            self.reply(404, {"message": "Not Found"})
+            self.reply(404, {"message": "Not\nFound"})
             return None
         return path
 
@@ -155,7 +155,8 @@ class Handler(BaseHTTPRequestHandler):
         })
 
     def reply(self, code, obj):
-        data = json.dumps(obj).encode()
+        # Multi-line, so forwarding it raw breaks the broker's one-line replies.
+        data = json.dumps(obj, indent=2).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
