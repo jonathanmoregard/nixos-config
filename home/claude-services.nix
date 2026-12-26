@@ -31,27 +31,11 @@ in
   # App key broker (modules/nixos/github-app-broker); this unit never holds
   # the App key.
   systemd.user.services.gh-token = lib.mkIf brokerOnHost {
-    # No custom StartLimit*: the restart backoff below never comes near the
-    # default 5-in-10s, and a tighter cap (tried: 4 per 15 min) is tripped by
-    # ordinary hand starts (`systemctl --user start gh-token`, vm-base) and
-    # then refuses the timer's next tick — the very gap this unit closes.
     Unit.Description = "Rotate GitHub App installation tokens (host + active Claude sandboxes)";
     Service = {
       Type = "oneshot";
       ExecStartPre = "${waitForGithub}/bin/wait-for-github"
         + " ${osConfig.services.githubAppBroker.apiUrl} 90";
-      # A transient GitHub or network failure after the wait is retried
-      # within minutes, not left until the next 20-min tick: the host token
-      # lives 60 min and consumers refuse it at 55, so one missed tick after
-      # a long suspend leaves every gh call failing. Backoff 30s → 5min. A
-      # lasting failure (broker down, App uninstalled, one sandbox dir with a
-      # bad repo_id) keeps the whole unit retrying every 5 min until fixed:
-      # each retry reruns the network wait and re-mints EVERY token (two
-      # GitHub calls each), well inside the App's rate limit.
-      Restart = "on-failure";
-      RestartSec = "30s";
-      RestartSteps = 3;
-      RestartMaxDelaySec = "5min";
       ExecStart = "${mintGhToken}/bin/mint-gh-token %h/.config/github-app/config"
         + " %h/.cache/gh-tokens ${brokerSockets.token}";
       Nice = 5;
@@ -72,14 +56,16 @@ in
   };
 
   systemd.user.timers.gh-token = lib.mkIf brokerOnHost {
-    Unit.Description = "Rotate GitHub App tokens every 20 minutes";
+    Unit.Description = "Rotate GitHub App tokens every 5 minutes";
     Timer = {
       OnBootSec = "1min";
       # Realtime, not monotonic: the monotonic clock stops in suspend, so after
       # a night asleep the 60-minute host token would stay expired and the
       # fail-closed gh wrapper would refuse every call. An elapse missed in
       # suspend fires on resume.
-      OnCalendar = "*:0/20";
+      # The next tick is the retry. Restart= would loop on one entry that always
+      # fails, and hold every aggregator-ingest start until its next attempt.
+      OnCalendar = "*:0/5";
       # No Persistent: OnBootSec covers boot.
     };
     Install.WantedBy = [ "timers.target" ];

@@ -21,7 +21,7 @@
 #      exits 0 but has something to say, such as a stale export archive. It
 #      is not deduplicated, so a stale archive toasts on every tick.
 # A run that ends with errors exits 3 and fires both.
-{ pkgs, lib, ... }:
+{ config, pkgs, lib, ... }:
 let
   aggregatorBin = lib.getExe pkgs.aggregator;
 
@@ -39,6 +39,11 @@ let
 
   unitFailure = import ../../lib/unit-failure.nix { inherit pkgs; };
 
+  # Both timers fire in the same second on resume, when the host token has
+  # expired. Ordering, not Requires: a failed mint must not stop the local
+  # sources. Hosts without the broker have no such unit.
+  tokenUnit = lib.optional config.services.githubAppBroker.enable "gh-token.service";
+
   ingestScript = pkgs.writeShellApplication {
     name = "aggregator-ingest";
     # `gh` is the App-token wrapper, never pkgs.gh: tests/base.nix runs it without
@@ -53,6 +58,8 @@ in
 {
   systemd.user.services.aggregator-ingest = {
     description = "Aggregator: all-sources ingest";
+    wants = tokenUnit;
+    after = tokenUnit;
     # A switch must not restart this unit: restarting a running oneshot kills it,
     # and switch-to-configuration then waits for the whole new run. Skipped, the
     # in-flight run finishes and the next tick runs the new closure.

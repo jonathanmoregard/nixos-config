@@ -3874,10 +3874,11 @@ in
     workstation.fail(f"su - jonathan -c 'cat {gh_app_key}'")
     workstation.fail(f"su - jonathan -c 'cp {gh_app_key} /tmp/stolen-key'")
 
-    # The timer must not mint behind the assertions' backs. Nor may a retry:
-    # the boot-time tick ran before the config below exists, failed, and
-    # Restart=on-failure keeps it retrying; stopping the unit cancels that.
-    workstation.succeed(user_systemctl + " stop gh-token.timer gh-token.service'")
+    # Nothing may mint behind the assertions' backs; an ingest start mints too.
+    workstation.succeed(
+        user_systemctl + " stop gh-token.timer gh-token.service"
+        " aggregator-ingest.timer aggregator-ingest.service'"
+    )
     workstation.wait_for_unit("fake-github-api.service")
     workstation.wait_for_open_port(${toString fakeGithubApiPort})
     workstation.succeed(
@@ -3923,6 +3924,19 @@ in
         "su - jonathan -c 'env -u GH_TOKEN -u GITHUB_TOKEN gh auth token'"
     ).strip() == "ghs_vm_456"
 
+    # An ingest start mints first and waits for it: with no host token and only
+    # the ingest started, its ExecStart must already find a fresh one.
+    ingest_dropin = "/home/jonathan/.config/systemd/user/aggregator-ingest.service.d/token.conf"
+    workstation.succeed(
+        f"su - jonathan -c 'mkdir -p $(dirname {ingest_dropin})'"
+        " && printf '%s\\n' '[Service]' ExecStart="
+        " 'ExecStart=${pkgs.coreutils}/bin/test -s %h/.cache/gh-tokens/host/token'"
+        f" > {ingest_dropin} && rm {host_token}"
+    )
+    workstation.succeed(user_systemctl + " daemon-reload'")
+    workstation.succeed(user_systemctl + " start aggregator-ingest.service'")
+    assert workstation.succeed(f"cat {host_token}").strip() == "ghs_vm_456"
+
     # The token socket answers jonathan only, and only well-formed requests.
     workstation.fail(
         f"runuser -u nobody -- {socat} -t 10 - UNIX-CONNECT:/run/github-app/token.sock < /dev/null"
@@ -3958,18 +3972,15 @@ in
         "journalctl --user -u gh-token.service -n 20 --no-pager'"
     )
     assert workstation.succeed(f"cat {host_token}").strip() == "ghs_vm_456"
-    # A failed mint is retried (Restart=on-failure), not left for the next
-    # 20-min tick: after a resume before Wi-Fi is back, the host token would
-    # otherwise age past its 55-min limit. Then cancel the pending retry so it
-    # cannot mint behind the assertions below.
-    gh_token_substate = workstation.succeed(
-        user_systemctl + " show -p SubState --value gh-token.service'"
-    ).strip()
-    assert gh_token_substate == "auto-restart", (
-        "gh-token.service failed but no retry is scheduled: SubState="
-        + gh_token_substate
-    )
-    workstation.succeed(user_systemctl + " stop gh-token.service'")
+    # A failed mint must not hold back or fail the ingest, whose other sources
+    # are local. The old token is still there for its ExecStart to find.
+    workstation.succeed(user_systemctl + " reset-failed gh-token.service'")
+    workstation.succeed(user_systemctl + " start aggregator-ingest.service'", timeout=60)
+    assert workstation.succeed(
+        user_systemctl + " show -P Result gh-token.service'"
+    ).strip() == "exit-code", "the ingest start did not try to mint"
+    workstation.succeed(f"rm {ingest_dropin}")
+    workstation.succeed(user_systemctl + " daemon-reload'")
     workstation.succeed("systemctl start github-app-token.socket")
 
     # jonathan's wrapper relays stdio to a github-mcp-server running as
