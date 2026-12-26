@@ -30,6 +30,17 @@ let
     tokenPermissions = { contents = "write"; metadata = "read"; };
     githubMcpServer = fakeServer;
   };
+
+  # The same programs pointed at a loopback port nothing listens on:
+  # GitHub unreachable, as right after resume before Wi-Fi is back.
+  programsOffline = import ../modules/nixos/github-app-broker/programs.nix {
+    inherit pkgs;
+    apiUrl = "http://127.0.0.1:${toString (port + 1)}";
+    appId = 1;
+    allowedOwners = [ "JonathanMoregard" ];
+    tokenPermissions = { contents = "write"; metadata = "read"; };
+    githubMcpServer = fakeServer;
+  };
 in
 pkgs.runCommand "github-app-broker-harness"
   {
@@ -40,6 +51,7 @@ pkgs.runCommand "github-app-broker-harness"
     port = toString port;
     openssl = pkgs.openssl;
     mintToken = programs.mintToken;
+    mintTokenOffline = programsOffline.mintToken;
     jq = pkgs.jq;
     mcpSession = programs.mcpSession;
   })

@@ -433,6 +433,10 @@
             };
         github-app-broker = import ./tests/github-app-broker.nix { pkgs = pkgsLinux; };
         github-app-mint = import ./tests/github-app-mint.nix { pkgs = pkgsLinux; };
+        # Not a VM lane: runtime harness for wait-for-github, gh-token.service's
+        # bounded post-resume network wait — reachable, budget expiry, default
+        # ports, unparseable URL; every path exits 0. Seconds.
+        wait-for-github = import ./tests/wait-for-github.nix { pkgs = pkgsLinux; };
         # Not a VM lane: runtime-invocation harness for the GitHub App MCP
         # wrapper. Uses a fake relay to prove config failures, owner routing
         # and the header it sends to the App key broker.

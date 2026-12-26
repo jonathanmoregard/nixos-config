@@ -7,6 +7,9 @@ let
   # Only a host running the broker can mint; elsewhere (dellan) there is no
   # App key to reach, so no token unit.
   brokerOnHost = osConfig.services.githubAppBroker.enable or false;
+
+  # Bounded wait for the broker's API host after resume (./wait-for-github.nix).
+  waitForGithub = import ./wait-for-github.nix { inherit pkgs; };
 in
 {
   # ReadWritePaths must exist or the unit dies at NAMESPACE (226), and
@@ -31,6 +34,13 @@ in
     Unit.Description = "Rotate GitHub App installation tokens (host + active Claude sandboxes)";
     Service = {
       Type = "oneshot";
+      ExecStartPre = "${waitForGithub}/bin/wait-for-github"
+        + " ${osConfig.services.githubAppBroker.apiUrl} 120";
+      # Uncapped on purpose: a lasting failure keeps retrying every 5 min.
+      Restart = "on-failure";
+      RestartSec = "30s";
+      RestartSteps = 3;
+      RestartMaxDelaySec = "5min";
       ExecStart = "${mintGhToken}/bin/mint-gh-token %h/.config/github-app/config"
         + " %h/.cache/gh-tokens ${brokerSockets.token}";
       Nice = 5;
